@@ -663,7 +663,26 @@ pub(crate) fn goal_query_has_solution<'db>(
     )
 }
 
-pub(crate) fn goal_query_has_no_distinct_solution<'db>(
+/// Ask for the original goal with its inference variables unchanged. A
+/// bounded list of answers may contain only more specific instances.
+pub(crate) fn goal_query_has_unchanged_solution<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    query: &CanonicalGoalQuery<'db>,
+) -> bool {
+    matches!(
+        query_has_solution(
+            db,
+            solve_cx.origin_view(),
+            query.canonical(),
+            Canonical::new(db, query.goal()),
+            TargetSolutionMatch::Unchanged,
+        ),
+        TargetSolutionStatus::Found
+    )
+}
+
+fn goal_query_has_no_distinct_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     query: &CanonicalGoalQuery<'db>,
@@ -1288,7 +1307,7 @@ fn check_projected_trait_use_wf<'db>(
     finish_wf(pending)
 }
 
-fn unsatisfied_goal<'db>(
+pub(crate) fn unsatisfied_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
@@ -1299,9 +1318,26 @@ fn unsatisfied_goal<'db>(
     match is_goal_query_satisfiable(db, solve_cx, &query) {
         GoalSatisfiability::UnSat(subgoal) => {
             let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-            Some(WellFormedness::IllFormed { goal, subgoal })
+            Some(WellFormedness::IllFormed {
+                goal,
+                subgoal,
+                interruption: None,
+            })
         }
         GoalSatisfiability::PendingDependency(reason) => Some(WellFormedness::Pending(reason)),
+        GoalSatisfiability::NeedsConfirmation {
+            solutions,
+            completion,
+        } if !collect_flags(db, goal).contains(TyFlags::HAS_VAR) => {
+            match completion.proves_requirement(db, solve_cx, &query, &solutions) {
+                Ok(true) => None,
+                result => Some(WellFormedness::IllFormed {
+                    goal,
+                    subgoal: None,
+                    interruption: result.err(),
+                }),
+            }
+        }
         GoalSatisfiability::Satisfied(_)
         | GoalSatisfiability::ContainsInvalid
         | GoalSatisfiability::NeedsConfirmation { .. } => None,
@@ -1322,6 +1358,7 @@ pub(crate) enum WellFormedness<'db> {
     WellFormed,
     Pending(PendingReason),
     IllFormed {
+        interruption: Option<TraitSolveCompletion>,
         goal: TraitInstId<'db>,
         subgoal: Option<TraitInstId<'db>>,
     },
@@ -1372,14 +1409,37 @@ impl<'db> WellFormedness<'db> {
         span: crate::span::DynLazySpan<'db>,
         with_subgoal: bool,
     ) -> Option<super::diagnostics::TyDiagCollection<'db>> {
+        self.bound_diag(db, span, with_subgoal, None)
+    }
+
+    pub(crate) fn bound_diag(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        span: crate::span::DynLazySpan<'db>,
+        with_subgoal: bool,
+        required_by: Option<super::diagnostics::ConstraintDiagInfo<'db>>,
+    ) -> Option<super::diagnostics::TyDiagCollection<'db>> {
         match self {
             WellFormedness::WellFormed | WellFormedness::Pending(_) => None,
-            WellFormedness::IllFormed { goal, subgoal } => Some(
+            WellFormedness::IllFormed {
+                goal,
+                interruption: Some(stop),
+                ..
+            } => Some(
+                super::diagnostics::TraitConstraintDiag::Interrupted {
+                    span,
+                    goal,
+                    stop,
+                    required_by,
+                }
+                .into(),
+            ),
+            WellFormedness::IllFormed { goal, subgoal, .. } => Some(
                 super::diagnostics::TraitConstraintDiag::TraitBoundNotSat {
                     span,
                     primary_goal: goal,
                     unsat_subgoal: subgoal.filter(|_| with_subgoal),
-                    required_by: None,
+                    required_by,
                 }
                 .into(),
             ),
@@ -1651,20 +1711,12 @@ fn first_unsatisfied_requirement<'db>(
 
     let mut pending = None;
     for &goal in normalized_constraints.list(db) {
-        let mut table = UnificationTable::new(db);
-        let query = CanonicalGoalQuery::new(db, goal, assumptions);
-        match is_goal_query_satisfiable(db, solve_cx, &query) {
-            GoalSatisfiability::UnSat(subgoal) => {
-                let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-                return WellFormedness::IllFormed { goal, subgoal };
-            }
-            GoalSatisfiability::PendingDependency(reason) => reason.record(&mut pending),
-            GoalSatisfiability::Satisfied(_)
-            | GoalSatisfiability::ContainsInvalid
-            | GoalSatisfiability::NeedsConfirmation { .. } => {}
+        if let Some(wf) = unsatisfied_goal(db, solve_cx, goal)
+            && let Err(err) = merge_wf(&mut pending, wf)
+        {
+            return err;
         }
     }
-
     finish_wf(pending)
 }
 
@@ -1835,6 +1887,12 @@ pub struct TraitGoalSolution<'db> {
     pub(crate) implementor: ImplementorId<'db>,
 }
 
+impl<'db> Solution<'db, TraitGoalSolution<'db>> {
+    pub(super) fn proves_unchanged(&self, goal: TraitInstId<'db>) -> bool {
+        self.refinements.is_none() && self.value.inst == goal
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TraitSolveCompletion {
     /// The complete least-fixpoint answer set was computed.
@@ -1857,6 +1915,76 @@ pub enum TraitSolveCompletion {
 }
 
 impl TraitSolveCompletion {
+    pub(crate) fn interruption(self) -> Option<String> {
+        Some(match self {
+            Self::RootAnswerLimit { limit } => {
+                format!("the trait solver reached its limit of {limit} root answers")
+            }
+            Self::StepLimit { limit } => {
+                format!("the trait solver reached its limit of {limit} steps")
+            }
+            Self::TableLimit { limit } => {
+                format!("the trait solver reached its limit of {limit} tables")
+            }
+            Self::PendingWorkLimit { limit } => {
+                format!("the trait solver reached its limit of {limit} pending items")
+            }
+            Self::MaximumTypeDepth => "the trait solver reached its type depth limit".into(),
+            Self::Cycle => "the recursive obligation has not converged".into(),
+            Self::UndecidedProjection => "an associated type remains undecided".into(),
+            Self::Saturated => return None,
+        })
+    }
+
+    /// A requirement needs evidence, not a unique implementor. A truncated
+    /// answer list cannot establish it without a separate complete check.
+    pub(super) fn proves_requirement<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        cx: TraitSolveCx<'db>,
+        query: &CanonicalGoalQuery<'db>,
+        solutions: &IndexSet<Solution<'db, TraitGoalSolution<'db>>>,
+    ) -> Result<bool, Self> {
+        let open = collect_flags(db, query.goal()).contains(TyFlags::HAS_VAR);
+        if open && self.hit_root_answer_limit() && goal_query_has_unchanged_solution(db, cx, query)
+        {
+            return Ok(true);
+        }
+        if !self.covers_projected_answers(db, cx, query, solutions) {
+            return Err(self);
+        }
+        Ok(solutions
+            .iter()
+            .any(|answer| !open || answer.proves_unchanged(query.canonical().value().goal)))
+    }
+
+    /// Several proofs can establish the very same trait instance. The
+    /// solver counts proof identities, while inference and disposal need
+    /// the resulting instances. Only a saturated search for a different
+    /// instance may complete a truncated answer set.
+    pub(crate) fn covers_projected_answers<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        query: &CanonicalGoalQuery<'db>,
+        answers: &IndexSet<Solution<'db, TraitGoalSolution<'db>>>,
+    ) -> bool {
+        if self.is_saturated() {
+            return true;
+        }
+        if !self.hit_root_answer_limit() {
+            return false;
+        }
+        let project = |answer: &Solution<'db, TraitGoalSolution<'db>>| {
+            (Canonical::new(db, answer.value.inst), answer.refinements)
+        };
+        let Some(first) = answers.first().map(project) else {
+            return false;
+        };
+        answers.iter().all(|answer| project(answer) == first)
+            && goal_query_has_no_distinct_solution(db, solve_cx, query, first)
+    }
+
     pub fn is_saturated(self) -> bool {
         matches!(self, Self::Saturated)
     }
@@ -3724,6 +3852,52 @@ fn probe<T>() {}
         assert!(
             matches!(solve.select_impl(&db, goal), Selection::Ambiguous(implementors) if implementors.len() == 2)
         );
+    }
+
+    #[test]
+    fn integer_disposal_does_not_depend_on_width_specific_assumptions() {
+        use crate::analysis::ty::{
+            disposal::{Disposal, ty_discard_status},
+            ownership::marker,
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "integer_disposal.fe".into(),
+            "carry struct Ticket {}\nfn probe() {}",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let scope = find_func(&db, top_mod, "probe").scope();
+        let marker = marker(&db, scope).unwrap();
+        let mut table = UnificationTable::new(&db);
+        let integer = table.new_var(TyVarSort::Integral, &Kind::Star);
+        let unknown = table.new_var(TyVarSort::General, &Kind::Star);
+        let ticket = named_struct_ty(&db, top_mod, "Ticket");
+        let pair = |ty| TyId::tuple_with_elems(&db, &[ty, TyId::u256(&db)]);
+        let bound = |ty| TraitInstId::new_simple(&db, marker, vec![pair(ty)]);
+        let narrow = bound(TyId::u8(&db));
+        let wide = bound(TyId::u256(&db));
+        for assumptions in [vec![], vec![narrow, wide], vec![wide, narrow]] {
+            let env = PredicateListId::new(&db, assumptions);
+            assert_eq!(
+                ty_discard_status(&db, scope, env, pair(integer)),
+                Disposal::Proven
+            );
+            assert_eq!(
+                ty_discard_status(&db, scope, env, pair(unknown)),
+                Disposal::Unresolved
+            );
+        }
+
+        // Evidence for two widths does not cover an unknown width. In
+        // particular it cannot discharge the second field's obligation.
+        let carried = |ty| TyId::tuple_with_elems(&db, &[ty, ticket]);
+        let specialized = |ty| TraitInstId::new_simple(&db, marker, vec![carried(ty)]);
+        let env = PredicateListId::new(
+            &db,
+            vec![specialized(TyId::u8(&db)), specialized(TyId::u256(&db))],
+        );
+        assert!(ty_discard_status(&db, scope, env, carried(integer)).may_be_linear());
     }
 
     #[test]

@@ -233,6 +233,25 @@ pub(crate) fn top_mod_attributes_impl<'db>(
     )
 }
 
+pub(crate) use attr::DefaultBounds;
+
+/// An invalid authored header blocks inheritance. Lowering reports its diagnostic.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn default_bounds_header<'db>(
+    db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
+) -> Option<Result<DefaultBounds, ()>> {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+    let attrs = top_mod_ast(db, module).items()?.inner_attr_list()?;
+    let mut headers = attrs.normal_attrs_named("default_bounds");
+    let attr = headers.next()?;
+    if headers.next().is_some() {
+        return Some(Err(()));
+    }
+    let in_core = is_authorized_builtin_library(db, module.ingot(db), BuiltinLibrary::Core);
+    Some(attr::read_default_bounds(&attr, in_core).ok_or(()))
+}
+
 pub(crate) fn top_mod_ast(db: &dyn HirDb, top_mod: TopLevelMod) -> ast::Root {
     let node = SyntaxNode::new_root(parse_file_impl(db, top_mod.file(db)).root.clone());
     // This cast never fails even if the file content is empty.

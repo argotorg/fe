@@ -396,10 +396,8 @@ fn lower_msg_variant_decode_trait_impl<'db>(
     builder.impl_trait(trait_ref, ty, |builder| {
         let abi_decoder_trait_ref = builder.core_abi_trait_ref_sol("AbiDecoder");
         let byte_input_trait_ref = builder.core_abi_trait_ref("ByteInput");
-        let (payload_generic_params, payload_tys) = builder.type_params_with_trait_bounds([
-            ("D", abi_decoder_trait_ref),
-            ("I", byte_input_trait_ref),
-        ]);
+        let (payload_generic_params, payload_tys) = builder
+            .borrowed_type_params([("D", abi_decoder_trait_ref), ("I", byte_input_trait_ref)]);
 
         let decoder_ident = builder.generated_ident("msg_decode_decoder");
         let input_ident = builder.generated_ident("msg_decode_input");
@@ -424,7 +422,7 @@ fn lower_msg_variant_decode_trait_impl<'db>(
         );
 
         let (i_generic_params, [i_ty]) =
-            builder.type_params_with_trait_bounds([("I", byte_input_trait_ref)]);
+            builder.borrowed_type_params([("I", byte_input_trait_ref)]);
 
         let base_ident = builder.generated_ident("msg_decode_base");
         let input_len_ident = builder.generated_ident("msg_decode_input_len");

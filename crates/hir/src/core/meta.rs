@@ -3115,7 +3115,7 @@ fn assumption_bound_labels<'db>(
         return Vec::new();
     };
     let range = match source {
-        PredicateSource::GenericParamBound {
+        PredicateSource::GenericParam {
             ast_idx, bound_idx, ..
         } => node
             .generic_params()
@@ -3128,7 +3128,7 @@ fn assumption_bound_labels<'db>(
                     .map(|tr| tr.syntax().text_range()),
                 _ => None,
             }),
-        PredicateSource::WherePredicateBound {
+        PredicateSource::WherePredicate {
             owner: WhereClauseOwner::ImplTrait(_),
             pred_idx,
             bound_idx,

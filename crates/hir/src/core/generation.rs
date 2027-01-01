@@ -833,6 +833,9 @@ fn matches_derived_interface<'db>(
                 (TypeBound::Trait(l, lm), TypeBound::Trait(r, rm)) => {
                     lm == rm && resolve(*l).zip(resolve(*r)).is_some_and(|(l, r)| l == r)
                 }
+                (TypeBound::Relaxed(l), TypeBound::Relaxed(r)) => {
+                    resolve(*l).zip(resolve(*r)).is_some_and(|(l, r)| l == r)
+                }
                 (TypeBound::Kind(l), TypeBound::Kind(r)) => l == r,
                 _ => false,
             })

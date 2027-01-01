@@ -15,8 +15,8 @@ use crate::analysis::name_resolution;
 use crate::analysis::ty;
 use crate::analysis::ty::const_ty::ConstBodyLowering;
 use crate::analysis::ty::diagnostics::{
-    ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
-    TyLowerDiag, VariadicIssue,
+    ConstraintDiagInfo, ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag,
+    TyDiagCollection, TyLowerDiag, VariadicIssue,
 };
 use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
@@ -47,11 +47,27 @@ use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::binder::Binder;
 use crate::analysis::ty::trait_def::{ImplementorId, TraitInstId, impls_for_trait_def};
 use crate::semantic::{
-    EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
-    VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, param_env, returned_shapes,
-    shape_contract_diag, signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
+    AssocBoundSource, EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView,
+    InherentImplAdmissibility, VariantView, WherePredicateBoundView, WherePredicateView,
+    assoc_ty_value_diags, constraints_for, has_access_in_every_impl, header_constraints_for,
+    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
+    trait_returns_shape, trait_self_predicate,
 };
+
+impl<'db> From<AssocBoundSource<'db>> for ConstraintDiagInfo<'db> {
+    fn from(source: AssocBoundSource<'db>) -> Self {
+        match source {
+            AssocBoundSource::Written(assoc, idx) => Self::AssociatedType {
+                bound_span: assoc.span().bounds().bound(idx).trait_bound().into(),
+            },
+            AssocBoundSource::Default(assoc, origin) => Self::Default {
+                binder: assoc.span().name().into(),
+                policy: origin.file,
+                entry: origin.entry,
+            },
+        }
+    }
+}
 
 /// Unified "pull" diagnostics surface for HIR items and views.
 pub trait Diagnosable<'db> {
@@ -980,21 +996,14 @@ impl<'db> Trait<'db> {
                 diags.push(diag);
                 continue;
             }
-            for trait_inst in assoc.bounds_on_subject(db, default_ty) {
-                match ty::trait_resolution::is_goal_satisfiable(db, solve_cx, trait_inst) {
-                    ty::trait_resolution::GoalSatisfiability::Satisfied(_) => {}
-                    ty::trait_resolution::GoalSatisfiability::UnSat(_) => {
-                        diags.push(
-                            TraitConstraintDiag::TraitBoundNotSat {
-                                span: self.span().into(),
-                                primary_goal: trait_inst,
-                                unsat_subgoal: None,
-                                required_by: None,
-                            }
-                            .into(),
-                        );
-                    }
-                    _ => {}
+            for (trait_inst, source) in assoc.bound_pairs(db, default_ty, self.self_param(db)) {
+                if let Some(wf) = ty::trait_resolution::unsatisfied_goal(db, solve_cx, trait_inst) {
+                    diags.extend(wf.bound_diag(
+                        db,
+                        assoc.span().ty().into(),
+                        false,
+                        Some(source.into()),
+                    ));
                 }
             }
         }
@@ -1681,12 +1690,14 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         implementor: ImplementorId<'db>,
     ) -> Option<TyDiagCollection<'db>> {
-        let clearable =
-            ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Clearable"])?;
-        (implementor.trait_def(db) == clearable).then(|| {
+        let trait_ = implementor.trait_def(db);
+        let structural = Some(trait_) == ty::ownership::marker(db, self.scope())
+            || Some(trait_)
+                == ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Clearable"]);
+        structural.then(|| {
             ty::diagnostics::ImplDiag::CompilerImplementedTrait {
                 primary: self.span().trait_ref().into(),
-                trait_: clearable,
+                trait_,
             }
             .into()
         })
@@ -2247,28 +2258,15 @@ impl<'db> ImplTrait<'db> {
                 continue;
             }
 
-            for bound_inst in assoc.bounds(db) {
+            for (bound_inst, source) in assoc.bound_pairs(db) {
                 let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
                     .instantiate(db, trait_args);
-                use ty::trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable};
-                if let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
-                    db,
-                    TraitSolveCx::new(db, self.scope()).with_assumptions(assumptions),
-                    bound_inst,
-                ) {
-                    let assoc_ty_span = self
+                let cx = TraitSolveCx::new(db, self.scope()).with_assumptions(assumptions);
+                if let Some(wf) = ty::trait_resolution::unsatisfied_goal(db, cx, bound_inst) {
+                    let span = self
                         .associated_type_span(db, name)
                         .map_or_else(|| self.span().ty().into(), |s| s.ty().into());
-
-                    diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: assoc_ty_span,
-                            primary_goal: bound_inst,
-                            unsat_subgoal: None,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
+                    diags.extend(wf.bound_diag(db, span, false, Some(source.into())));
                 }
             }
         }
@@ -2278,9 +2276,7 @@ impl<'db> ImplTrait<'db> {
     /// Diagnostics for trait-ref WF and satisfiability for this impl-trait.
     pub fn diags_trait_ref_and_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower::lower_impl_trait;
-        use ty::trait_resolution::{
-            self, GoalSatisfiability, check_trait_requirements, explicit_trait_ref_arg_count,
-        };
+        use ty::trait_resolution::{self, check_trait_requirements, explicit_trait_ref_arg_count};
 
         let mut diags = Vec::new();
         let Some(implementor) = lower_impl_trait(db, self) else {
@@ -2306,21 +2302,20 @@ impl<'db> ImplTrait<'db> {
         }
 
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
-            match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
-                GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
-                GoalSatisfiability::PendingDependency(_)
-                | GoalSatisfiability::NeedsConfirmation { .. } => {}
-                GoalSatisfiability::UnSat(_) => {
-                    out.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span,
-                            primary_goal: goal,
-                            unsat_subgoal: None,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                }
+            if ty::disposal::is_disposal_goal(db, goal) {
+                // Only declared assumptions are in scope here. A candidate
+                // Copy or Drop implementation cannot prove its own premise.
+                out.extend(disposal_requirement(
+                    db,
+                    self.scope(),
+                    param_env(db, self.into()),
+                    goal.self_ty(db),
+                    span,
+                ));
+                return;
+            }
+            if let Some(wf) = trait_resolution::unsatisfied_goal(db, solve_cx, goal) {
+                out.extend(wf.diag(db, span, false));
             }
         };
 
@@ -2568,6 +2563,37 @@ impl<'db> Diagnosable<'db> for Enum<'db> {
     }
 }
 
+/// State outlives a call. Neither a reset nor an uninitialized read can
+/// implement the protocol of an owned value which requires settlement.
+fn disposal_requirement<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    span: DynLazySpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    if ty.has_invalid(db) {
+        return None;
+    }
+    let status = ty::disposal::ty_discard_status(db, scope, assumptions, ty);
+    if !status.may_be_linear() {
+        return None;
+    }
+    if let Some(reason) = status.interruption() {
+        return Some(TyLowerDiag::UnprovenDisposal { span, ty, reason }.into());
+    }
+    let marker = ty::ownership::marker(db, scope)?;
+    Some(
+        TraitConstraintDiag::TraitBoundNotSat {
+            span,
+            primary_goal: ty::trait_def::TraitInstId::new_simple(db, marker, vec![ty]),
+            unsat_subgoal: None,
+            required_by: None,
+        }
+        .into(),
+    )
+}
+
 impl<'db> Diagnosable<'db> for Contract<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2578,7 +2604,27 @@ impl<'db> Diagnosable<'db> for Contract<'db> {
             |idxs| TyLowerDiag::DuplicateFieldName(FieldParent::Contract(self), idxs).into(),
         ));
         for v in FieldParent::Contract(self).fields(db) {
-            out.extend(v.diags(db));
+            let field_diags = v.diags(db);
+            if !field_diags.is_empty() || v.ty_is_ill_formed(db) {
+                out.extend(field_diags);
+                continue;
+            }
+            let ty = v.ty(db);
+            // A by-value cycle already has a declaration error. There is
+            // no finite storage value whose components could be checked.
+            if ty
+                .adt_def(db)
+                .is_some_and(|adt| adt.recursive_cycle(db).is_some())
+            {
+                continue;
+            }
+            out.extend(disposal_requirement(
+                db,
+                self.scope(),
+                PredicateListId::empty_list(db),
+                ty,
+                v.ty_span(),
+            ));
         }
         out
     }
@@ -3007,6 +3053,12 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
         out.extend(self.diags_kind_params(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
+        out.extend(
+            ty::ownership::defaults(db, self)
+                .diagnostics
+                .iter()
+                .cloned(),
+        );
         out.extend(self.diags_non_trailing_defaults(db));
         out.extend(self.diags_default_forward_refs(db));
         out.extend(type_default_diags(db, self));

@@ -46,6 +46,7 @@ pub mod msg_selector;
 
 pub mod decision_tree;
 pub mod diagnostics;
+pub(crate) mod disposal;
 pub mod drop_glue;
 pub(crate) mod family_fault;
 pub mod fold;
@@ -54,6 +55,7 @@ pub(crate) mod generic_defaults;
 pub(crate) mod method_cmp;
 pub mod method_table;
 pub mod normalize;
+pub(crate) mod ownership;
 pub mod pattern_analysis;
 pub mod pattern_ir;
 pub mod pattern_types;

@@ -963,6 +963,7 @@ impl<'db> Struct<'db> {
             where_clause,
             fields,
             is_tuple,
+            ast.carry_token().is_some(),
             ctxt.top_mod(),
             origin,
         );
@@ -1082,6 +1083,7 @@ impl<'db> Enum<'db> {
             generic_params,
             where_clause,
             variants,
+            ast.carry_token().is_some(),
             ctxt.top_mod(),
             origin,
         );

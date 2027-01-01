@@ -276,12 +276,19 @@ fn collect_func_def_constraints_cycle_initial<'db>(
 /// written bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum PredicateSource<'db> {
-    GenericParamBound {
+    /// The binder is implicit for a trait's Self. The other location is the
+    /// Fe source of the default, possibly in a different ingot.
+    Default {
+        owner: GenericParamOwner<'db>,
+        ast_idx: Option<usize>,
+        origin: crate::analysis::ty::ownership::DefaultBound<'db>,
+    },
+    GenericParam {
         owner: GenericParamOwner<'db>,
         ast_idx: usize,
         bound_idx: usize,
     },
-    WherePredicateBound {
+    WherePredicate {
         owner: WhereClauseOwner<'db>,
         pred_idx: usize,
         bound_idx: usize,
@@ -381,6 +388,27 @@ fn collect_decl_constraint_pairs_impl<'db>(
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
+    // Elaborate defaults on declarations only. The resulting predicates
+    // follow the same substitution and deduplication path as written bounds.
+    let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
+        initial.iter().copied().collect();
+    use crate::analysis::ty::ownership;
+    let defaults = ownership::defaults(db, owner);
+    let mut add_default = |ty, binder, ast_idx| {
+        for origin in defaults.for_binder(binder) {
+            let inst = TraitInstId::new_simple(db, origin.marker, vec![ty]);
+            all_predicates
+                .entry(inst)
+                .or_insert(PredicateSource::Default {
+                    owner,
+                    ast_idx,
+                    origin,
+                });
+        }
+    };
+    if let GenericParamOwner::Trait(trait_) = owner {
+        add_default(trait_.self_param(db), ownership::Binder::SelfType, None);
+    }
     // Generic parameter bounds
     let param_set = collect_generic_params(db, owner);
     for view in owner.params(db) {
@@ -390,6 +418,11 @@ fn collect_decl_constraint_pairs_impl<'db>(
         let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
             continue;
         };
+        add_default(
+            ty,
+            ownership::Binder::Parameter(view.idx),
+            Some(view.ast_idx),
+        );
         for (bound_idx, bound) in hir_param.bounds.iter().enumerate() {
             if let TypeBound::Trait(trait_ref, mode) = bound {
                 deferred.push(Deferred {
@@ -397,7 +430,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                     trait_ref: *trait_ref,
                     mode: *mode,
                     scope: owner_scope,
-                    source: PredicateSource::GenericParamBound {
+                    source: PredicateSource::GenericParam {
                         owner,
                         ast_idx: view.ast_idx,
                         bound_idx,
@@ -434,7 +467,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                         trait_ref,
                         mode,
                         scope: owner_scope,
-                        source: PredicateSource::WherePredicateBound {
+                        source: PredicateSource::WherePredicate {
                             owner: w_owner,
                             pred_idx,
                             bound_idx,
@@ -444,9 +477,6 @@ fn collect_decl_constraint_pairs_impl<'db>(
             }
         }
     }
-
-    let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
-        initial.iter().copied().collect();
 
     let mut saw_pending = None;
     // fixed-point iteration over deferred predicates
@@ -458,7 +488,12 @@ fn collect_decl_constraint_pairs_impl<'db>(
         deferred.retain(|p| {
             match try_resolve_type_bound(db, p, assumptions, lowering_cx, &mut saw_pending) {
                 Some(inst) => {
-                    all_predicates.entry(inst).or_insert(p.source);
+                    let source = all_predicates.entry(inst).or_insert(p.source);
+                    // Prefer a written location within the same declaration. A
+                    // method repeating a parent requirement still inherits it.
+                    if matches!(*source, PredicateSource::Default { owner: declared, .. } if declared == owner) {
+                        *source = p.source;
+                    }
                     false
                 }
                 None => true,
@@ -964,6 +999,104 @@ where A: Value, A::Output: Marker, B: Value, B::Output: Marker
                 );
             }
         }
+    }
+
+    #[test]
+    fn repeating_an_inherited_bound_does_not_strengthen_a_method() {
+        use crate::analysis::initialize_analysis_pass;
+        use crate::test_db::format_diagnostics;
+
+        for (policy, bound) in [
+            ("core::marker::Droppable", "Droppable"),
+            ("core::marker::Clearable", "Clearable"),
+            (
+                "core::marker::Droppable, core::marker::Clearable",
+                "Droppable + Clearable",
+            ),
+        ] {
+            for (parent, stricter) in [
+                (String::new(), false),
+                (format!(": {bound}"), false),
+                (format!(": ?{}", bound.replace(" + ", " + ?")), true),
+            ] {
+                let source = format!(
+                    r#"#![default_bounds({policy})]
+use core::marker::Clearable
+trait Relay<T{parent}> {{
+    fn relay(_ value: own T) -> T
+}}
+impl<T{parent}> Relay<T> for u8 {{
+    fn relay(_ value: own T) -> T where T: {bound} {{ value }}
+}}
+"#
+                );
+                let mut db = HirAnalysisTestDb::default();
+                let file = db.new_stand_alone("relay.fe".into(), &source);
+                let (module, _) = db.top_mod(file);
+                let diagnostics = initialize_analysis_pass().run_on_module(&db, module);
+                let report = format_diagnostics(&db, &diagnostics);
+                if stricter {
+                    assert!(
+                        report.contains("method has stricter bounds"),
+                        "{source}\n{report}"
+                    );
+                } else {
+                    assert!(report.is_empty(), "{source}\n{report}");
+                }
+                let method = module.all_impl_traits(&db)[0].methods(&db).next().unwrap();
+                let local = collect_func_decl_constraints(&db, CallableDef::Func(method), false)
+                    .instantiate_identity();
+                let markers: Vec<_> = local
+                    .list(&db)
+                    .iter()
+                    .map(|inst| inst.def(&db).name(&db).to_opt().unwrap().data(&db).as_str())
+                    .collect();
+                let expected: Vec<_> = bound.split(" + ").filter(|_| stricter).collect();
+                assert_eq!(markers, expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn method_default_bound_labels_the_parameter_after_kind_binders() {
+        use crate::span::LazySpan;
+
+        let mut db = HirAnalysisTestDb::default();
+        let source = r#"#![default_bounds(core::marker::Droppable)]
+trait Relay<kind K, X: (K), T> {
+    fn relay(_ value: own T) -> T
+}
+"#;
+        let file = db.new_stand_alone("relay.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let method = find_trait(&db, module, "Relay")
+            .methods(&db)
+            .next()
+            .unwrap();
+        let pairs = collect_func_decl_constraint_pairs(&db, CallableDef::Func(method));
+        let labels: Vec<_> = pairs
+            .into_iter()
+            .filter_map(|(_, predicate)| {
+                let PredicateSource::Default {
+                    owner,
+                    ast_idx: Some(idx),
+                    ..
+                } = predicate
+                else {
+                    return None;
+                };
+                let span = owner
+                    .params_span()
+                    .param(idx)
+                    .into_type_param()
+                    .name()
+                    .resolve(&db)
+                    .unwrap();
+                Some(&source[std::ops::Range::<usize>::from(span.range)])
+            })
+            .collect();
+        assert_eq!(labels, ["T"]);
     }
 
     #[test]

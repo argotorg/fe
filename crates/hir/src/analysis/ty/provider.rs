@@ -213,6 +213,16 @@ pub(crate) fn authorized_builtin_ingot_view_in_scope<'db>(
     scope: ScopeId<'db>,
     library: BuiltinLibrary,
 ) -> Option<IngotView<'db>> {
+    builtin_provider_in_scope(db, scope, library)?.ok()
+}
+
+/// Keep a selected but unauthorized alias distinct from an absent dependency.
+/// Only the build root decides whether the authorized provider is trusted.
+pub(crate) fn builtin_provider_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    library: BuiltinLibrary,
+) -> Option<Result<IngotView<'db>, IngotView<'db>>> {
     let (kind, alias_name) = match library {
         BuiltinLibrary::Core => (IngotKind::Core, "core"),
         BuiltinLibrary::Std => (IngotKind::Std, "std"),
@@ -220,16 +230,19 @@ pub(crate) fn authorized_builtin_ingot_view_in_scope<'db>(
     let current = scope.ingot_view(db);
     let current_ingot = current.ingot(db);
     if current_ingot.kind(db) == kind && is_authorized_builtin_library(db, current_ingot, library) {
-        return Some(current);
+        return Some(Ok(current));
     }
     current
         .resolved_external_ingots_at(db)
         .iter()
         .find(|(alias, _)| alias.data(db) == alias_name)
-        .map(|(_, ext)| *ext)
-        .filter(|ext| {
+        .map(|&(_, ext)| {
             let ingot = ext.ingot(db);
-            ingot.kind(db) == kind && is_authorized_builtin_library(db, ingot, library)
+            if ingot.kind(db) == kind && is_authorized_builtin_library(db, ingot, library) {
+                Ok(ext)
+            } else {
+                Err(ext)
+            }
         })
 }
 

@@ -13,10 +13,10 @@ use crate::analysis::{
         AddressSpace,
         closure::func_item_callable_inst,
         diagnostics::{
-            BodyDiag, CallConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError,
-            ExportIssue, FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject,
-            MutabilityFix, ReadOnlyProvider, RevealedBy, TraitConstraintDiag,
-            TraitImplConflictPrimary, TraitLowerDiag, TyDiagCollection, TyLowerDiag, VariadicIssue,
+            BodyDiag, ConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError, ExportIssue,
+            FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject, MutabilityFix,
+            ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitImplConflictPrimary,
+            TraitLowerDiag, TyDiagCollection, TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
@@ -332,6 +332,35 @@ pub(crate) fn revealed_const_fault_with_span(
     diag
 }
 
+fn carry_construction_diag(
+    name: &str,
+    primary: Option<Span>,
+    definition: Option<Span>,
+    error_code: GlobalErrorCode,
+) -> CompleteDiagnostic {
+    CompleteDiagnostic {
+        severity: Severity::Error,
+        message: format!(
+            "carrying type `{}` can only be constructed in its defining module",
+            name
+        ),
+        sub_diagnostics: vec![
+            SubDiagnostic {
+                style: LabelStyle::Primary,
+                message: "constructor used outside the defining module".to_string(),
+                span: primary,
+            },
+            SubDiagnostic {
+                style: LabelStyle::Secondary,
+                message: "carrying type declared here".to_string(),
+                span: definition,
+            },
+        ],
+        notes: vec!["Use a factory function exposed by the defining module.".to_string()],
+        error_code,
+    }
+}
+
 /// A diagnostic whose only label is a primary one on `span`.
 fn primary_diag(
     severity: Severity,
@@ -481,15 +510,54 @@ fn format_method_param_ty<'db>(
     format!("{mode}{ty}")
 }
 
-fn format_call_constraint_source<'db>(
-    db: &'db dyn SpannedHirAnalysisDb,
-    required_by: &CallConstraintDiagInfo<'db>,
-) -> String {
-    let callable_name = required_by
-        .callable_def
-        .name(db)
-        .map_or_else(|| "callable".to_string(), |name| name.data(db).to_string());
-    format!("required by this bound on `{callable_name}`")
+impl<'db> ConstraintDiagInfo<'db> {
+    fn label_source(&self, db: &'db dyn SpannedHirAnalysisDb, labels: &mut Vec<SubDiagnostic>) {
+        let mut add =
+            |message, span| labels.push(SubDiagnostic::new(LabelStyle::Secondary, message, span));
+        match self {
+            Self::Call {
+                callable_def,
+                bound_span,
+            } => {
+                let name = callable_def
+                    .name(db)
+                    .map_or_else(|| "callable".to_string(), |name| name.data(db).to_string());
+                add(
+                    format!("required by this bound on `{name}`"),
+                    bound_span.resolve(db),
+                );
+            }
+            Self::AssociatedType { bound_span } => {
+                add(
+                    "required by this associated type bound".into(),
+                    bound_span.resolve(db),
+                );
+            }
+            Self::Default {
+                binder,
+                policy,
+                entry,
+            } => {
+                add(
+                    "this declaration inherits the default bound".into(),
+                    binder.resolve(db),
+                );
+                // Resolve the current range in the selected file. An edit can
+                // move the header without changing the effective predicate.
+                if let Some(range) = crate::lower::default_bounds_header(db, *policy)
+                    .as_ref()
+                    .and_then(|h| h.as_ref().ok())
+                    .and_then(|h| h.markers.get(*entry))
+                    .map(|(_, range)| *range)
+                {
+                    add(
+                        "default bound declared here".into(),
+                        Some(Span::new(policy.file(db), range, SpanKind::Original)),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// All diagnostics stored in salsa-db should implement
@@ -680,6 +748,49 @@ impl DiagnosticVoucher for ParserError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RejectedCoreProvider<'db> {
+    pub reason: super::ty::ownership::ProviderError,
+    pub root: crate::hir_def::TopLevelMod<'db>,
+    pub provider: crate::hir_def::TopLevelMod<'db>,
+}
+
+impl DiagnosticVoucher for RejectedCoreProvider<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let site = |module| {
+            let range = crate::lower::default_bounds_header(db, module)
+                .as_ref()
+                .and_then(|header| header.as_ref().ok())
+                .map(|h| h.header)
+                .unwrap_or_default();
+            Some(Span::new(module.file(db), range, SpanKind::Original))
+        };
+        use super::ty::ownership::ProviderError;
+        let (message, cause, label) = match self.reason {
+            ProviderError::Untrusted => (
+                "untrusted core provider",
+                "this ingot depends on a core library outside its trust graph",
+                "this replacement supplies the builtin markers",
+            ),
+            ProviderError::Unauthorized => (
+                "unauthorized core provider",
+                "this ingot depends on an unauthorized replacement for core",
+                "this dependency lacks builtin core authority",
+            ),
+        };
+        CompleteDiagnostic::new(
+            Severity::Error,
+            format!("{message} for `default_bounds`"),
+            vec![
+                SubDiagnostic::new(LabelStyle::Primary, cause.into(), site(self.root)),
+                SubDiagnostic::new(LabelStyle::Secondary, label.into(), site(self.provider)),
+            ],
+            vec!["use the embedded core library or review the workspace's core dependency".into()],
+            GlobalErrorCode::new(DiagnosticPass::AttrMisuse, 8),
+        )
+    }
+}
+
 impl DiagnosticVoucher for crate::AttrMisuseError {
     fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -688,7 +799,8 @@ impl DiagnosticVoucher for crate::AttrMisuseError {
         } else {
             self.target.to_string()
         };
-        let attr = format!("#[{}]", self.attr_name);
+        let prefix = if self.is_inner { "#!" } else { "#" };
+        let attr = format!("{prefix}[{}]", self.attr_name);
         let (local_code, message, label) = match &self.kind {
             crate::AttrMisuseErrorKind::UnsupportedTarget { supported_targets } => (
                 1,
@@ -1908,6 +2020,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TypeDefinition, self.local_code());
         match self {
+            Self::CarryConstruction { span, ty, adt } => carry_construction_diag(
+                ty.pretty_print(db),
+                span.resolve(db),
+                adt.name_span(db).resolve(db),
+                error_code,
+            ),
+
             Self::ViewTypeMode { span, ty, mode } => primary_diag(
                 Severity::Error,
                 format!("`{}` is a `#[view]` type", ty.pretty_print(db)),
@@ -2189,6 +2308,20 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 }
             }
 
+            Self::UnprovenDisposal { span, ty, reason } => primary_diag(
+                Severity::Error,
+                format!("cannot establish `Droppable` for `{}`", ty.pretty_print(db)),
+                reason.as_str(),
+                span.resolve(db),
+                error_code,
+            ),
+            Self::InvalidOwnershipBound { span, reason } => primary_diag(
+                Severity::Error,
+                "invalid default bound",
+                *reason,
+                span.resolve(db),
+                error_code,
+            ),
             Self::MaybeMutBound(span) => primary_diag(
                 Severity::Error,
                 "`mut?` bound of an item without a mode",
@@ -3574,6 +3707,17 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 }
             }
+
+            Self::CarryConstruction {
+                primary,
+                ty,
+                definition,
+            } => carry_construction_diag(
+                ty.pretty_print(db),
+                primary.resolve(db),
+                definition.resolve(db),
+                error_code,
+            ),
 
             Self::MismatchedFieldCount {
                 primary,
@@ -6041,11 +6185,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }];
 
                 if let Some(required_by) = required_by {
-                    sub_diagnostics.push(SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: format_call_constraint_source(db, required_by),
-                        span: required_by.bound_span.resolve(db),
-                    });
+                    required_by.label_source(db, &mut sub_diagnostics);
                 }
 
                 let mut sorted: Vec<_> = cands.iter().copied().collect();
@@ -7097,11 +7237,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 }
 
                 if let Some(required_by) = required_by {
-                    sub_diagnostics.push(SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: format_call_constraint_source(db, required_by),
-                        span: required_by.bound_span.resolve(db),
-                    });
+                    required_by.label_source(db, &mut sub_diagnostics);
                 }
 
                 // A function item's type names it alone; give its shape.
@@ -7125,6 +7261,25 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 }
             }
 
+            Self::Interrupted {
+                span,
+                goal,
+                stop,
+                required_by,
+            } => {
+                let mut diag = primary_diag(
+                    severity,
+                    "could not prove trait bound",
+                    format!("could not establish `{}`", goal.pretty_print(db, true)),
+                    span.resolve(db),
+                    error_code,
+                );
+                if let Some(source) = required_by {
+                    source.label_source(db, &mut diag.sub_diagnostics);
+                }
+                diag.notes.extend(stop.interruption());
+                diag
+            }
             Self::InfiniteBoundRecursion(span, msg) => primary_diag(
                 severity,
                 "infinite trait bound recursion",

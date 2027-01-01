@@ -5,7 +5,12 @@
 // parameter). Values of non-`Copy` types are moved (consumed) implicitly when
 // used in an owned context.
 
-pub trait Copy {}
+/// A value may leave its last owned place without an explicit transfer.
+/// The compiler derives this permission from all owned components.
+/// Running a custom cleanup is specified separately by `Drop`.
+pub trait Droppable {}
+
+pub trait Copy: Droppable {}
 
 /// A `Copy` type a view parameter takes by copy, a *snapshot*: a scalar or a
 /// handle, such as `Address` or `CallData`, whose copy is all a
@@ -20,7 +25,8 @@ pub trait Snapshot: Copy {}
 /// state-only. `Space` is `Storage` or `Transient`, or another pinned
 /// type's, `P::Space`. A state space starts zeroed: a slot no one wrote
 /// reads as zero, so state holds only types whose all-zero representation
-/// is a value, those without `unsafe` fields.
+/// is a value. A carried value cannot be created by zero initialization,
+/// and zero need not satisfy the invariant of an `unsafe` field.
 /// A storage collection is pinned (`StateIndex`), and so is a cell such as
 /// `TSlot`.
 pub trait Pinned {
@@ -33,13 +39,12 @@ pub struct Storage {}
 /// Transient storage, as the `Space` of a pinned type.
 pub struct Transient {}
 
-/// A type whose all-zero representation is a value, so a stored value is
-/// cleared by zeroing its slots and lanes: scalars, raw pointers and
-/// aggregates of clearable types without `unsafe` fields. A type with
-/// `unsafe` fields is not, since they carry an invariant zero need not
-/// satisfy; nor is a storage collection, since its entries lie outside its
-/// own slots, so nothing holding one can be cleared. The compiler implements
-/// this trait; it cannot be implemented.
+/// A stored value of this type can be cleared by zeroing its slots and lanes.
+/// Scalars, raw pointers and ordinary aggregates of clearable types without
+/// `unsafe` fields qualify. Zeroing cannot consume a carried value, even
+/// when all its fields are clearable. It can also break the invariant of an
+/// `unsafe` field or leave entries of a storage collection in other slots.
+/// The compiler supplies this trait. User implementations are forbidden.
 pub trait Clearable {}
 
 // Built-in primitive types are trivially copyable.

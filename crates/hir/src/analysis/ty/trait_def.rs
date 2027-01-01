@@ -65,6 +65,16 @@ pub(crate) fn impls_for_trait_def<'db>(
     view: crate::hir_def::IngotView<'db>,
     trait_def: Trait<'db>,
 ) -> Vec<ImplementorId<'db>> {
+    // Written or generated impls of the disposal marker are diagnosed at
+    // their declaration. They must never be available as evidence meanwhile.
+    if trait_def
+        .name(db)
+        .to_opt()
+        .is_some_and(|name| name.data(db) == "Droppable")
+        && super::ownership::marker(db, trait_def.scope()) == Some(trait_def)
+    {
+        return Vec::new();
+    }
     let env = ingot_trait_env(db, view);
     let mut out = env.impls_for_trait(db, trait_def);
 
@@ -1590,7 +1600,7 @@ impl<'db> TraitInstId<'db> {
                     _ => param.pretty_print_product(db),
                 })
                 .collect();
-            let name = if callable.mut_receiver { "FnMut" } else { "Fn" };
+            let name = callable.name();
             let ret = match ret {
                 Some(ret) if ret == TyId::unit(db) => String::new(),
                 Some(ret) => format!(" -> {}", ret.pretty_print(db)),

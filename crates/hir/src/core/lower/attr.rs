@@ -80,6 +80,7 @@ impl fmt::Display for CfgPredicate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AttrMisuseError {
+    pub is_inner: bool,
     pub kind: AttrMisuseErrorKind,
     pub file: common::file::File,
     pub primary_range: TextRange,
@@ -250,6 +251,7 @@ pub(super) struct AstAttrArgSpec {
 
 #[derive(Debug, Clone)]
 pub(super) struct AstAttrSpec {
+    pub is_inner: bool,
     pub range: TextRange,
     pub value: Option<ast::AttrArgValueKind>,
     pub has_args: bool,
@@ -385,6 +387,7 @@ impl AstAttrSpec {
         let args = ast.args();
         Self {
             range: ast.syntax().text_range(),
+            is_inner: ast.is_inner(),
             is_unsafe: ast.is_unsafe(),
             value: ast.value(),
             has_args: args.is_some(),
@@ -439,12 +442,108 @@ pub(super) fn named_attr_specs(
         .collect()
 }
 
+/// A header is read from the source module, before resolving a trait or running a
+/// provider. An explicit empty list must stay distinct from a missing header.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub(crate) struct DefaultBounds {
+    pub(crate) header: TextRange,
+    pub(crate) markers: Vec<(String, TextRange)>,
+}
+
+pub(super) fn read_default_bounds(attr: &ast::NormalAttr, in_core: bool) -> Option<DefaultBounds> {
+    if attr.is_unsafe() || attr.value().is_some() {
+        return None;
+    }
+    let mut markers = Vec::new();
+    for arg in attr.args()?.iter() {
+        if arg.value().is_some() {
+            return None;
+        }
+        let path = arg.key()?;
+        let mut segments = path.segments();
+        for expected in [if in_core { "ingot" } else { "core" }, "marker"] {
+            let segment = segments.next()?;
+            if segment.generic_args().is_some() || segment.ident()?.text() != expected {
+                return None;
+            }
+        }
+        let marker = segments.next()?;
+        if marker.generic_args().is_some() || segments.next().is_some() {
+            return None;
+        }
+        markers.push((
+            marker.ident()?.text().to_owned(),
+            path.syntax().text_range(),
+        ));
+    }
+    Some(DefaultBounds {
+        header: attr.syntax().text_range(),
+        markers,
+    })
+}
+
+fn validate_default_bounds(
+    ctxt: &mut FileLowerCtxt<'_>,
+    attrs: &ast::AttrList,
+    target: &AttrTarget,
+) {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+
+    for (index, attr) in attrs.normal_attrs_named("default_bounds").enumerate() {
+        let db = ctxt.db();
+        let module = ctxt.top_mod();
+        let ingot = module.ingot(db);
+        let in_core = is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core);
+        let root = module.ingot_view(db).root_mod_at(db);
+        let file_header = attrs
+            .syntax()
+            .parent()
+            .and_then(ast::ItemList::cast)
+            .and_then(|items| items.syntax().parent())
+            .and_then(ast::Root::cast)
+            .is_some();
+        let is_prelude =
+            in_core && module.name(db).data(db) == "prelude" && module.parent(db) == Some(root);
+        let kind = if !file_header
+            || ctxt.generated_origin.is_some()
+            || (module != root && !is_prelude)
+        {
+            AttrMisuseErrorKind::UnsupportedTarget {
+                supported_targets: "the ingot root or the builtin core prelude, as an inner attribute",
+            }
+        } else if index > 0 {
+            AttrMisuseErrorKind::Duplicate
+        } else if read_default_bounds(&attr, in_core).is_none() {
+            AttrMisuseErrorKind::InvalidForm {
+                expected_form: if in_core {
+                    "`#![default_bounds()]` or a list of `ingot::marker` traits"
+                } else {
+                    "`#![default_bounds()]` or a list of `core::marker` traits"
+                },
+            }
+        } else {
+            continue;
+        };
+        report_attr_misuse(
+            ctxt,
+            attr.syntax().text_range(),
+            attr.is_inner(),
+            "default_bounds".into(),
+            target.clone(),
+            kind,
+        );
+    }
+}
+
 pub(super) fn validate_attr_rules<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
     target: AttrTarget,
     rules: &[AttrRule],
 ) {
+    if let Some(attrs) = &attrs {
+        validate_default_bounds(ctxt, attrs, &target);
+    }
     for rule in rules {
         let specs = named_attr_specs(Some(ctxt), attrs.clone(), rule.name);
         if specs.is_empty() {
@@ -457,6 +556,7 @@ pub(super) fn validate_attr_rules<'db>(
                     report_attr_misuse(
                         ctxt,
                         spec.range,
+                        spec.is_inner,
                         rule.name.to_string(),
                         target.clone(),
                         AttrMisuseErrorKind::UnsupportedTarget { supported_targets },
@@ -470,6 +570,7 @@ pub(super) fn validate_attr_rules<'db>(
                     report_attr_misuse(
                         ctxt,
                         spec.range,
+                        spec.is_inner,
                         rule.name.to_string(),
                         target.clone(),
                         AttrMisuseErrorKind::InvalidForm {
@@ -484,6 +585,7 @@ pub(super) fn validate_attr_rules<'db>(
                     report_attr_misuse(
                         ctxt,
                         spec.range,
+                        spec.is_inner,
                         rule.name.to_string(),
                         target.clone(),
                         AttrMisuseErrorKind::Duplicate,
@@ -510,6 +612,7 @@ pub(super) fn cfg_holds<'db>(
                 report_attr_misuse(
                     ctxt,
                     spec.range,
+                    spec.is_inner,
                     "cfg".to_string(),
                     target.clone(),
                     AttrMisuseErrorKind::InvalidForm {
@@ -568,6 +671,7 @@ pub(super) fn validate_unknown_attrs_in_restricted_context<'db>(
         report_attr_misuse(
             ctxt,
             attr.syntax().text_range(),
+            normal_attr.is_inner(),
             attr_name,
             target.clone(),
             AttrMisuseErrorKind::UnknownInRestrictedContext { expected_attrs },
@@ -593,12 +697,14 @@ pub(super) fn report_unsupported_attr<'db>(
 fn report_attr_misuse<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     range: TextRange,
+    is_inner: bool,
     attr_name: String,
     target: AttrTarget,
     kind: AttrMisuseErrorKind,
 ) {
     let (file, primary_range) = ctxt.source_location(range);
     ctxt.report(AttrMisuseError {
+        is_inner,
         kind,
         file,
         primary_range,
@@ -685,6 +791,7 @@ impl<'db> NormalAttr<'db> {
             report_attr_misuse(
                 ctxt,
                 ast.syntax().text_range(),
+                ast.is_inner(),
                 ast.path()
                     .map_or_else(String::new, |path| path.text().to_string()),
                 AttrTarget::new("item", None),

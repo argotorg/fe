@@ -26,12 +26,12 @@ impl core::abi::AbiSize for Key {
 impl core::abi::AbiSpan<std::abi::Sol> for Key {
 
     #[inline(always)]
-    fn payload_end<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256) -> u256 {
+    fn payload_end<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256) -> u256 {
         return Self::payload_end_with_input_len(__fe_abi_struct_input, base: base, pos: pos, input_len: __fe_abi_struct_input.len())
     }
 
     #[inline(always)]
-    fn payload_end_with_input_len<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256, input_len: u256) -> u256 {
+    fn payload_end_with_input_len<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256, input_len: u256) -> u256 {
         var __fe_end: u256 = core::abi::checked_frame_end<std::abi::Sol>(pos, <Self as core::abi::AbiSize>::HEAD_SIZE, input_len)
         __fe_end = core::abi::abi_record_field_end<std::abi::Sol, u256, __fe_I>(__fe_abi_struct_input, pos, pos, input_len, __fe_end)
         __fe_end = core::abi::abi_record_field_end<std::abi::Sol, u32, __fe_I>(__fe_abi_struct_input, pos, pos + core::abi::abi_field_head_size<u256>(), input_len, __fe_end)
@@ -54,24 +54,24 @@ impl core::abi::Encode<std::abi::Sol> for Key {
 impl core::abi::Decode<std::abi::Sol> for Key {
 
     #[inline(always)]
-    fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol>, __fe_I: core::abi::ByteInput>(_ __fe_abi_struct_decoder: mut __fe_D, _ __fe_abi_struct_input: __fe_I) -> Self {
+    fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol> + ?core::marker::Droppable, __fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_decoder: mut __fe_D, _ __fe_abi_struct_input: __fe_I) -> Self {
         let __fe_field_0: u256 = core::abi::decode_field<std::abi::Sol, u256, __fe_D, __fe_I>(mut __fe_abi_struct_decoder, __fe_abi_struct_input)
         let __fe_field_1: u32 = core::abi::decode_field<std::abi::Sol, u32, __fe_D, __fe_I>(mut __fe_abi_struct_decoder, __fe_abi_struct_input)
         return Self { currency0: __fe_field_0, fee: __fe_field_1 }
     }
 
-    fn decode_from_prechecked_head<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
+    fn decode_from_prechecked_head<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
         let __fe_field_0: u256 = core::abi::decode_field_from_prechecked_head<std::abi::Sol, u256, __fe_I>(__fe_abi_struct_input, base: __fe_abi_struct_pos, head_pos: __fe_abi_struct_pos, input_len: __fe_abi_struct_input_len)
         let __fe_field_1: u32 = core::abi::decode_field_from_prechecked_head<std::abi::Sol, u32, __fe_I>(__fe_abi_struct_input, base: __fe_abi_struct_pos, head_pos: __fe_abi_struct_pos + core::abi::abi_field_head_size<u256>(), input_len: __fe_abi_struct_input_len)
         return Self { currency0: __fe_field_0, fee: __fe_field_1 }
     }
 
-    fn decode_from<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256) -> Self {
+    fn decode_from<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256) -> Self {
         let __fe_abi_struct_input_len: u256 = __fe_abi_struct_input.len()
         return core::abi::decode_frame_from<std::abi::Sol, Self, __fe_I>(__fe_abi_struct_input, __fe_abi_struct_pos, __fe_abi_struct_input_len)
     }
 
-    fn decode_from_bounded<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
+    fn decode_from_bounded<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
         return core::abi::decode_frame_from<std::abi::Sol, Self, __fe_I>(__fe_abi_struct_input, __fe_abi_struct_pos, __fe_abi_struct_input_len)
     }
 }
@@ -103,12 +103,12 @@ impl core::abi::AbiSize for Hop {
 impl core::abi::AbiSpan<std::abi::Sol> for Hop {
 
     #[inline(always)]
-    fn payload_end<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256) -> u256 {
+    fn payload_end<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256) -> u256 {
         return Self::payload_end_with_input_len(__fe_abi_struct_input, base: base, pos: pos, input_len: __fe_abi_struct_input.len())
     }
 
     #[inline(always)]
-    fn payload_end_with_input_len<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256, input_len: u256) -> u256 {
+    fn payload_end_with_input_len<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, base: u256, pos: u256, input_len: u256) -> u256 {
         var __fe_end: u256 = core::abi::checked_frame_end<std::abi::Sol>(pos, <Self as core::abi::AbiSize>::HEAD_SIZE, input_len)
         __fe_end = core::abi::abi_record_field_end<std::abi::Sol, Key, __fe_I>(__fe_abi_struct_input, pos, pos, input_len, __fe_end)
         __fe_end = core::abi::abi_record_field_end<std::abi::Sol, Bytes, __fe_I>(__fe_abi_struct_input, pos, pos + core::abi::abi_field_head_size<Key>(), input_len, __fe_end)
@@ -143,7 +143,7 @@ impl core::abi::Encode<std::abi::Sol> for Hop {
 impl core::abi::Decode<std::abi::Sol> for Hop {
 
     #[inline(always)]
-    fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol>, __fe_I: core::abi::ByteInput>(_ __fe_abi_struct_decoder: mut __fe_D, _ __fe_abi_struct_input: __fe_I) -> Self {
+    fn decode_payload<__fe_D: core::abi::AbiDecoder<std::abi::Sol> + ?core::marker::Droppable, __fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_decoder: mut __fe_D, _ __fe_abi_struct_input: __fe_I) -> Self {
         let __fe_field_0: Key = core::abi::decode_field<std::abi::Sol, Key, __fe_D, __fe_I>(mut __fe_abi_struct_decoder, __fe_abi_struct_input)
         let __fe_field_1: Bytes = core::abi::decode_field<std::abi::Sol, Bytes, __fe_D, __fe_I>(mut __fe_abi_struct_decoder, __fe_abi_struct_input)
         let __fe_field_2: u256 = core::abi::decode_field<std::abi::Sol, u256, __fe_D, __fe_I>(mut __fe_abi_struct_decoder, __fe_abi_struct_input)
@@ -153,7 +153,7 @@ impl core::abi::Decode<std::abi::Sol> for Hop {
         return Self { key: __fe_field_0, data: __fe_field_1, base: __fe_field_2, pos: __fe_field_3, input_len: __fe_field_4, ptr: __fe_field_5 }
     }
 
-    fn decode_from_prechecked_head<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
+    fn decode_from_prechecked_head<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
         let __fe_field_0: Key = core::abi::decode_field_from_prechecked_head<std::abi::Sol, Key, __fe_I>(__fe_abi_struct_input, base: __fe_abi_struct_pos, head_pos: __fe_abi_struct_pos, input_len: __fe_abi_struct_input_len)
         let __fe_field_1: Bytes = core::abi::decode_field_from_prechecked_head<std::abi::Sol, Bytes, __fe_I>(__fe_abi_struct_input, base: __fe_abi_struct_pos, head_pos: __fe_abi_struct_pos + core::abi::abi_field_head_size<Key>(), input_len: __fe_abi_struct_input_len)
         let __fe_field_2: u256 = core::abi::decode_field_from_prechecked_head<std::abi::Sol, u256, __fe_I>(__fe_abi_struct_input, base: __fe_abi_struct_pos, head_pos: __fe_abi_struct_pos + core::abi::abi_field_head_size<Key>() + core::abi::abi_field_head_size<Bytes>(), input_len: __fe_abi_struct_input_len)
@@ -163,12 +163,12 @@ impl core::abi::Decode<std::abi::Sol> for Hop {
         return Self { key: __fe_field_0, data: __fe_field_1, base: __fe_field_2, pos: __fe_field_3, input_len: __fe_field_4, ptr: __fe_field_5 }
     }
 
-    fn decode_from<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256) -> Self {
+    fn decode_from<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256) -> Self {
         let __fe_abi_struct_input_len: u256 = __fe_abi_struct_input.len()
         return core::abi::decode_frame_from<std::abi::Sol, Self, __fe_I>(__fe_abi_struct_input, __fe_abi_struct_pos, __fe_abi_struct_input_len)
     }
 
-    fn decode_from_bounded<__fe_I: core::abi::ByteInput>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
+    fn decode_from_bounded<__fe_I: core::abi::ByteInput + ?core::marker::Droppable>(_ __fe_abi_struct_input: __fe_I, _ __fe_abi_struct_pos: u256, _ __fe_abi_struct_input_len: u256) -> Self {
         return core::abi::decode_frame_from<std::abi::Sol, Self, __fe_I>(__fe_abi_struct_input, __fe_abi_struct_pos, __fe_abi_struct_input_len)
     }
 }

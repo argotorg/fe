@@ -348,6 +348,9 @@ impl<'db> TypeBound<'db> {
             TypeBound::Trait(trait_ref, mode) => {
                 format!("{}{}", mode.prefix(), trait_ref.pretty_print(db))
             }
+            TypeBound::Relaxed(trait_ref) => {
+                format!("?{}", trait_ref.pretty_print(db))
+            }
             TypeBound::Kind(kind) => {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
                 match kind {
@@ -1323,6 +1326,9 @@ impl<'db> Struct<'db> {
         result.push_str(self.vis(db).pretty_print());
 
         // struct keyword
+        if self.is_linear(db) {
+            result.push_str("carry ");
+        }
         result.push_str("struct ");
 
         // Name
@@ -1403,6 +1409,9 @@ impl<'db> Enum<'db> {
         result.push_str(self.vis(db).pretty_print());
 
         // enum keyword
+        if self.is_linear(db) {
+            result.push_str("carry ");
+        }
         result.push_str("enum ");
 
         // Name

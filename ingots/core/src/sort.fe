@@ -31,7 +31,7 @@
 //! words.push("apple")
 //! words.sort()                      // ["apple", "pear"]
 //! ```
-use super::marker::Copy
+use super::marker::{Copy, Droppable}
 use super::ops::{Eq, Index, Len, Ord}
 use super::option::Option
 use super::ptr::{MemArray, MemSlice, MemVec}
@@ -270,14 +270,14 @@ impl<T: Ord> MemSlice<T> {
     }
 }
 
-impl<T: Ord> MemArray<T> {
+impl<T: Ord + Droppable> MemArray<T> {
     /// Sorts the elements in ascending order; see `MemSlice::sort`.
     pub fn sort(mut self) {
         self.as_slice().sort()
     }
 }
 
-impl<T: Ord> MemVec<T> {
+impl<T: Ord + Droppable> MemVec<T> {
     /// Sorts the elements in ascending order; see `MemSlice::sort`.
     pub fn sort(mut self) {
         self.as_slice().sort()

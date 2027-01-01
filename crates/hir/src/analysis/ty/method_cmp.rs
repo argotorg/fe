@@ -1396,6 +1396,51 @@ mod tests {
     use crate::test_db::{HirAnalysisTestDb, format_diagnostics};
 
     #[test]
+    fn method_requirements_can_follow_from_the_implementation_header() {
+        for (policy, trait_param, method, implementation) in [
+            (
+                "core::marker::Droppable",
+                "T",
+                "where T: Droppable",
+                "T: ?Droppable + Copy",
+            ),
+            (
+                "core::marker::Droppable",
+                "T",
+                "where T: Droppable",
+                "T: Copy",
+            ),
+            (
+                "core::marker::Droppable",
+                "T: ?Droppable",
+                "",
+                "T: ?Droppable + Snapshot",
+            ),
+            (
+                "core::marker::Droppable, core::marker::Clearable",
+                "T: ?Droppable",
+                "",
+                "T: ?Droppable + Copy + core::marker::Clearable",
+            ),
+        ] {
+            let source = format!(
+                r#"#![default_bounds({policy})]
+trait Relay<{trait_param}> {{
+    fn relay(_ value: own T) -> T {method}
+}}
+impl<{implementation}> Relay<T> for u8 {{
+    fn relay(_ value: own T) -> T where T: Droppable {{ value }}
+}}
+"#
+            );
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("relay.fe".into(), &source);
+            let (module, _) = db.top_mod(file);
+            db.assert_no_diags(module);
+        }
+    }
+
+    #[test]
     fn contract_accepts_bound_implied_by_owning_impl() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(

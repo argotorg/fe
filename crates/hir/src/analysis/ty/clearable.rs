@@ -2,8 +2,10 @@
 //!
 //! A type is clearable when its all-zero representation is a value, so
 //! zeroing the slots and lanes of a stored value returns it to its zero
-//! value: scalars, raw pointers, and aggregates of clearable types with no
-//! `unsafe` fields. An `unsafe` field carries an invariant zero need not
+//! value. Scalars, raw pointers and ordinary aggregates of clearable types
+//! qualify if they have no unsafe fields. A carried declaration cannot
+//! qualify because zeroing its fields cannot consume the obligation.
+//! An `unsafe` field carries an invariant zero need not
 //! satisfy, as a zeroed `FixedMemBuffer` would claim memory at address 0. A
 //! pinned type (a collection) is not clearable, since its entries lie outside
 //! the slots its own place takes, so a value holding one has no finite set
@@ -48,7 +50,7 @@ pub(crate) fn clearable_implementor<'db>(
 }
 
 /// The types `ty` is clearable through, or `None` when it is not: a pinned
-/// type, one with `unsafe` fields, a type the compiler does not decompose,
+/// or carried type, one with `unsafe` fields, a type the compiler does not decompose,
 /// or one still to be inferred.
 fn clearable_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Vec<TyId<'db>>> {
     if ty.is_uninhabited(db) {
@@ -68,7 +70,8 @@ fn clearable_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Optio
         TyData::TyBase(TyBase::Prim(PrimTy::View | PrimTy::BorrowMut | PrimTy::BorrowRef)) => None,
         TyData::TyBase(TyBase::Prim(_)) => Some(Vec::new()),
         TyData::TyBase(TyBase::Adt(adt)) => {
-            if ty.may_be_pinned(db)
+            if adt.adt_ref(db).is_linear(db)
+                || ty.may_be_pinned(db)
                 || adt.has_unsafe_field(db)
                 || args.len() != adt.params(db).len()
             {

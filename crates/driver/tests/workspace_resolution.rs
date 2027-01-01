@@ -3065,6 +3065,169 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
 }
 
 #[test]
+fn default_bounds_core_provider_admission_is_root_local_and_tracks_grants() {
+    let h = WorkspaceHarness::new();
+    let workspace = h.write_workspace("ws", "provider-workspace", &["core"], None);
+    let core = h.url("ws/core");
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    copy_dir_all(
+        &repo_root.join("ingots/core"),
+        h.path("ws/core").as_std_path(),
+    );
+    let prelude_path = h.path("ws/core/src/prelude.fe");
+    let prelude = fs::read_to_string(&prelude_path).unwrap();
+    assert!(prelude.starts_with("#![default_bounds()]"));
+    write_file(
+        &prelude_path,
+        &prelude.replacen(
+            "#![default_bounds()]",
+            "#![default_bounds(ingot::marker::Droppable)]",
+            1,
+        ),
+    );
+
+    let granted = r#"[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../ws/core", allow_unsafe = true }
+"#;
+    let ungranted = r#"[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../ws/core" }
+"#;
+    let app = h.write_manifest("app", granted);
+    let other = h.write_ingot("other", "other", r#"core = { path = "../ws/core" }"#);
+    for name in ["app", "other"] {
+        h.write_raw(
+            &format!("{name}/src/lib.fe"),
+            "pub fn relay<T>(_ value: own T) -> T { value }\n",
+        );
+    }
+
+    let initialize = || {
+        let mut db = DriverDataBase::default();
+        assert!(!init_workspace(&mut db, &workspace));
+        assert!(!init_ingot(&mut db, &app));
+        assert!(!init_ingot(&mut db, &other));
+        db
+    };
+    let check = |db: &DriverDataBase, app_has_grant| {
+        assert!(is_authorized_builtin_library(
+            db,
+            core.ingot(db).unwrap(),
+            BuiltinLibrary::Core
+        ));
+        [(&app, app_has_grant), (&other, false)].map(|(root, trusted)| {
+            let graph = db.dependency_graph();
+            assert!(graph.is_trust_root(db, root));
+            assert_eq!(
+                WorkspaceHarness::dep_url(db, root, "core").as_ref(),
+                Some(&core)
+            );
+            assert!(graph.reachable_ingots_for(db, root).contains(&core));
+            assert_eq!(graph.trusted_ingots_for(db, root).contains(&core), trusted);
+            let diags = db.run_on_ingot(root.ingot(db).unwrap());
+            let formatted = diags.format_diags(db);
+            assert_eq!(diags.has_errors(db), !trusted, "{formatted}");
+            if !trusted {
+                assert!(formatted.contains("default_bounds"), "{formatted}");
+                assert!(formatted.contains("untrusted core provider"), "{formatted}");
+            }
+            formatted
+        })
+    };
+
+    let mut warm = initialize();
+    check(&warm, true);
+    for (manifest, app_has_grant) in [(ungranted, false), (granted, true)] {
+        h.update_manifest(&mut warm, "app", manifest);
+        assert!(!init_ingot(&mut warm, &app));
+        assert_eq!(
+            check(&warm, app_has_grant),
+            check(&initialize(), app_has_grant)
+        );
+    }
+}
+
+#[test]
+fn default_bounds_rejects_a_core_alias_without_builtin_authority() {
+    let h = WorkspaceHarness::new();
+    let fake_core = h.write_ingot("fake_core", "core", "");
+    h.write_raw("fake_core/src/marker.fe", "pub trait Droppable {}\n");
+    let app = h.write_ingot("app", "app", r#"core = { path = "../fake_core" }"#);
+    h.write_raw(
+        "app/src/lib.fe",
+        "#![default_bounds(core::marker::Droppable)]\npub fn relay<T>(_ value: own T) -> T { value }\n",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "core").as_ref(),
+        Some(&fake_core)
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        fake_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&fake_core)
+    );
+    let diags = db.run_on_ingot(app.ingot(&db).unwrap());
+    assert!(diags.has_errors(&db));
+    let formatted = diags.format_diags(&db);
+    assert!(formatted.contains("default_bounds"), "{formatted}");
+    assert!(
+        formatted.contains("unauthorized core provider"),
+        "{formatted}"
+    );
+}
+
+#[test]
+fn default_bounds_checks_core_admission_even_without_marker_lookup() {
+    let h = WorkspaceHarness::new();
+    let fake = h.write_ingot("fake", "core", "");
+    let direct = h.write_ingot(
+        "direct",
+        "direct",
+        r#"core = { path = "../fake", allow_unsafe = true }"#,
+    );
+    let indirect = h.write_ingot(
+        "indirect",
+        "indirect",
+        r#"direct = { path = "../direct", allow_unsafe = true }"#,
+    );
+    h.write_raw(
+        "direct/src/lib.fe",
+        "#![default_bounds()]\npub trait Relay<T> {}\n",
+    );
+    h.write_raw("indirect/src/lib.fe", "pub trait Other<T> {}\n");
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &indirect));
+    assert!(!init_ingot(&mut db, &direct));
+    for root in [&direct, &indirect] {
+        assert!(
+            db.dependency_graph()
+                .trusted_ingots_for(&db, root)
+                .contains(&fake)
+        );
+        let formatted = db.run_on_ingot(root.ingot(&db).unwrap()).format_diags(&db);
+        assert!(
+            formatted.contains("unauthorized core provider"),
+            "{root}: {formatted}"
+        );
+    }
+}
+
+#[test]
 fn workspace_member_derive_and_generate_resolve_workspace_source_core() {
     let temp = TempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();

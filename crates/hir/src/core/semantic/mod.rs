@@ -3798,17 +3798,20 @@ impl<'db> WherePredicateView<'db> {
         ItemKind::from(self.clause.owner)
     }
 
+    /// Type lowering erases `own`. Other modes are not valid type subjects.
+    fn direct_subject(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
+        use crate::core::hir_def::types::{TypeKind, TypeMode};
+        let mut ty = self.hir_pred(db).ty.to_opt()?;
+        while let TypeKind::Mode(TypeMode::Own, inner) = ty.data(db) {
+            ty = inner.to_opt()?;
+        }
+        ty.as_path(db)?.as_ident(db)
+    }
+
     /// If this predicate's subject is one of the owner's generic parameters,
     /// returns its original index (0-based within the owner).
     pub fn param_original_index(self, db: &'db dyn HirDb) -> Option<usize> {
-        use crate::core::hir_def::types::TypeKind as HirTyKind;
-        let hir_ty = self.hir_pred(db).ty.to_opt()?;
-        let path = match hir_ty.data(db) {
-            HirTyKind::Path(p) => p.to_opt()?,
-            _ => return None,
-        };
-
-        let ident = path.as_ident(db)?;
+        let ident = self.direct_subject(db)?;
         let owner = GenericParamOwner::from_item_opt(self.owner_item())?;
         let params = owner.params_list(db).data(db);
         params.iter().position(|p| match p {
@@ -3854,11 +3857,8 @@ impl<'db> WherePredicateView<'db> {
 
     /// True if this predicate's subject type is `Self` (within a trait).
     pub fn is_self_subject(self, db: &'db dyn HirDb) -> bool {
-        self.hir_pred(db)
-            .ty
-            .to_opt()
-            .map(|ty| ty.is_self_ty(db))
-            .unwrap_or_default()
+        self.direct_subject(db)
+            .is_some_and(|name| name.data(db) == "Self")
     }
 
     /// Lower the subject type of this where-predicate into a semantic `TyId`.
@@ -4097,6 +4097,12 @@ impl<'db> Trait<'db> {
             }
         }
 
+        // Forward the defining trait's implicit Self predicates just as
+        // written supertraits, even in an ingot with different defaults.
+        use crate::analysis::ty::ownership;
+        for origin in ownership::defaults(db, self.into()).for_binder(ownership::Binder::SelfType) {
+            super_traits.insert(TraitInstId::new_simple(db, origin.marker, vec![self_param]));
+        }
         for pred in WhereClauseOwner::Trait(self).clause(db).predicates(db) {
             if !pred.is_self_subject(db) {
                 continue;
@@ -6063,7 +6069,7 @@ impl<'db> TraitAssocTypeView<'db> {
     }
 
     /// Raw bounds for this associated type (HIR). Prefer semantic checks where possible.
-    pub(in crate::core) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
+    pub(crate) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
         &self.decl(db).bounds
     }
 
@@ -6125,13 +6131,7 @@ impl<'db> TraitAssocTypeView<'db> {
         db: &'db dyn HirAnalysisDb,
         subject: TyId<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        let owner_self = self.owner.self_param(db);
-        AssocTypeBounds {
-            base: self,
-            subject,
-            owner_self,
-        }
-        .bounds(db)
+        self.bounds_on_subject_with_owner(db, subject, self.owner.self_param(db))
     }
 
     /// Semantic trait bounds for an explicit subject with an explicit owner
@@ -6142,12 +6142,9 @@ impl<'db> TraitAssocTypeView<'db> {
         subject: TyId<'db>,
         owner_self: TyId<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        AssocTypeBounds {
-            base: self,
-            subject,
-            owner_self,
-        }
-        .bounds(db)
+        self.bound_pairs(db, subject, owner_self)
+            .into_iter()
+            .map(|(inst, _)| inst)
     }
 }
 
@@ -6213,20 +6210,44 @@ impl<'db> AssocTypeBoundView<'db> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct AssocTypeBounds<'db> {
-    base: TraitAssocTypeView<'db>,
-    subject: TyId<'db>,
-    owner_self: TyId<'db>,
+pub(crate) enum AssocBoundSource<'db> {
+    Written(TraitAssocTypeView<'db>, usize),
+    Default(
+        TraitAssocTypeView<'db>,
+        crate::analysis::ty::ownership::DefaultBound<'db>,
+    ),
 }
 
-impl<'db> AssocTypeBounds<'db> {
-    fn bounds(self, db: &'db dyn HirAnalysisDb) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        let owner_trait = self.base.owner;
+impl<'db> TraitAssocTypeView<'db> {
+    /// A written bound takes precedence over an identical default. Preserve
+    /// its position in the declaration, before substitution or deduplication.
+    pub(crate) fn bound_pairs(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+        owner_self: TyId<'db>,
+    ) -> IndexMap<TraitInstId<'db>, AssocBoundSource<'db>> {
+        let owner_trait = self.owner;
         let scope = owner_trait.scope();
         let assumptions = constraints_for(db, owner_trait.into());
-        self.base.bounds(db).filter_map(move |b| {
-            b.to_trait_inst(db, self.subject, self.owner_self, scope, assumptions)
-        })
+        let mut out = IndexMap::new();
+        for b in self.bounds(db) {
+            if let Some(inst) = b.to_trait_inst(db, subject, owner_self, scope, assumptions) {
+                out.entry(inst)
+                    .or_insert(AssocBoundSource::Written(self, b.index()));
+            }
+        }
+        // Eligibility belongs to the associated declaration, even when the
+        // subject has already been replaced by a concrete implementation.
+        use crate::analysis::ty::ownership;
+        for origin in ownership::defaults(db, owner_trait.into())
+            .for_binder(ownership::Binder::Associated(self.idx))
+        {
+            let inst = TraitInstId::new_simple(db, origin.marker, vec![subject]);
+            out.entry(inst)
+                .or_insert(AssocBoundSource::Default(self, origin));
+        }
+        out
     }
 }
 
@@ -6271,6 +6292,14 @@ impl<'db> ImplementorAssocTypeView<'db> {
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
         self.assoc
             .bounds_on_subject_with_owner(db, self.impl_ty, self.implementor.self_ty(db))
+    }
+
+    pub(crate) fn bound_pairs(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> IndexMap<TraitInstId<'db>, AssocBoundSource<'db>> {
+        self.assoc
+            .bound_pairs(db, self.impl_ty, self.implementor.self_ty(db))
     }
 
     pub fn impl_ty(self) -> TyId<'db> {
