@@ -124,6 +124,7 @@ impl<'db> TyChecker<'db> {
             Stmt::Loop(body) => self.check_loop(stmt, None, *body),
             Stmt::Break | Stmt::Continue => {
                 if self.regions().loop_target(stmt).is_none() {
+                    self.env.reject_stmt_for_lowering(stmt);
                     self.push_diag(BodyDiag::LoopControlOutsideOfLoop {
                         primary: stmt.span(self.body()).into(),
                         is_break: matches!(stmt_data, Stmt::Break),
@@ -926,6 +927,7 @@ impl<'db> TyChecker<'db> {
             self.check_exit_value(stmt, Some(expr));
         } else {
             self.check_expr(expr, expected);
+            self.env.reject_stmt_for_lowering(stmt);
             self.push_diag(BodyDiag::YieldOutsideProjection {
                 primary: stmt.span(self.env.body()).into(),
             });
@@ -964,6 +966,7 @@ impl<'db> TyChecker<'db> {
                 self.env.func()
             };
             let span = stmt.span(self.env.body());
+            self.env.reject_stmt_for_lowering(stmt);
             let diag = BodyDiag::ReturnedTypeMismatch {
                 primary: span.into(),
                 actual: returned_ty,

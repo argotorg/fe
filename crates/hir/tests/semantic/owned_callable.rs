@@ -1988,6 +1988,13 @@ fn exercise(_ stop: bool) {{
     ))
 }
 
+fn reports_line(report: &str, source: &str) -> bool {
+    report.lines().any(|line| {
+        line.split_once('│')
+            .is_some_and(|(_, text)| text.trim() == source)
+    })
+}
+
 #[test]
 fn delayed_blocks_return_from_their_own_closure() {
     for method in ["call", "call_mut"] {
@@ -2009,7 +2016,12 @@ fn delayed_blocks_return_from_their_own_closure() {
                 &block.replace("return early", "return"),
             );
             assert!(
-                report.contains("8-0013") && report.contains("return"),
+                report.matches("error[").count() == 1
+                    && report.contains("error[8-0013]")
+                    && report.contains("expected `DynString`, but `()` is returned")
+                    && !report.contains("try adding")
+                    && !report.contains("this function expects")
+                    && reports_line(&report, "return"),
                 "{method}{annotation}\n{report}"
             );
         }
@@ -2035,7 +2047,8 @@ fn delayed_blocks_keep_the_lexical_loop_and_its_only_break() {
             let tail = format!("let invalid: u256 = {{ {block} }}");
             let report = check_argument_control(method, annotation, &tail);
             assert!(
-                report.contains("type mismatch") && !report.contains("outside of loop"),
+                report.matches("error[").count() == 1
+                    && report.contains("error[8-0000]: type mismatch"),
                 "{method}{annotation}\n{report}"
             );
             let bad = r#"
@@ -2053,9 +2066,12 @@ fn delayed_blocks_keep_the_lexical_loop_and_its_only_break() {
         }
 "#;
             let report = check_argument_control(method, annotation, bad);
-            assert_eq!(
-                report.matches("8-0019").count(),
-                3,
+            assert!(
+                report.matches("error[").count() == 3
+                    && report.matches("error[8-0019]").count() == 3
+                    && reports_line(&report, "if stop { break }")
+                    && reports_line(&report, "if !stop { continue }")
+                    && reports_line(&report, "let callback = || { break }"),
                 "{method}{annotation}\n{report}"
             );
         }
@@ -2089,5 +2105,167 @@ fn exercise(_ input: Option<u256>) {{
             let report = check_source(&source);
             assert!(report.is_empty(), "{source}\n{report}");
         }
+    }
+}
+
+#[test]
+fn delayed_blocks_cannot_propagate_an_error_to_the_parent_function() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+fn exercise(_ input: Result<bool, u256>) -> Result<bool, u256> {{
+    let outer = || -> Result<u8, DynString> {{
+        let text{annotation} = "hi"
+        var read = || text
+        let n: u256 = read.{method}({{
+            let value = input?
+            value
+        }})
+        Result::Ok(read.call_once())
+    }}
+    let _ = outer()
+    Result::Ok(0)
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(
+                report.matches("error[").count() == 1
+                    && report.contains("error[8-0104]")
+                    && report.contains("`Result<u8, DynString>` cannot carry")
+                    && reports_line(&report, "let value = input?"),
+                "{source}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_blocks_in_a_projection_return_owned_values_from_nested_closures() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+fn project(_ input: mut u256, _ stop: bool) -> ref u256 {{
+    let outer = || -> DynString {{
+        let text{annotation} = "hi"
+        var read = || text
+        let n: u256 = read.{method}({{
+            if stop {{
+                let early: DynString = "bye"
+                return early
+            }}
+            7
+        }})
+        read.call_once()
+    }}
+    let _ = outer()
+    input
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(report.is_empty(), "{source}\n{report}");
+            let report = check_source(&source.replace("return early", "yield early"));
+            assert!(
+                report.matches("error[").count() == 1
+                    && report.contains("error[8-0100]")
+                    && reports_line(&report, "yield early"),
+                "{source}\n{report}"
+            );
+        }
+    }
+}
+
+fn check_delayed_validation(argument: &str, annotation: &str) -> String {
+    let mut source = format!(
+        r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+"#
+    );
+    for method in ["call", "call_mut"] {
+        let body = format!(
+            r#"
+        let text{annotation} = "hi"
+        var read = || text
+        let input: u256 = 7
+        let n: u256 = read.{method}({argument})
+        (n, read.call_once())
+"#
+        );
+        source.push_str(&format!(
+            r#"
+fn direct_{method}() -> (u256, DynString) {{
+    {body}
+}}
+fn nested_{method}() -> (u256, DynString) {{
+    let outer = || -> (u256, DynString) {{
+        {body}
+    }}
+    outer()
+}}
+"#
+        ));
+    }
+    check_source(&source)
+}
+
+#[test]
+fn deferred_validation_accepts_consumed_accesses() {
+    for annotation in [": DynString", ""] {
+        let report = check_delayed_validation("ref input", annotation);
+        assert!(report.is_empty(), "{annotation}\n{report}");
+    }
+}
+
+#[test]
+fn deferred_validation_reports_marked_owned_components() {
+    for annotation in [": DynString", ""] {
+        let report = check_delayed_validation(
+            "{\n            let (ref a, mut b) = (5, 6)\n            a + b\n        }",
+            annotation,
+        );
+        assert_eq!(
+            report.matches("8-0120").count(),
+            8,
+            "{annotation}\n{report}"
+        );
+        assert_eq!(
+            report.matches("error[").count(),
+            8,
+            "{annotation}\n{report}"
+        );
+    }
+}
+
+#[test]
+fn deferred_validation_reports_misplaced_initializer_markers() {
+    for annotation in [": DynString", ""] {
+        let report = check_delayed_validation(
+            "{\n            var pair = (input, input)\n            let (a, b) = mut pair\n            a + b\n        }",
+            annotation,
+        );
+        assert_eq!(
+            report.matches("8-0124").count(),
+            4,
+            "{annotation}\n{report}"
+        );
+        assert_eq!(
+            report.matches("error[").count(),
+            4,
+            "{annotation}\n{report}"
+        );
     }
 }

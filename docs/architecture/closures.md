@@ -79,7 +79,9 @@ open until its arguments and effects are checked. A resumed check uses
 the original bindings, imports and effect providers. The enclosing closure
 supplies its own return type. Loop targets are lexical, so an argument
 that contains a loop's only `break` still determines whether that loop
-can finish.
+can finish. Access and binding checks run once the entire body has been
+checked, including arguments that introduce new bindings or consume an
+access when a method is selected.
 
 Ordinary overload resolution can outlive a finished closure. It can wait
 for a callee's effect row, but it can only reuse the caller's existing

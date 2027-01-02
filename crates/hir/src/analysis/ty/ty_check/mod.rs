@@ -1499,7 +1499,7 @@ fn infer_body_query<'db>(
         );
         return (Vec::new(), body);
     }
-    let Ok(mut checker) = TyChecker::new(db, owner) else {
+    let Ok(checker) = TyChecker::new(db, owner) else {
         return match owner {
             BodyOwner::Func(func, mode) => (
                 check_bodyless_func_effect_keys(db, func, mode),
@@ -1514,8 +1514,7 @@ fn infer_body_query<'db>(
         };
     };
 
-    checker.run();
-    let (mut diags, typed_body) = checker.finish();
+    let (mut diags, typed_body) = checker.run();
     diags.extend(check_unsafe_ops(db, owner, &typed_body));
     if let BodyOwner::Func(func, mode) = owner
         && func.is_const(db)
@@ -1962,6 +1961,7 @@ fn typed_body_for_bodyless_func<'db>(
         pat_ty: SecondaryMap::new(),
         expr_ty: SecondaryMap::new(),
         rejected_exprs: FxHashSet::default(),
+        rejected_stmts: FxHashSet::default(),
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashSet::default(),
         never_coercions: FxHashSet::default(),
@@ -1972,7 +1972,6 @@ fn typed_body_for_bodyless_func<'db>(
         operator_assigns: FxHashSet::default(),
         matched_places: FxHashSet::default(),
         inspected_places: FxHashSet::default(),
-        rejected_effect_calls: FxHashSet::default(),
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
@@ -2169,7 +2168,22 @@ impl<'db> TyChecker<'db> {
         Ok(checker)
     }
 
-    fn run(&mut self) {
+    fn run(mut self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+        self.check_root();
+        // A deferred argument can consume an access or introduce a binding.
+        // Validate the whole body only after expression checking is complete.
+        self.resolve_deferred();
+        self.check_access_uses();
+        self.check_marked_bindings();
+        self.report_initializer_markers();
+        self.check_access_captures();
+        for (_, _, diag) in std::mem::take(&mut self.missing_effects) {
+            self.push_diag(diag);
+        }
+        TyCheckerFinalizer::new(self).finish()
+    }
+
+    fn check_root(&mut self) {
         self.check_effect_param_keys_resolve();
         self.check_own_param_types();
         self.check_param_effect_names();
@@ -2219,9 +2233,6 @@ impl<'db> TyChecker<'db> {
                 self.consume_access(root_expr);
             }
         }
-        self.check_access_uses();
-        self.check_marked_bindings();
-        self.report_initializer_markers();
     }
 
     /// A closure may capture an access only of a `Copy` value, which it
@@ -2740,9 +2751,6 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-    }
-    fn finish(self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
-        TyCheckerFinalizer::new(self).finish()
     }
 
     pub(crate) fn snapshot_state(&mut self) -> TyCheckerSnapshot<'db> {
@@ -5835,8 +5843,9 @@ mod typed_body_tables {
         pub(super) assumptions: PredicateListId<'db>,
         pub(super) pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
         pub(super) expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
-        /// Diagnosed expressions whose types remain available for error recovery.
+        /// Rejected nodes can retain types for error recovery, but cannot be lowered.
         pub(super) rejected_exprs: FxHashSet<ExprId>,
+        pub(super) rejected_stmts: FxHashSet<StmtId>,
         pub(super) yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
         /// Index expressions naming an entry of a collection whose elements
         /// are places.
@@ -5863,8 +5872,6 @@ mod typed_body_tables {
         pub(super) matched_places: FxHashSet<ExprId>,
         /// The matched places whose patterns have no `ref` or `mut` binding.
         pub(super) inspected_places: FxHashSet<ExprId>,
-        /// Calls that could not supply all of the callee's effects.
-        pub(super) rejected_effect_calls: FxHashSet<env::PendingEffectsTarget>,
         /// `with` values whose resources the function's own authority covers.
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
@@ -6684,12 +6691,7 @@ impl<'db> TypedBody<'db> {
         expr: ExprId,
         expr_data: &Expr<'db>,
     ) -> Option<SmirLoweringIssue> {
-        if self
-            .tables
-            .rejected_effect_calls
-            .contains(&env::PendingEffectsTarget::Call(expr))
-            || self.tables.rejected_exprs.contains(&expr)
-        {
+        if self.tables.rejected_exprs.contains(&expr) {
             return Some(SmirLoweringIssue::InvalidExpr(expr));
         }
         let expr_ty = self.expr_ty(db, expr);
@@ -6789,21 +6791,10 @@ impl<'db> TypedBody<'db> {
         stmt: StmtId,
         stmt_data: &Stmt<'db>,
     ) -> Option<SmirLoweringIssue> {
-        if self
-            .tables
-            .rejected_effect_calls
-            .contains(&env::PendingEffectsTarget::Loop(stmt))
-        {
+        if self.tables.rejected_stmts.contains(&stmt) {
             return Some(SmirLoweringIssue::InvalidStmt(stmt));
         }
         match stmt_data {
-            Stmt::Break | Stmt::Continue
-                if closure_regions(db, self.body()?)
-                    .loop_target(stmt)
-                    .is_none() =>
-            {
-                Some(SmirLoweringIssue::InvalidStmt(stmt))
-            }
             Stmt::For(pat, expr, ..) if self.for_loop_plan(stmt).is_none() => {
                 let iterable_ty = self.expr_ty(db, *expr);
                 Some(
@@ -8671,6 +8662,7 @@ impl<'db> TypedBody<'db> {
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
             rejected_exprs: FxHashSet::default(),
+            rejected_stmts: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
@@ -8681,7 +8673,6 @@ impl<'db> TypedBody<'db> {
             operator_assigns: FxHashSet::default(),
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
-            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
@@ -9236,11 +9227,6 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
 impl<'db> TyCheckerFinalizer<'db> {
     fn new(mut checker: TyChecker<'db>) -> Self {
         let assumptions = checker.env.assumptions();
-        checker.resolve_deferred();
-        checker.check_access_captures();
-        for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
-            checker.push_diag(diag);
-        }
         let bounds = checker.env.take_path_bounds();
         let mut path_formed_types = checker.env.take_path_formed_types();
         let mut prober = env::Prober::new(

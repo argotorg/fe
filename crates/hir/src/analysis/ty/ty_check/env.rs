@@ -151,6 +151,7 @@ pub(crate) struct TyCheckEnv<'db> {
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
     rejected_exprs: FxHashSet<ExprId>,
+    rejected_stmts: FxHashSet<StmtId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     type_construct_lowerings: BTreeMap<ExprId, super::TypeConstructLowering<'db>>,
@@ -247,7 +248,6 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The compound assignments that assign their operator method's result
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
-    rejected_effect_calls: FxHashSet<PendingEffectsTarget>,
     covered_providers: FxHashSet<ExprId>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
@@ -424,6 +424,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_ty: SecondaryMap::new(),
             pending_dependency: None,
             rejected_exprs: FxHashSet::default(),
+            rejected_stmts: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             type_construct_lowerings: BTreeMap::new(),
@@ -472,7 +473,6 @@ impl<'db> TyCheckEnv<'db> {
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
-            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
@@ -1335,7 +1335,10 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
-        self.rejected_effect_calls.insert(call);
+        match call {
+            PendingEffectsTarget::Call(expr) => self.reject_expr_for_lowering(expr),
+            PendingEffectsTarget::Loop(stmt) => self.reject_stmt_for_lowering(stmt),
+        }
     }
 
     pub(super) fn call_effect_args_mut(
@@ -1929,6 +1932,10 @@ impl<'db> TyCheckEnv<'db> {
         self.rejected_exprs.insert(expr);
     }
 
+    pub(super) fn reject_stmt_for_lowering(&mut self, stmt: StmtId) {
+        self.rejected_stmts.insert(stmt);
+    }
+
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
         self.expr_ty[expr] = Some(typed);
     }
@@ -2269,6 +2276,7 @@ impl<'db> TyCheckEnv<'db> {
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
             rejected_exprs: self.rejected_exprs,
+            rejected_stmts: self.rejected_stmts,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
             never_coercions: self.never_coercions,
@@ -2279,7 +2287,6 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: self.operator_assigns,
             matched_places: self.matched_places,
             inspected_places: self.inspected_places,
-            rejected_effect_calls: self.rejected_effect_calls,
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
