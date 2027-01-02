@@ -1,7 +1,7 @@
 use core::MemBuffer
 use std::io::{BufReader, Display, Error, ErrorKind, Read, Stdout, Write}
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Net, Shutdown, SocketAddr, TcpListener, TcpStream}
-use std::time::Duration
+use std::time::{Clock, Duration}
 
 extern {
     fn fcntl(_ fd: i32, _ cmd: i32, ...) -> i32
@@ -18,7 +18,7 @@ const O_NONBLOCK: i32 = 4
 
 // Runs each `std::net` case on the loopback interface and prints what it
 // observed. Every socket binds port 0 of 127.0.0.1.
-pub fn main() -> i32 uses (out: mut Stdout, net: mut Net) {
+pub fn main() -> i32 uses (out: mut Stdout, net: mut Net, clock: Clock) {
     report("echo", echo())
     report("udp", udp())
     report("refused", refused())
@@ -106,16 +106,18 @@ fn read_timeout() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
 
 // Writes after the peer has closed the connection, each way, which leave
 // the process running.
-fn broken_pipe() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
+fn broken_pipe() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net, clock: Clock) {
     var listener = net.listen(loopback())?
     let addr = listener.local_addr()?
     var client = net.connect(addr)?
+    client.set_nodelay(true)?
     let (server, _) = listener.accept()?
     core::mem::drop(server)
     failure("broken pipe: client writes", write_after_close(mut client))
     let other = net.connect(addr)?
     let (server, _) = listener.accept()?
     var server = server
+    server.set_nodelay(true)?
     core::mem::drop(other)
     failure("broken pipe: server writes", write_after_close(mut server))
     // A pair of connected `AF_UNIX` stream sockets, made outside `std`.
@@ -130,22 +132,51 @@ fn broken_pipe() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
 // Reads the end of `stream`, whose peer has closed, then writes until a
 // write fails other than with `ConnectionReset`, which macOS may report once
 // for the peer's reset before later writes fail with `EPIPE`, which raises
-// `SIGPIPE` unless the socket keeps it from doing so.
-fn write_after_close(_ stream: mut TcpStream) -> Result<Error, ()> {
+// `SIGPIPE` unless the socket keeps it from doing so. On loopback the reset
+// may arrive asynchronously, so wait with bounded backoff up to a deadline.
+fn write_after_close(_ stream: mut TcpStream) -> Result<Error, ()> uses (clock: Clock) {
     var buf = MemBuffer::new(1)
-    if stream.read(buf.span())? != 0 {
-        return Result::Ok(())
+    match stream.read(buf.span()) {
+        Result::Ok(0) => {}
+        _ => return Result::Err(Error::new(ErrorKind::InvalidData)),
     }
-    for _ in 0..100 {
-        match stream.write_all(format!("x").span()) {
+    let payload = format!("x")
+    let deadline = clock.instant() + Duration::from_secs(5)
+    let max_delay = Duration::from_millis(50)
+    var delay = Duration::from_millis(1)
+    var attempts: u32 = 0
+    var saw_reset = false
+    while true {
+        if attempts > 0 && deadline.duration_since(clock.instant()).as_nanos() == 0 {
+            return Result::Err(Error::new(ErrorKind::TimedOut))
+        }
+        match stream.write_all(payload.span()) {
             Result::Ok(_) => {}
             Result::Err(error) => match error.kind() {
-                ErrorKind::ConnectionReset => {}
+                ErrorKind::ConnectionReset => {
+                    if !saw_reset {
+                        saw_reset = true
+                        attempts += 1
+                        continue
+                    }
+                }
                 _ => return Result::Err(error),
             },
         }
+        attempts += 1
+        if attempts < 2 {
+            continue
+        }
+        let remaining = deadline.duration_since(clock.instant())
+        if remaining.as_nanos() == 0 {
+            return Result::Err(Error::new(ErrorKind::TimedOut))
+        }
+        let pause = if delay < remaining { delay } else { remaining }
+        clock.sleep(pause)
+        let doubled = delay + delay
+        delay = if doubled < max_delay { doubled } else { max_delay }
     }
-    Result::Ok(())
+    Result::Err(Error::new(ErrorKind::TimedOut))
 }
 
 // A non-blocking listener, and the blocking stream it accepts.
