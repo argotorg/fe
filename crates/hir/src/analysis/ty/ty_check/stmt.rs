@@ -500,6 +500,10 @@ impl<'db> TyChecker<'db> {
                     .iter()
                     .flat_map(|call| self.rows_awaiting_inference(&call.callable))
                     .collect();
+                // The traversal holds the collection by its place. A
+                // separate producer, if present, is still evaluated by value.
+                self.env
+                    .record_place_use(plan.base, super::env::PlaceUse::Borrow);
                 self.env.register_for_loop_plan(stmt, plan);
                 if !waiting.is_empty() {
                     let site = self.pending_effect_site(&waiting);

@@ -1239,6 +1239,8 @@ impl<'db> TyChecker<'db> {
             // A projection's result is a place: `mut v.at(i)` opens an
             // access inside the projection's grant.
             self.consume_access(*lhs);
+            self.env
+                .record_place_use(*lhs, super::env::PlaceUse::Borrow);
 
             let place_ty = prop.ty;
             let borrow_provider = self.access_provider(*lhs);
@@ -1575,6 +1577,9 @@ impl<'db> TyChecker<'db> {
             if self.is_lossless_cast(from, to)
                 || self.is_provably_lossless_cast_expr(inner_expr, from, to)
             {
+                // A non-identity cast unwraps the operand down to its leaf.
+                self.env
+                    .record_place_use(inner_expr, super::env::PlaceUse::Read(from_leaf));
                 return self.finish_newtype_cast(expr, to);
             }
         }
@@ -2299,6 +2304,8 @@ impl<'db> TyChecker<'db> {
             // A provider confers authority over its place for the body; it
             // opens no access.
             self.consume_access(binding.value);
+            self.env
+                .record_place_use(binding.value, super::env::PlaceUse::Borrow);
             let is_mut = value_prop.is_mut;
             if self.provider_covered(binding.value) {
                 self.env.cover_provider(binding.value);

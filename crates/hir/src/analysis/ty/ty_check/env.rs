@@ -4,7 +4,7 @@ use crate::{
     },
     hir_def::{
         BinOp, Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, Mod, ModeMarker,
-        Partial, Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, UnOp, scope_graph::ScopeId,
+        Partial, Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -229,6 +229,8 @@ pub(crate) struct TyCheckEnv<'db> {
     consumed_accesses: FxHashSet<ExprId>,
     /// The places a pattern is matched against, which bind each component
     /// where it lies.
+    /// How typed operations use the place they take from a closure.
+    place_uses: FxHashMap<ExprId, PlaceUse<'db>>,
     matched_places: FxHashSet<ExprId>,
     /// The matched places whose patterns have no `ref` or `mut` binding.
     inspected_places: FxHashSet<ExprId>,
@@ -285,6 +287,12 @@ pub struct ClosureCapture<'db> {
 
 /// A site and the type of the value it takes from the environment.
 type CaptureValues<'db> = IndexSet<(ExprId, TyId<'db>)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum PlaceUse<'db> {
+    Borrow,
+    Read(TyId<'db>),
+}
 
 struct CaptureUse {
     expr: ExprId,
@@ -464,6 +472,7 @@ impl<'db> TyCheckEnv<'db> {
             pattern_status: SecondaryMap::with_default(PatternAnalysisStatus::Invalid),
             call_effect_args: SecondaryMap::new(),
             consumed_accesses: FxHashSet::default(),
+            place_uses: FxHashMap::default(),
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
             place_entries: FxHashSet::default(),
@@ -1231,6 +1240,7 @@ impl<'db> TyCheckEnv<'db> {
         prop: ExprProp<'db>,
         inspected: bool,
     ) {
+        self.record_place_use(expr, PlaceUse::Borrow);
         self.matched_places.insert(expr);
         if inspected {
             self.inspected_places.insert(expr);
@@ -1423,6 +1433,14 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    /// A place may supply a view or just one projected value. Temporaries
+    /// still evaluate their own operands, each with its own use.
+    pub(super) fn record_place_use(&mut self, expr: ExprId, usage: PlaceUse<'db>) {
+        if self.capture_owner().is_some() && self.expr_place(expr).is_some() {
+            self.place_uses.insert(expr, usage);
+        }
+    }
+
     pub(super) fn record_capture_place(&mut self, expr: ExprId) {
         let Some(owner) = self.capture_owner() else {
             return;
@@ -1505,7 +1523,10 @@ impl<'db> TyCheckEnv<'db> {
             site = parent;
             parents.next();
         }
-        if self.is_matched_place(site) {
+        if let Some(&usage) = self.place_uses.get(&site) {
+            if let PlaceUse::Read(ty) = usage {
+                values.insert((site, ty));
+            }
             return;
         }
 
@@ -1527,21 +1548,13 @@ impl<'db> TyCheckEnv<'db> {
             let Partial::Present(data) = self.expr_data(call) else {
                 break;
             };
-            match data {
-                Expr::Un(inner, UnOp::Ref | UnOp::Mut | UnOp::MaybeMut)
-                    if *inner == operand && self.is_consumed_access(operand) =>
-                {
-                    return;
-                }
-                Expr::Tuple(elems) => {
-                    let Some(index) = elems.iter().position(|&elem| elem == operand) else {
-                        break;
-                    };
-                    tuple_path.push(index);
-                    operand = call;
-                    continue;
-                }
-                _ => {}
+            if let Expr::Tuple(elems) = data {
+                let Some(index) = elems.iter().position(|&elem| elem == operand) else {
+                    break;
+                };
+                tuple_path.push(index);
+                operand = call;
+                continue;
             }
             let Some(argument) = super::call_like_expr_args(data, self.is_value_call(call))
                 .and_then(|args| args.iter().position(|&arg| arg == operand))

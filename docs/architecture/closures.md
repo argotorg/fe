@@ -61,7 +61,10 @@ use the components of `Collection`'s row `E`.
 A closure needs an owned call if its environment might carry an
 obligation or its body moves a value out of the environment.
 `ClosureCallKind::classify` uses the resolved parameter modes and
-the types of the components taken by value. Pattern bindings contribute
+the types of the components taken by value. A wrapper cast reads the
+projected leaf, while an identity cast takes the entire operand. A named
+effect provider and the base of a traversal are borrowed. Constructing a
+temporary evaluates its operands as usual. Pattern bindings contribute
 only the components taken. A nested closure takes whole bindings when
 building its environment. Unresolved copy requirements follow inference
 and substitution. A move known at the definition stays a move. Disposal

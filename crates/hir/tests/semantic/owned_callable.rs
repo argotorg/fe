@@ -2895,3 +2895,62 @@ fn result_projection_chain_preserves_grants_and_receiver_exclusivity() {
         }
     }
 }
+
+#[test]
+fn capture_use_distinguishes_projected_reads_from_whole_moves() {
+    let cast = r#"
+struct W { x: u256 }
+fn twice(_ w: own W) -> u256 {
+    let f = || w as u256
+    f() + f()
+}
+"#;
+    let provider = r#"
+struct Store { n: u256 }
+fn read() -> u256 uses (s: Store) { s.n }
+fn twice(_ store: own Store) -> u256 {
+    let f = || with (Store = store) { read() }
+    f() + f()
+}
+"#;
+    let iterate = r#"
+struct Item { n: u256 }
+fn twice(_ xs: own [Item; 2]) -> u256 {
+    let f = || {
+        var total: u256 = 0
+        for ref x in xs { total += x.n }
+        total
+    }
+    f() + f()
+}
+"#;
+    for source in [
+        cast.to_owned(),
+        cast.replace("w as u256", "w.x"),
+        provider.to_owned(),
+        provider.replace(
+            "|| with (Store = store) { read() }",
+            "|| {\n        let x = ref store\n        with (Store = x) { read() }\n    }",
+        ),
+        iterate.to_owned(),
+        iterate.replace(
+            "for ref x in xs",
+            "let held = ref xs\n        for ref x in held",
+        ),
+    ] {
+        let report = check_admission(&source, None);
+        assert!(report.text.is_empty(), "{source}\n{report}");
+    }
+    for source in [
+        cast.replace("w as u256", "w as W")
+            .replace("f() + f()", "f().x + f().x"),
+        provider.replace("= store)", "= { store })"),
+        iterate.replace("in xs", "in { xs }"),
+    ] {
+        let report = check_source(&source);
+        assert!(
+            report.contains("error[16-0002]") && !report.contains("error[16-0004]"),
+            "{source}\n{report}"
+        );
+    }
+}
