@@ -1087,3 +1087,73 @@ fn settle(_ item: own Outer) {
         "`item`.Wrapped.0.Ready.pending",
     );
 }
+
+#[test]
+fn variant_owner_try_tracks_the_payload_on_each_exit() {
+    let relay = r#"
+carry struct Ticket {}
+fn relay(_ x: own Option<Ticket>) -> Option<Ticket> {
+    var slot = x
+    let t = slot?
+    Option::Some(t)
+}
+"#;
+    for source in [relay.to_owned(), relay.replace("var slot", "let slot")] {
+        accepts(&source);
+        accepts(
+            &source
+                .replace("Option<Ticket>", "Result<Ticket, Ticket>")
+                .replace("Option::Some", "Result::Ok"),
+        );
+        rejects(
+            &source.replace("Option::Some(t)", "Option::None"),
+            "error[16-0020]",
+        );
+    }
+}
+
+#[test]
+fn variant_owner_shared_match_tracks_the_original_slot() {
+    for (view, subject) in [
+        ("", "slot"),
+        ("let held = ref slot", "held"),
+        ("let held = ref slot\n    let again = ref held", "again"),
+    ] {
+        let source = format!(
+            r#"
+carry struct Ticket {{}}
+enum Slot {{ Empty, Full(Ticket) }}
+fn settle(_ slot: own Slot) {{
+    {view}
+    match {subject} {{ Slot::Empty => (), Slot::Full(_) => core::panic() }}
+}}
+"#
+        );
+        accepts(&source);
+        rejects(&source.replace("core::panic()", "()"), "error[16-0020]");
+    }
+}
+
+#[test]
+fn variant_owner_reborrow_observes_the_slot_until_replacement() {
+    let source = r#"
+carry struct Ticket {}
+enum Slot { Empty, Full(Ticket) }
+fn refill(_ input: own Slot, _ fresh: own Ticket) -> Slot {
+    var slot = input
+    let held = ref slot
+    let again = ref held
+    match again {
+        Slot::Empty => (),
+        Slot::Full(_) => core::panic()
+    }
+    slot = Slot::Full(fresh)
+    slot
+}
+"#;
+    accepts(source);
+    rejects(
+        &source.replace(" -> Slot", "").replace("    slot\n", ""),
+        "error[16-0020]",
+    );
+}

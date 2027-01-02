@@ -998,7 +998,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                     Some((MoveKey::Root(root.index() as u32), path))
                 }
                 NPlaceBase::CapabilityTarget { carrier } => {
-                    self.carrier_key(carrier).map(|key| (key, path))
+                    self.observed_carrier(carrier).map(|key| (key, path))
                 }
                 _ => None,
             }
@@ -1435,6 +1435,18 @@ impl<'a, 'db> Analysis<'a, 'db> {
         edge
     }
 
+    /// A shared view observes the same variant as its unique referent.
+    /// Unlike a mutable carrier it cannot own or restore a move hole.
+    fn observed_carrier(&self, value: NValueId) -> Option<MoveKey> {
+        let [id] = self.direct(value)[..] else {
+            return None;
+        };
+        if self.tokens[id as usize].kind == TokenKind::Access {
+            return Some(MoveKey::Access(id));
+        }
+        self.carrier_key(value)
+    }
+
     /// Resolves `value` back to the tracked `(MoveKey, Path)` it was loaded
     /// from, if any.
     fn value_place_key_path(&self, value: NValueId) -> Option<(MoveKey, Path)> {
@@ -1468,7 +1480,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
             NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
             NPlaceBase::CapabilityTarget { carrier } => {
-                if let Some(key) = self.carrier_key(carrier) {
+                if let Some(key) = self.observed_carrier(carrier) {
                     return Some((key, suffix));
                 }
                 let (key, mut base_path) = self.value_place_key_path(carrier)?;
@@ -1552,7 +1564,16 @@ impl<'a, 'db> Analysis<'a, 'db> {
         if !self.may_be_linear(ty) {
             return;
         }
-        let Some((key, path)) = self.value_place_key_path(value) else {
+        let observed = if self.body.values[value.index()]
+            .ty
+            .as_capability(self.db)
+            .is_some()
+        {
+            self.observed_carrier(value).map(|key| (key, Path::new()))
+        } else {
+            self.value_place_key_path(value)
+        };
+        let Some((key, path)) = observed else {
             return;
         };
         let (key, path) = self.variant_owner(key, path);

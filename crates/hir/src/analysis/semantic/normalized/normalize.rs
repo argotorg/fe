@@ -1040,10 +1040,10 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                 }
             }
             SExpr::GetEnumTag { value } => NExpr::GetEnumTag {
-                value: self.read_operand(block, origin, *value, Some(ReadMode::Copy))?,
+                value: self.inspect_enum(block, origin, *value)?,
             },
             SExpr::IsEnumVariant { value, variant } => NExpr::IsEnumVariant {
-                value: self.read_operand(block, origin, *value, Some(ReadMode::Copy))?,
+                value: self.inspect_enum(block, origin, *value)?,
                 variant: *variant,
             },
             SExpr::CodeRegionOffset { target } => NExpr::CodeRegionOffset {
@@ -1776,6 +1776,23 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         Ok(NDataPath::new(projections.into_boxed_slice()))
     }
 
+    /// Observing a discriminant leaves its owner in place. An addressable
+    /// local therefore needs an inspection load with the same identity as
+    /// a pattern inspection, even when the tag itself fits in a scalar.
+    fn inspect_enum(
+        &mut self,
+        block: SBlockId,
+        origin: SemOrigin<'db>,
+        operand: SOperand,
+    ) -> Result<NOperand, NormalizeError<'db>> {
+        let mode = if self.ty_is_copy(self.normalized_local_ty(operand.value)) {
+            ReadMode::Copy
+        } else {
+            ReadMode::Read
+        };
+        self.read_operand(block, origin, operand, Some(mode))
+    }
+
     fn read_operand(
         &mut self,
         block: SBlockId,
@@ -1940,7 +1957,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                 cases,
                 default,
             } => NTerminatorKind::MatchEnum {
-                value: self.read_operand(block, raw.origin, *value, Some(ReadMode::Copy))?,
+                value: self.inspect_enum(block, raw.origin, *value)?,
                 enum_ty: self.instance.normalized_ty(self.db, *enum_ty),
                 cases: cases
                     .iter()
