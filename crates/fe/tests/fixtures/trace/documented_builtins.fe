@@ -1,0 +1,20 @@
+use std::abi::bytes_from_word
+
+// Größe der Wörter: naïve café, 日本語, 🙂
+
+msg WordMsg {
+    #[selector = 0x01]
+    Wrap { w: u256 } -> u256,
+}
+
+/// Wraps a word into ABI `bytes` and returns the byte length.
+///
+/// The contract uses the library file `abi.fe` of both `core` and `std`.
+pub contract WordWrap {
+    recv WordMsg {
+        Wrap { w } -> u256 {
+            let wrapped = bytes_from_word(w)
+            return wrapped.len() as u256
+        }
+    }
+}

@@ -5,7 +5,7 @@ use crate::origin::{
 };
 use crate::{
     SpannedHirDb,
-    hir_def::Body,
+    hir_def::{Body, ItemKind},
     span::lazy_spans::{LazyExprSpan, LazySpan, LazyStmtSpan},
 };
 
@@ -33,10 +33,15 @@ pub fn emit_hir_facts<'db>(
 ///
 /// This is intentionally HIR-owned even when a downstream phase calls it to
 /// attach its own origins to HIR keys.
+///
+/// `emitted_source_files` names the source files whose origin node and source
+/// file fact the caller already has. The files that this body adds are inserted
+/// into it, so each file is emitted, with its text, once per caller.
 pub fn emit_hir_body_facts_with_source_spans<'db>(
     db: &'db dyn SpannedHirDb,
     stable_body_key: &HirOriginBodyOwnerKey,
     body: Body<'db>,
+    emitted_source_files: &mut std::collections::BTreeSet<common::origin::OriginExportKey>,
 ) -> Vec<TraceFact> {
     let exprs = body.exprs(db).keys().collect::<Vec<_>>();
     let stmts = body.stmts(db).keys().collect::<Vec<_>>();
@@ -51,14 +56,13 @@ pub fn emit_hir_body_facts_with_source_spans<'db>(
             .copied()
             .map(|stmt| HirStmtOrigin::new(body, stmt)),
     );
-    let mut emitted_source_files = std::collections::BTreeSet::new();
     let mut line_starts_by_file = std::collections::BTreeMap::new();
     for expr in exprs {
         let origin = HirExprOrigin::new(body, expr).export_key(stable_body_key);
         push_hir_source_span_fact(
             db,
             &mut facts,
-            &mut emitted_source_files,
+            emitted_source_files,
             &mut line_starts_by_file,
             origin,
             LazyExprSpan::new(body, expr),
@@ -69,7 +73,7 @@ pub fn emit_hir_body_facts_with_source_spans<'db>(
         push_hir_source_span_fact(
             db,
             &mut facts,
-            &mut emitted_source_files,
+            emitted_source_files,
             &mut line_starts_by_file,
             origin,
             LazyStmtSpan::new(body, stmt),
@@ -100,13 +104,16 @@ fn push_hir_source_span_fact(
     if emitted_source_files.insert(file_key.clone()) {
         let text = span.file.text(db);
         facts.push(origin_node(file_key.clone(), file_key.kind()));
-        facts.push(TraceFact::SourceFile(SourceFileFact::new(
-            file_key.clone(),
-            source_file_uri(db, span.file),
-            source_file_display_name(db, span.file),
-            trace_content_hash(text.as_bytes()),
-            None,
-        )));
+        facts.push(TraceFact::SourceFile(
+            SourceFileFact::new(
+                file_key.clone(),
+                source_file_uri(db, span.file),
+                source_file_display_name(db, span.file),
+                trace_content_hash(text.as_bytes()),
+                None,
+            )
+            .with_contents(text),
+        ));
     }
     let line_starts = line_starts_by_file
         .entry(span.file)
@@ -115,6 +122,29 @@ fn push_hir_source_span_fact(
         return;
     };
     facts.push(TraceFact::SourceSpan(span_fact));
+}
+
+/// Emit the source range of the item that defines a contract, recorded for
+/// `origin`, together with the origin node and source file fact of its file
+/// unless `emitted_source_files` has them.
+///
+/// Emits nothing when the compiler has no source range for the item.
+pub fn emit_definition_source_span_facts<'db>(
+    db: &'db dyn SpannedHirDb,
+    definition: ItemKind<'db>,
+    origin: common::origin::OriginExportKey,
+    emitted_source_files: &mut std::collections::BTreeSet<common::origin::OriginExportKey>,
+) -> Vec<TraceFact> {
+    let mut facts = Vec::new();
+    push_hir_source_span_fact(
+        db,
+        &mut facts,
+        emitted_source_files,
+        &mut std::collections::BTreeMap::new(),
+        origin,
+        definition.span(),
+    );
+    facts
 }
 
 fn source_span_fact(

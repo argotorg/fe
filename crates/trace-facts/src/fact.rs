@@ -1081,6 +1081,10 @@ pub struct SourceFileFact {
     pub display_name: String,
     pub content_hash: String,
     pub source_id: Option<u32>,
+    /// The full source text, when the producer recorded it. `content_hash` is
+    /// the BLAKE3 digest of its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<String>,
 }
 
 impl SourceFileFact {
@@ -1097,7 +1101,14 @@ impl SourceFileFact {
             display_name: display_name.into(),
             content_hash: content_hash.into(),
             source_id,
+            contents: None,
         }
+    }
+
+    /// Records the full source text that `content_hash` covers.
+    pub fn with_contents(mut self, contents: impl Into<String>) -> Self {
+        self.contents = Some(contents.into());
+        self
     }
 }
 
@@ -1944,5 +1955,30 @@ mod tests {
 
         assert!(serde_json::from_str::<OriginNodeFact>(matching).is_ok());
         assert!(serde_json::from_str::<OriginNodeFact>(mismatched).is_err());
+    }
+
+    #[test]
+    fn source_file_contents_are_optional_on_the_wire() {
+        let file = SourceFileFact::new(
+            key("source.file", "demo", "file:0"),
+            "file:///demo.fe",
+            "demo.fe",
+            "blake3:00",
+            None,
+        );
+        let without = serde_json::to_value(&file).unwrap();
+        assert!(without.get("contents").is_none());
+        assert_eq!(
+            serde_json::from_value::<SourceFileFact>(without).unwrap(),
+            file
+        );
+
+        let with = file.with_contents("contract Demo {}\n");
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["contents"], "contract Demo {}\n");
+        assert_eq!(
+            serde_json::from_value::<SourceFileFact>(json).unwrap(),
+            with
+        );
     }
 }

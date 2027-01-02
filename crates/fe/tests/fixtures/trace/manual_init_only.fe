@@ -1,0 +1,7 @@
+use core::ptr
+use std::evm::{Evm, RawOps}
+
+#[contract_init(Solo)]
+fn init() uses (evm: mut Evm) {
+    evm.return_data(data: ptr::MemSpan::empty())
+}

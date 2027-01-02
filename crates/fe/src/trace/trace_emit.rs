@@ -525,7 +525,8 @@ mod tests {
 
         let snapshot = TraceSnapshot::new(bundle).unwrap();
         let debug_bundle = debug_export::DebugBundle::from_snapshot(&snapshot);
-        let artifact = debug_export::emit_ethdebug_artifact(&debug_bundle).unwrap();
+        let export = debug_export::emit_ethdebug_export(&debug_bundle).unwrap();
+        let artifact = export.document;
         let environments = artifact
             .programs
             .iter()
@@ -533,7 +534,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(environments.contains(&debug_export::EthdebugEnvironment::Call));
         assert!(environments.contains(&debug_export::EthdebugEnvironment::Create));
-        let create_program = artifact
+        let alpha_creation = export
+            .attribution
             .programs
             .iter()
             .find(|program| {
@@ -541,6 +543,15 @@ mod tests {
                     && program.id.contains("contract:Alpha")
             })
             .expect("creation code must become an ethdebug create program");
+        let create_program = artifact
+            .programs
+            .iter()
+            .find(|program| {
+                program.environment == alpha_creation.environment
+                    && program.contract.name == alpha_creation.contract
+            })
+            .expect("the create program must be in the document");
+        assert_eq!(create_program.contract.name, "Alpha");
         assert!(!create_program.instructions.is_empty());
         assert!(
             create_program
