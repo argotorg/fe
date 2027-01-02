@@ -50,6 +50,27 @@ type F = Fam<trait Fn(Fam<trait FnMut(u8, // inner argument
 }
 
 #[test]
+fn trailing_comments_on_items_format_in_one_pass() {
+    let config = Config::default();
+    for source in [
+        include_str!("fixtures/trailing_comments_on_items.fe"),
+        include_str!("fixtures/long_trailing_comments_on_items.fe"),
+        include_str!("fixtures/comment_after_inner_attribute.fe"),
+    ] {
+        let formatted = format_str(source, &config).expect("format should succeed");
+        let second = format_str(&formatted, &config).expect("reformat should succeed");
+        assert_eq!(formatted, second);
+    }
+}
+
+#[test]
+fn comment_after_only_an_inner_attribute_is_not_a_trailing_comment() {
+    let formatted =
+        format_str("#![cold]\n// own line\n", &Config::default()).expect("format should succeed");
+    assert!(formatted.contains("\n// own line"), "{formatted:?}");
+}
+
+#[test]
 fn comments_between_methods_format_in_one_pass() {
     let config = Config::default();
     for modifier in ["pub ", "unsafe ", "pub unsafe "] {

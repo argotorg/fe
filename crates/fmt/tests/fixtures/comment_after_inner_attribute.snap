@@ -1,0 +1,14 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/comment_after_inner_attribute.fe
+---
+#![cold]
+// own line
+fn a() {} // after function
+
+mod inner {
+    #![cold]
+    // own line in a module
+    fn b() {}
+}

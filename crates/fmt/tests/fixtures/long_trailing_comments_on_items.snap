@@ -1,0 +1,27 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/long_trailing_comments_on_items.fe
+---
+use core::ops::{Add, Sub, Mul} // a long comment that makes this line wider than the limit of one hundred columns
+const IS_SMALL: bool = LOWER_BOUND < UPPER_BOUND // a long comment that makes this line wider than the limit of one hundred columns
+type Word = Pair<u256, u8> // a long comment that makes this line wider than the limit of one hundred columns
+struct Point { x: u256 } // a long comment that makes this line wider than the limit of one hundred columns
+static_assert(SIZE < LIMIT) // a long comment that makes this line wider than the limit of one hundred columns
+pub mod generated with (Generator<u256, u8>) // a long comment that makes this line wider than the limit of one hundred columns
+pub mod built = LOWER_BOUND < UPPER_BOUND // a long comment that makes this line wider than the limit of one hundred columns
+
+trait Shape {
+    const SMALL: bool = LOWER < UPPER // a long comment that makes this line wider than the limit of one hundred columns
+    fn area(self, scale: u256) -> u256 // a long comment that makes this line wider than the limit of one hundred columns
+}
+
+extern {
+    fn read(loc: *u32, len: usize) -> usize // a long comment that makes this line wider than the limit of one hundred columns
+}
+
+contract Safe {
+    total: Pair<u256, u256>, // a long comment that makes this line wider than the limit of one hundred columns
+
+    init(a: u256) {} // a long comment that makes this line wider than the limit of one hundred columns
+}

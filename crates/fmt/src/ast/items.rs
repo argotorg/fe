@@ -11,6 +11,7 @@ use parser::{
 use super::types::{
     Doc, ToDoc, TokenPiece, block_list_auto, block_list_spaced_auto, block_list_with_comments,
     hardlines, has_comment_tokens, intersperse, newline_count, token_doc, token_doc_until_token,
+    trailing_comment,
 };
 
 macro_rules! token_doc_item_like_if_comments {
@@ -260,15 +261,6 @@ fn where_doc<'a, N: ast::WhereClauseOwner + AstNode>(
     }
 }
 
-fn is_module_request(item: &parser::SyntaxNode) -> bool {
-    ast::Item::cast(item.clone()).is_some_and(|item| match item.kind() {
-        Some(ast::ItemKind::Mod(m)) => {
-            m.generate_provider().is_some() || m.generate_expr().is_some()
-        }
-        _ => false,
-    })
-}
-
 /// Format a block of items `{ ... }`, preserving whether there was a blank line
 /// between entries in the source (2+ newlines => one blank line; otherwise none).
 /// Takes a syntax node and a function to cast child nodes to the item type.
@@ -284,7 +276,7 @@ fn block_items_doc<'a, T: ToDoc>(
     let mut inner = alloc.nil();
     let mut pending_newlines = 0usize;
     let mut is_first = true;
-    let mut after_module_request = false;
+    let mut after_item = false;
 
     for child in syntax.children_with_tokens() {
         let entry_doc = match child {
@@ -299,7 +291,7 @@ fn block_items_doc<'a, T: ToDoc>(
                     .filter_map(NodeOrToken::into_token)
                     .map(|token| newline_count(token.text()))
                     .sum::<usize>();
-                after_module_request = is_module_request(&node);
+                after_item = node.kind() != SyntaxKind::AttrList;
                 if node.kind() == SyntaxKind::AttrList {
                     // A module's inner attributes (`#![...]`), one per line,
                     // each kept exactly as written so string arguments keep
@@ -327,14 +319,15 @@ fn block_items_doc<'a, T: ToDoc>(
                 }
                 SyntaxKind::WhiteSpace => None,
                 SyntaxKind::Comment | SyntaxKind::DocComment => {
-                    let comment = alloc.text(ctx.snippet(token.text_range()).trim_end());
-                    let inline = after_module_request && pending_newlines == 0;
-                    after_module_request = false;
+                    let comment = ctx.snippet(token.text_range()).trim_end();
+                    let inline =
+                        after_item && pending_newlines == 0 && token.kind() == SyntaxKind::Comment;
+                    after_item = false;
                     if inline {
-                        inner = inner.append(alloc.text(" ")).append(comment);
+                        inner = inner.append(trailing_comment(alloc, comment));
                         None
                     } else {
-                        Some(comment)
+                        Some(alloc.text(comment))
                     }
                 }
                 _ => None,
@@ -377,7 +370,7 @@ impl ToDoc for ast::Root {
         let mut result = alloc.nil();
         let mut pending_newlines = 0usize;
         let mut is_first = true;
-        let mut after_module_request = false;
+        let mut after_item = false;
 
         for child in self.syntax().children_with_tokens() {
             match child {
@@ -390,14 +383,14 @@ impl ToDoc for ast::Root {
                     is_first = false;
 
                     if let Some(item_list) = ast::ItemList::cast(node.clone()) {
-                        after_module_request = item_list
+                        after_item = item_list
                             .syntax()
                             .last_child_or_token()
                             .and_then(NodeOrToken::into_node)
-                            .is_some_and(|item| is_module_request(&item));
+                            .is_some_and(|last| last.kind() != SyntaxKind::AttrList);
                         result = result.append(item_list.to_doc(ctx));
                     } else {
-                        after_module_request = false;
+                        after_item = false;
                         result = result.append(alloc.text(ctx.snippet(node.text_range())));
                     }
                 }
@@ -411,16 +404,20 @@ impl ToDoc for ast::Root {
                             continue;
                         }
                         _ => {
-                            if after_module_request
+                            if after_item
                                 && pending_newlines == 0
                                 && token.kind() == SyntaxKind::Comment
                             {
-                                result = result.append(alloc.text(" "));
-                            } else if !is_first {
+                                after_item = false;
+                                let comment = ctx.snippet(token.text_range()).trim_end();
+                                result = result.append(trailing_comment(alloc, comment));
+                                continue;
+                            }
+                            if !is_first {
                                 // Collapse multiple blank lines to one
                                 result = result.append(hardlines(alloc, pending_newlines));
                             }
-                            after_module_request = false;
+                            after_item = false;
                             pending_newlines = 0;
                             is_first = false;
 
@@ -452,12 +449,12 @@ impl ToDoc for ast::ItemList {
         let mut result = alloc.nil();
         let mut pending_newlines = 0usize;
         let mut is_first = true;
-        let mut after_module_request = false;
+        let mut after_item = false;
 
         for child in self.syntax().children_with_tokens() {
             match child {
                 NodeOrToken::Node(node) => {
-                    after_module_request = is_module_request(&node);
+                    after_item = node.kind() != SyntaxKind::AttrList;
                     let doc = ast::Item::cast(node.clone())
                         .map(|item| item.to_doc(ctx))
                         .or_else(|| {
@@ -480,13 +477,16 @@ impl ToDoc for ast::ItemList {
                     if token.kind() == SyntaxKind::Newline {
                         pending_newlines = newline_count(ctx.snippet(token.text_range()));
                     } else if token.kind() == SyntaxKind::Comment {
-                        if after_module_request && pending_newlines == 0 {
-                            result = result.append(alloc.text(" "));
-                        } else if !is_first {
+                        if after_item && pending_newlines == 0 {
+                            after_item = false;
+                            result = result.append(trailing_comment(alloc, ctx.token(&token)));
+                            continue;
+                        }
+                        if !is_first {
                             // Collapse multiple blank lines to one
                             result = result.append(hardlines(alloc, pending_newlines));
                         }
-                        after_module_request = false;
+                        after_item = false;
                         pending_newlines = 0;
                         is_first = false;
                         result = result.append(alloc.text(ctx.token(&token)));
@@ -990,8 +990,10 @@ impl ToDoc for ast::ContractFields {
         let mut result = alloc.nil();
         let mut pending_newlines = 0usize;
         let mut is_first = true;
+        let mut after_field = false;
 
         for child in self.syntax().children_with_tokens() {
+            after_field |= child.as_node().is_some();
             let entry_doc = match child {
                 NodeOrToken::Node(node) => ast::DeclListElement::<ast::RecordFieldDef>::cast(node)
                     .map(|field| field.to_doc(ctx).append(alloc.text(","))),
@@ -1002,7 +1004,17 @@ impl ToDoc for ast::ContractFields {
                     }
                     SyntaxKind::WhiteSpace | SyntaxKind::Comma => None,
                     SyntaxKind::Comment | SyntaxKind::DocComment => {
-                        Some(alloc.text(ctx.snippet(token.text_range()).trim_end()))
+                        let comment = ctx.snippet(token.text_range()).trim_end();
+                        if after_field
+                            && pending_newlines == 0
+                            && token.kind() == SyntaxKind::Comment
+                        {
+                            after_field = false;
+                            result = result.append(trailing_comment(alloc, comment));
+                            None
+                        } else {
+                            Some(alloc.text(comment))
+                        }
                     }
                     _ => None,
                 },
@@ -1078,6 +1090,7 @@ impl ToDoc for ast::Contract {
         let mut pending_newlines = 0usize;
         let mut is_first = true;
         let mut in_body = false;
+        let mut after_entry = false;
 
         for child in self.syntax().children_with_tokens() {
             match child {
@@ -1113,6 +1126,7 @@ impl ToDoc for ast::Contract {
                     }
 
                     pending_newlines = 0;
+                    after_entry = true;
                     inner = inner.append(entry_doc);
                 }
                 NodeOrToken::Token(token) => match token.kind() {
@@ -1121,7 +1135,17 @@ impl ToDoc for ast::Contract {
                     }
                     SyntaxKind::WhiteSpace => continue,
                     SyntaxKind::Comment | SyntaxKind::DocComment => {
-                        let comment_doc = alloc.text(ctx.snippet(token.text_range()).trim_end());
+                        let comment = ctx.snippet(token.text_range()).trim_end();
+
+                        if after_entry
+                            && pending_newlines == 0
+                            && token.kind() == SyntaxKind::Comment
+                        {
+                            after_entry = false;
+                            inner = inner.append(trailing_comment(alloc, comment));
+                            continue;
+                        }
+                        after_entry = false;
 
                         if is_first {
                             inner = inner.append(alloc.hardline());
@@ -1131,7 +1155,7 @@ impl ToDoc for ast::Contract {
                         }
 
                         pending_newlines = 0;
-                        inner = inner.append(comment_doc);
+                        inner = inner.append(alloc.text(comment));
                     }
                     _ => continue,
                 },

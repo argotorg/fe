@@ -123,6 +123,17 @@ pub(crate) fn hardlines<'a>(alloc: &'a RcAllocator, count: usize) -> Doc<'a> {
     }
 }
 
+/// A `//` comment that stays on the line of the code it follows. It has no
+/// width in the layout, so a long comment does not break that code.
+pub(crate) fn trailing_comment<'a>(alloc: &'a RcAllocator, comment: &'a str) -> Doc<'a> {
+    // `alloc.text` already wraps non-ASCII text in `RenderLen`, which cannot be nested.
+    let zero_width = |text| {
+        let text = pretty::Doc::BorrowedText(text);
+        DocBuilder(alloc, pretty::Doc::RenderLen(0, text.into()).into())
+    };
+    zero_width(" ").append(zero_width(comment))
+}
+
 pub(crate) fn newline_count(text: &str) -> usize {
     text.bytes().filter(|b| *b == b'\n').count()
 }
