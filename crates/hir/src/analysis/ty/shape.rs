@@ -304,12 +304,26 @@ impl<'db> Shape<'db> {
         accepts: &mut impl FnMut(TyId<'db>, TyId<'db>) -> bool,
     ) -> bool {
         match (self, target) {
-            (Self::Sum { ty: from, arg, payload: source, .. }, Self::Sum { ty: to, payload: target, .. }) => {
+            (
+                Self::Sum {
+                    ty: from,
+                    arg,
+                    payload: source,
+                    ..
+                },
+                Self::Sum {
+                    ty: to,
+                    payload: target,
+                    ..
+                },
+            ) => {
                 (*arg != SumKind::Result.payload_arg()
                     || accepts(from.generic_args(db)[0], to.generic_args(db)[0]))
                     && source.failures_match(db, target, accepts)
             }
-            (Self::Tuple(source), Self::Tuple(target)) => source.iter().zip(target)
+            (Self::Tuple(source), Self::Tuple(target)) => source
+                .iter()
+                .zip(target)
                 .all(|(from, to)| from.failures_match(db, to, accepts)),
             _ => true,
         }

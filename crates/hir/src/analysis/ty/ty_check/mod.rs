@@ -3700,9 +3700,12 @@ impl<'db> TyChecker<'db> {
                 span: pending.expr.span(self.body()).into(),
             });
         }
-        match self.check_pending_signature(pending, candidate.method, inst, recv_ty, expr_ty, parts) {
+        match self.check_pending_signature(pending, candidate.method, inst, recv_ty, expr_ty, parts)
+        {
             MethodOutcome::Registered => {}
-            MethodOutcome::PendingInput => self.env.defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input),
+            MethodOutcome::PendingInput => self
+                .env
+                .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input),
             MethodOutcome::Rejected => self.env.reject_expr_for_lowering(pending.expr),
         }
     }
@@ -3812,14 +3815,18 @@ impl<'db> TyChecker<'db> {
     /// consumers assumed. A request for mutable access belongs to the
     /// selected call, under the same effect policy as its other operands.
     fn confirm_projection(&mut self, expr: ExprId, selected: &Callable<'db>) -> Result<bool, ()> {
-        let Some(DeferredResult::AwaitingConfirmation(preview)) = self.deferred_results.get(&expr) else {
+        let Some(DeferredResult::AwaitingConfirmation(preview)) = self.deferred_results.get(&expr)
+        else {
             return Ok(false);
         };
         let snapshot = self.table.snapshot();
         if preview.callable_def() == selected.callable_def()
             && let (Some(prior), Some(actual)) = (preview.trait_inst(), selected.trait_inst())
             && self.table.unify(actual, prior).is_ok()
-            && self.table.unify(selected.ty(self.db), preview.ty(self.db)).is_ok()
+            && self
+                .table
+                .unify(selected.ty(self.db), preview.ty(self.db))
+                .is_ok()
         {
             self.table.commit(snapshot);
             let demand = preview.mode() == Some(BorrowKind::Mut);

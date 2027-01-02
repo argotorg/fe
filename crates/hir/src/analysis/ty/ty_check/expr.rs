@@ -17,8 +17,8 @@ use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
     BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
-    DeferredResult, EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
-    ValuePathRef,
+    DeferredResult, EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering,
+    SumShapeOp, Typeable, ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
@@ -3180,7 +3180,10 @@ impl<'db> TyChecker<'db> {
         span: DynLazySpan<'db>,
         deferral: MethodDeferral,
     ) -> Option<ExprProp<'db>> {
-        let typed = if matches!(self.deferred_results.get(&expr), Some(DeferredResult::AwaitingConfirmation(_))) {
+        let typed = if matches!(
+            self.deferred_results.get(&expr),
+            Some(DeferredResult::AwaitingConfirmation(_))
+        ) {
             self.env
                 .typed_expr(expr)
                 .expect("a projection awaiting confirmation is typed")
@@ -3251,8 +3254,10 @@ impl<'db> TyChecker<'db> {
             }
         }
         if !self.deferred_results.contains_key(&expr) {
-            let result = self.preview_projection(expr, receiver_ty, typed.ty)
-                .map_or(DeferredResult::AwaitingSelection, DeferredResult::AwaitingConfirmation);
+            let result = self.preview_projection(expr, receiver_ty, typed.ty).map_or(
+                DeferredResult::AwaitingSelection,
+                DeferredResult::AwaitingConfirmation,
+            );
             self.deferred_results.insert(expr, result);
         }
         if !args.is_empty() {
@@ -3275,11 +3280,17 @@ impl<'db> TyChecker<'db> {
 
     /// Only the result may guide consumers. Checking even one argument here
     /// could raise a producer's effect before the method has been selected.
-    fn preview_projection(&mut self, expr: ExprId, receiver: TyId<'db>, result: TyId<'db>) -> Option<Box<Callable<'db>>> {
+    fn preview_projection(
+        &mut self,
+        expr: ExprId,
+        receiver: TyId<'db>,
+        result: TyId<'db>,
+    ) -> Option<Box<Callable<'db>>> {
         let &(method, owner) = self.projection_methods.get(&expr)?;
         let inst = self.trait_inst_for_receiver(owner, receiver);
         let ty = self.instantiate_trait_method_to_term(method, receiver, inst);
-        let signature = Callable::new(self.db, ty, expr.span(self.body()).into(), Some(inst)).ok()?;
+        let signature =
+            Callable::new(self.db, ty, expr.span(self.body()).into(), Some(inst)).ok()?;
         let ret = self.normalize_ty(signature.ret_ty(self.db));
         self.table.unify(result, ret).ok()?;
         let prop = self.call_result(&signature, ret);
@@ -5434,7 +5445,10 @@ impl<'db> TyChecker<'db> {
         } else {
             self.env.register_semantic_call(expr, callable);
             if require_mut && self.select_mut_call(expr, result.clone()) {
-                return self.env.typed_expr(expr).expect("the selected call has a result");
+                return self
+                    .env
+                    .typed_expr(expr)
+                    .expect("the selected call has a result");
             }
         }
         result

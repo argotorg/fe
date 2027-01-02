@@ -5,8 +5,8 @@
 //! `if`, `match` and `with` yield through their tails. Each yield site's shape
 //! is recorded for lowering.
 use super::{
-    Callable, DeferredResult, EffectArgTarget, ExprProp, SumShapeOp, TraitObligationOutcome, TyChecker,
-    ValuePathRef,
+    Callable, DeferredResult, EffectArgTarget, ExprProp, SumShapeOp, TraitObligationOutcome,
+    TyChecker, ValuePathRef,
     callable::place_borrow_suggestion,
     env::{TraitObligation, TraitObligationOrigin},
 };
@@ -92,10 +92,13 @@ impl<'db> TyChecker<'db> {
         }
         // A projection call or `ref p`/`mut p` grants its own accesses.
         if let Some(given) = &prop.shape {
-            if given.grants(self.db, shape)
-                && given.failures_match(self.db, shape, &mut |from, to| self.can_forward_error(from, to)) {
-                self.consume_access(expr);
-            } else {
+            // Even an incompatible grant is used as an access at this site.
+            self.consume_access(expr);
+            if !given.grants(self.db, shape)
+                || !given.failures_match(self.db, shape, &mut |from, to| {
+                    self.can_forward_error(from, to)
+                })
+            {
                 self.invalid_yield(expr, shape);
             }
             return;
@@ -169,7 +172,8 @@ impl<'db> TyChecker<'db> {
         }
         // Remember the consumer's demand. Only the selected method can
         // impose it on its receiver, arguments, bounds and effect providers.
-        if let Some(DeferredResult::AwaitingConfirmation(signature)) = self.deferred_results.get_mut(&expr)
+        if let Some(DeferredResult::AwaitingConfirmation(signature)) =
+            self.deferred_results.get_mut(&expr)
             && signature.mode() == Some(BorrowKind::Ref)
         {
             signature.set_mode(Some(BorrowKind::Mut));

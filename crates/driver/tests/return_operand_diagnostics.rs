@@ -76,9 +76,12 @@ fn convert(_ t: own {input}) -> {output} {{
                             return false;
                         };
                         entry.causes.iter().any(|issue| {
-                            let SmirLoweringIssue::InvalidStmt(stmt) = *issue else { return false };
+                            let SmirLoweringIssue::InvalidStmt(stmt) = *issue else {
+                                return false;
+                            };
                             stmt.span(body).resolve(&db).is_some_and(|span| {
-                                span.file == file && std::ops::Range::<usize>::from(span.range) == expected
+                                span.file == file
+                                    && std::ops::Range::<usize>::from(span.range) == expected
                             })
                         })
                     }),

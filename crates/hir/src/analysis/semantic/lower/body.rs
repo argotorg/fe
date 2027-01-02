@@ -1167,7 +1167,12 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         )
     }
 
-    fn branch_on_variant(&mut self, origin: SemOrigin<'db>, value: SValueId, variant: u16) -> (SBlockId, SBlockId) {
+    fn branch_on_variant(
+        &mut self,
+        origin: SemOrigin<'db>,
+        value: SValueId,
+        variant: u16,
+    ) -> (SBlockId, SBlockId) {
         let cond = self.emit_expr_with_origin(
             origin,
             TyId::bool(self.db),
@@ -1177,7 +1182,15 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             },
         );
         let (then_bb, else_bb) = (self.new_block(), self.new_block());
-        self.set_terminator(self.current, origin, STerminatorKind::Branch { cond, then_bb, else_bb });
+        self.set_terminator(
+            self.current,
+            origin,
+            STerminatorKind::Branch {
+                cond: SOperand::synthetic(cond),
+                then_bb,
+                else_bb,
+            },
+        );
         (then_bb, else_bb)
     }
 
@@ -1257,15 +1270,35 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         let ty = to.carrier_ty(db);
         match (from, to) {
             (Shape::Tuple(source), Shape::Tuple(target)) => {
-                let fields = source.iter().zip(target).enumerate().map(|(idx, (part, required))| {
-                    let field = self.emit_expr_with_origin(origin, part.carrier_ty(db), SExpr::Field {
-                        base: SOperand::synthetic(value), field: FieldIndex(idx as u16),
-                    });
-                    SOperand::synthetic(self.forward_grant(origin, field, part, required))
-                }).collect();
+                let fields = source
+                    .iter()
+                    .zip(target)
+                    .enumerate()
+                    .map(|(idx, (part, required))| {
+                        let field = self.emit_expr_with_origin(
+                            origin,
+                            part.carrier_ty(db),
+                            SExpr::Field {
+                                base: SOperand::synthetic(value),
+                                field: FieldIndex(idx as u16),
+                            },
+                        );
+                        SOperand::synthetic(self.forward_grant(origin, field, part, required))
+                    })
+                    .collect();
                 self.emit_expr_with_origin(origin, ty, SExpr::AggregateMake { ty, fields })
             }
-            (Shape::Sum { ty: sum, arg, variant, payload: source }, Shape::Sum { payload: target, .. }) => {
+            (
+                Shape::Sum {
+                    ty: sum,
+                    arg,
+                    variant,
+                    payload: source,
+                },
+                Shape::Sum {
+                    payload: target, ..
+                },
+            ) => {
                 let (success, failure) = self.branch_on_variant(origin, value, *variant);
                 let join = self.new_block();
                 let result = self.alloc_temp(ty);
@@ -1276,7 +1309,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                         Some(source.carrier_ty(db))
                     } else if *arg == SumKind::Result.payload_arg() {
                         let error = sum.generic_args(db)[0];
-                        if normalize_ty(db, error, self.body.scope(), self.assumptions).is_never(db) {
+                        if normalize_ty(db, error, self.body.scope(), self.assumptions).is_never(db)
+                        {
                             self.set_synthetic_terminator(block, STerminatorKind::Unreachable);
                             self.take_drop_scope();
                             continue;
@@ -1285,19 +1319,34 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     } else {
                         None
                     };
-                    let fields = field.map(|field_ty| {
-                        let field = self.emit_expr_with_origin(origin, field_ty, SExpr::ExtractEnumField {
-                            value: SOperand::synthetic(value), variant: VariantIndex(tag), field: FieldIndex(0),
-                        });
-                        SOperand::synthetic(if tag == *variant {
-                            self.forward_grant(origin, field, source, target)
-                        } else {
-                            field
+                    let fields = field
+                        .map(|field_ty| {
+                            let field = self.emit_expr_with_origin(
+                                origin,
+                                field_ty,
+                                SExpr::ExtractEnumField {
+                                    value: SOperand::synthetic(value),
+                                    variant: VariantIndex(tag),
+                                    field: FieldIndex(0),
+                                },
+                            );
+                            SOperand::synthetic(if tag == *variant {
+                                self.forward_grant(origin, field, source, target)
+                            } else {
+                                field
+                            })
                         })
-                    }).into_iter().collect();
-                    let sum = self.emit_expr_with_origin(origin, ty, SExpr::EnumMake {
-                        enum_ty: ty, variant: VariantIndex(tag), fields,
-                    });
+                        .into_iter()
+                        .collect();
+                    let sum = self.emit_expr_with_origin(
+                        origin,
+                        ty,
+                        SExpr::EnumMake {
+                            enum_ty: ty,
+                            variant: VariantIndex(tag),
+                            fields,
+                        },
+                    );
                     self.assign_branch_result(result, SOperand::synthetic(sum));
                     self.pop_drop_scope(None);
                     self.set_synthetic_terminator(self.current, STerminatorKind::Goto(join));
