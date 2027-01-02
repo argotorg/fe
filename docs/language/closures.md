@@ -159,4 +159,9 @@ under `with (Store = a)` and passed to a higher-order function called under
 effect itself. A row the body needs, such as `C::E` of a collection it
 captures, is part of the closure's row too.
 
+If an overloaded method is selected only after the closure's effects have
+been inferred, the method can use an effect already in the row. It cannot
+add one or change a read to a mutable use. Give the receiver a concrete
+type inside the closure to let the compiler select the method earlier.
+
 A closure cannot be used in a constant context.

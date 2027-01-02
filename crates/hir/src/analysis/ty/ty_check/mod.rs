@@ -132,7 +132,7 @@ use crate::analysis::semantic::{
 };
 use crate::analysis::ty::ty_def::{ClosureCallKind, ClosureDef, ClosureTy, TyBase, TyData};
 use crate::analysis::ty::{
-    closure::{CallableTrait, CallableValue},
+    closure::{CallableTrait, CallableValue, ClosureRegions, closure_regions},
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
         const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
@@ -2026,6 +2026,9 @@ pub struct TyChecker<'db> {
     pub(crate) env: TyCheckEnv<'db>,
     pub(crate) table: UnificationTable<'db>,
     expected: TyId<'db>,
+    /// Control flow belongs to the lexical body, independently of when
+    /// inference visits an argument or resumes a call.
+    closure_results: FxHashMap<ExprId, TyId<'db>>,
     /// The return shape of the projection being checked.
     projection_shape: Option<Shape<'db>>,
     /// Whether the body yields with `yield` statements. Every yield is then
@@ -2875,6 +2878,18 @@ impl<'db> TyChecker<'db> {
                 )
                 .then_some(AddressSpace::Memory)
             })
+    }
+
+    fn regions(&self) -> &'db ClosureRegions {
+        closure_regions(self.db, self.body())
+    }
+
+    /// A closure has its own result and is never a projection.
+    fn return_target(&self, region: Option<ExprId>) -> (TyId<'db>, Option<&Shape<'db>>) {
+        match region {
+            Some(closure) => (self.closure_results[&closure], None),
+            None => (self.expected, self.projection_shape.as_ref()),
+        }
     }
 
     fn has_dead_inference_keys<T>(&self, value: &T) -> bool
@@ -4074,16 +4089,17 @@ impl<'db> TyChecker<'db> {
                 .map(|shape| normalize_ty(db, shape.clone(), env.scope(), env.assumptions())),
             _ => None,
         };
-        let explicit_yields = env
-            .body()
-            .stmts(db)
-            .values()
-            .any(|stmt| matches!(stmt, Partial::Present(crate::hir_def::Stmt::Yield(_))));
+        let body = env.body();
+        let explicit_yields = body.stmts(db).iter().any(|(stmt, data)| {
+            matches!(data, Partial::Present(Stmt::Yield(_)))
+                && closure_regions(db, body).stmt(stmt).is_none()
+        });
         Self {
             refutable_pattern: false,
             db,
             table,
             expected,
+            closure_results: FxHashMap::default(),
             projection_shape,
             explicit_yields,
             effect_provider_keys: FxHashSet::default(),
@@ -6781,6 +6797,13 @@ impl<'db> TypedBody<'db> {
             return Some(SmirLoweringIssue::InvalidStmt(stmt));
         }
         match stmt_data {
+            Stmt::Break | Stmt::Continue
+                if closure_regions(db, self.body()?)
+                    .loop_target(stmt)
+                    .is_none() =>
+            {
+                Some(SmirLoweringIssue::InvalidStmt(stmt))
+            }
             Stmt::For(pat, expr, ..) if self.for_loop_plan(stmt).is_none() => {
                 let iterable_ty = self.expr_ty(db, *expr);
                 Some(

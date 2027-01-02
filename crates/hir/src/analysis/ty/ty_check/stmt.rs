@@ -122,8 +122,15 @@ impl<'db> TyChecker<'db> {
             Stmt::For(..) => self.check_for(stmt, stmt_data),
             Stmt::While(cond, body) => self.check_loop(stmt, Some(*cond), *body),
             Stmt::Loop(body) => self.check_loop(stmt, None, *body),
-            Stmt::Continue => self.check_continue(stmt, stmt_data),
-            Stmt::Break => self.check_break(stmt, stmt_data),
+            Stmt::Break | Stmt::Continue => {
+                if self.regions().loop_target(stmt).is_none() {
+                    self.push_diag(BodyDiag::LoopControlOutsideOfLoop {
+                        primary: stmt.span(self.body()).into(),
+                        is_break: matches!(stmt_data, Stmt::Break),
+                    });
+                }
+                TyId::never(self.db)
+            }
             Stmt::Return(..) => self.check_return(stmt, stmt_data),
             Stmt::Yield(expr) => self.check_yield(stmt, *expr),
             Stmt::Expr(expr) => self.check_expr(*expr, expected).ty,
@@ -506,7 +513,6 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        self.env.enter_loop(stmt);
         self.env.enter_scope(*body);
         self.env.flush_pending_bindings();
 
@@ -514,7 +520,6 @@ impl<'db> TyChecker<'db> {
         self.check_expr_with_discarded_result(*body, body_ty);
 
         self.env.leave_scope();
-        self.env.leave_loop();
 
         TyId::unit(self.db)
     }
@@ -886,18 +891,16 @@ impl<'db> TyChecker<'db> {
             self.check_cond(cond);
         }
 
-        self.env.enter_loop(stmt);
         self.env.enter_scope(body);
         self.env.flush_pending_bindings();
         let body_ty = self.fresh_ty();
         self.check_expr_with_discarded_result(body, body_ty);
         self.env.leave_scope();
         self.env.clear_pending_bindings();
-        self.env.leave_loop();
         self.env.leave_scope();
 
         if cond.is_none_or(|cond| cond.is_true_literal(self.db, self.body()))
-            && !self.env.is_broken_loop(stmt)
+            && !self.regions().has_break(stmt)
         {
             TyId::never(self.db)
         } else {
@@ -905,54 +908,24 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_continue(&mut self, stmt: StmtId, stmt_data: &Stmt<'db>) -> TyId<'db> {
-        assert!(matches!(stmt_data, Stmt::Continue));
-
-        if self.env.current_loop().is_none() {
-            let span = stmt.span(self.env.body());
-            let diag = BodyDiag::LoopControlOutsideOfLoop {
-                primary: span.into(),
-                is_break: false,
-            };
-            self.push_diag(diag);
-        }
-
-        TyId::never(self.db)
-    }
-
-    fn check_break(&mut self, stmt: StmtId, stmt_data: &Stmt<'db>) -> TyId<'db> {
-        assert!(matches!(stmt_data, Stmt::Break));
-
-        if let Some(loop_) = self.env.current_loop() {
-            self.env.break_loop(loop_);
-        } else {
-            let span = stmt.span(self.env.body());
-            let diag = BodyDiag::LoopControlOutsideOfLoop {
-                primary: span.into(),
-                is_break: true,
-            };
-            self.push_diag(diag);
-        }
-
-        TyId::never(self.db)
-    }
-
     fn check_return(&mut self, stmt: StmtId, stmt_data: &Stmt<'db>) -> TyId<'db> {
         let Stmt::Return(expr) = stmt_data else {
             unreachable!()
         };
         // In a body with `yield` statements, a bare `return` ends the slide.
-        if expr.is_some() || !self.explicit_yields || self.projection_shape.is_none() {
+        let (_, projection) = self.return_target(self.regions().stmt(stmt));
+        if expr.is_some() || !self.explicit_yields || projection.is_none() {
             self.check_exit_value(stmt, *expr);
         }
         TyId::never(self.db)
     }
 
     fn check_yield(&mut self, stmt: StmtId, expr: ExprId) -> TyId<'db> {
-        if self.projection_shape.is_some() {
+        let (expected, projection) = self.return_target(self.regions().stmt(stmt));
+        if projection.is_some() {
             self.check_exit_value(stmt, Some(expr));
         } else {
-            self.check_expr(expr, self.expected);
+            self.check_expr(expr, expected);
             self.push_diag(BodyDiag::YieldOutsideProjection {
                 primary: stmt.span(self.env.body()).into(),
             });
@@ -976,31 +949,38 @@ impl<'db> TyChecker<'db> {
         // to projections), which `equate_ty` already normalizes for the tail
         // expression.
         let returned_ty_norm = self.normalize_ty(returned_ty);
-        let expected = self.expected.fold_with(self.db, &mut self.table);
+        let region = self.regions().stmt(stmt);
+        let result = self.return_target(region).0;
+        let expected = result.fold_with(self.db, &mut self.table);
         let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
             && !returned_ty_norm.has_invalid(self.db)
             && self.table.unify(returned_ty_norm, expected).is_ok();
 
         if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
-            let func = self.env.func();
+            let func = if region.is_some() {
+                None
+            } else {
+                self.env.func()
+            };
             let span = stmt.span(self.env.body());
             let diag = BodyDiag::ReturnedTypeMismatch {
                 primary: span.into(),
                 actual: returned_ty,
-                expected: self.expected,
+                expected: result,
                 func,
             };
 
             self.push_diag(diag);
         } else if ret_ty_ok
             && let Some(expr) = returned_expr
-            && let Some(shape) = self.projection_shape.clone()
+            && let Some(shape) = self.return_target(region).1.cloned()
         {
             self.check_yield_site(expr, &shape);
         }
 
         if ret_ty_ok
+            && region.is_none()
             && returned_expr.is_some()
             && let Some(prop) = returned_prop
             && let Some(provider) = prop.borrow_provider

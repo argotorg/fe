@@ -522,11 +522,14 @@ pub(crate) fn out_ident<'db>(db: &'db dyn HirAnalysisDb) -> IdentId<'db> {
 
 /// The innermost closure whose body each expression and statement of a body
 /// is part of; `None` for the item body itself. A closure expression is part
-/// of the region it appears in.
+/// of the region it appears in. Loop exits target the innermost loop body
+/// in that region, independently of when its expressions are checked.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(crate) struct ClosureRegions {
     exprs: Vec<Option<ExprId>>,
     stmts: Vec<Option<ExprId>>,
+    loop_targets: Vec<Option<StmtId>>,
+    broken: Vec<bool>,
 }
 
 impl ClosureRegions {
@@ -537,16 +540,27 @@ impl ClosureRegions {
     pub(crate) fn stmt(&self, stmt: StmtId) -> Option<ExprId> {
         self.stmts[stmt.index()]
     }
+
+    pub(crate) fn loop_target(&self, stmt: StmtId) -> Option<StmtId> {
+        self.loop_targets[stmt.index()]
+    }
+
+    pub(crate) fn has_break(&self, stmt: StmtId) -> bool {
+        self.broken[stmt.index()]
+    }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(ref))]
 pub(crate) fn closure_regions<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> ClosureRegions {
     let mut walk = RegionWalk {
         db,
         body,
+        current_loop: None,
         regions: ClosureRegions {
             exprs: vec![None; body.exprs(db).len()],
             stmts: vec![None; body.stmts(db).len()],
+            loop_targets: vec![None; body.stmts(db).len()],
+            broken: vec![false; body.stmts(db).len()],
         },
     };
     walk.expr(body.expr(db), None);
@@ -557,16 +571,23 @@ struct RegionWalk<'db> {
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     regions: ClosureRegions,
+    current_loop: Option<StmtId>,
 }
 
 impl<'db> RegionWalk<'db> {
+    fn nested_body(&mut self, expr: ExprId, region: Option<ExprId>, target: Option<StmtId>) {
+        let outer = std::mem::replace(&mut self.current_loop, target);
+        self.expr(expr, region);
+        self.current_loop = outer;
+    }
+
     fn expr(&mut self, expr: ExprId, region: Option<ExprId>) {
         self.regions.exprs[expr.index()] = region;
         let Partial::Present(data) = expr.data(self.db, self.body) else {
             return;
         };
         match data {
-            Expr::Closure { body, .. } => self.expr(*body, Some(expr)),
+            Expr::Closure { body, .. } => self.nested_body(*body, Some(expr), None),
             Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
             Expr::Block(stmts, _) => stmts.iter().for_each(|&stmt| self.stmt(stmt, region)),
             Expr::Bin(lhs, rhs, _) | Expr::Assign(lhs, rhs) | Expr::AugAssign(lhs, rhs, _) => {
@@ -631,19 +652,27 @@ impl<'db> RegionWalk<'db> {
             }
             Stmt::For(_, iterable, body, _) => {
                 self.expr(*iterable, region);
-                self.expr(*body, region);
+                self.nested_body(*body, region, Some(stmt));
             }
             Stmt::While(cond, body) => {
                 self.cond(*cond, region);
-                self.expr(*body, region);
+                self.nested_body(*body, region, Some(stmt));
             }
             Stmt::Return(expr) => {
                 if let Some(expr) = expr {
                     self.expr(*expr, region);
                 }
             }
-            Stmt::Yield(expr) | Stmt::Expr(expr) | Stmt::Loop(expr) => self.expr(*expr, region),
-            Stmt::Continue | Stmt::Break => {}
+            Stmt::Yield(expr) | Stmt::Expr(expr) => self.expr(*expr, region),
+            Stmt::Loop(body) => self.nested_body(*body, region, Some(stmt)),
+            Stmt::Continue | Stmt::Break => {
+                self.regions.loop_targets[stmt.index()] = self.current_loop;
+                if let Some(target) = self.current_loop
+                    && matches!(data, Stmt::Break)
+                {
+                    self.regions.broken[target.index()] = true;
+                }
+            }
         }
     }
 

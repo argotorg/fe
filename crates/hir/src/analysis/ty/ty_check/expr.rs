@@ -925,19 +925,8 @@ impl<'db> TyChecker<'db> {
                 .unwrap_or_else(|| self.fresh_ty()),
         };
 
-        // The body is its own for control flow: `return` leaves the closure,
-        // which is no projection, and the enclosing body's loops are not its.
-        let expected = std::mem::replace(&mut self.expected, ret);
-        let projection_shape = self.projection_shape.take();
-        let explicit_yields = std::mem::replace(&mut self.explicit_yields, false);
-        let return_borrow_provider = self.first_return_borrow_provider.take();
-        let loops = self.env.swap_loop_stack(Vec::new());
+        self.closure_results.insert(expr, ret);
         self.check_expr(body, ret);
-        self.env.swap_loop_stack(loops);
-        self.first_return_borrow_provider = return_borrow_provider;
-        self.explicit_yields = explicit_yields;
-        self.projection_shape = projection_shape;
-        self.expected = expected;
         // A call deferred in the body resolves while the row can still take
         // its effects.
         self.resolve_pending(Some(def));
@@ -1414,7 +1403,8 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
-        let ret_expected = self.expected.fold_with(self.db, &mut self.table);
+        let result = self.return_target(self.regions().expr(expr)).0;
+        let ret_expected = result.fold_with(self.db, &mut self.table);
         let ret = self.normalize_ty(ret_expected);
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option

@@ -350,6 +350,56 @@ fn delayed_callback_uses_its_transitive_capture() {
     assert(text.span().len() == 2)
 }
 
+mod delayed_control {
+    use core::abi::DynString
+    use core::functional::FnOnce
+
+    trait Inspect {
+        fn call(self, _ n: u256) -> u256
+        fn call_mut(mut self, _ n: u256) -> u256
+    }
+
+    impl<T> Inspect for T {
+        fn call(self, _ n: u256) -> u256 { n }
+        fn call_mut(mut self, _ n: u256) -> u256 { n }
+    }
+
+    pub fn exercise(_ stop: bool) -> usize {
+        let outer = || -> DynString {
+            let text = "hi"
+            var read = || text
+            let n: u256 = read.call({
+                if stop {
+                    let early: DynString = "bye"
+                    return early
+                }
+                7
+            })
+            assert(n == 7)
+            var visits: u256 = 0
+            loop {
+                let next: u256 = read.call_mut({
+                    visits += 1
+                    if visits == 1 { continue }
+                    if visits == 2 { break }
+                    0
+                })
+                assert(false)
+            }
+            assert(visits == 2)
+            read.call_once()
+        }
+        let result = outer()
+        result.span().len()
+    }
+}
+
+#[test]
+fn delayed_arguments_exit_the_lexical_closure_and_loop() {
+    assert(delayed_control::exercise(true) == 3)
+    assert(delayed_control::exercise(false) == 2)
+}
+
 mod delayed_overload {
     use core::functional::FnOnce
 

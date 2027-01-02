@@ -74,6 +74,18 @@ parameters and result before choosing a receiver. For example, the result
 can fix a captured string literal to either an inline string or an owning
 `DynString`. Only the inline value can be copied on each call.
 
+A call waiting on closure ownership keeps the enclosing environments
+open until its arguments and effects are checked. A resumed check uses
+the original bindings, imports and effect providers. The enclosing closure
+supplies its own return type. Loop targets are lexical, so an argument
+that contains a loop's only `break` still determines whether that loop
+can finish.
+
+Ordinary overload resolution can outlive a finished closure. It can wait
+for a callee's effect row, but it can only reuse the caller's existing
+components with their recorded access modes. Waiting on a callee does
+not reopen the caller.
+
 An argument's closure expectation comes from the callee's callable
 bound on the parameter (`Callable::closure_arg_expectation`), whose shape
 lists the parameters' modes and types.

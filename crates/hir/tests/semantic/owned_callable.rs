@@ -1966,3 +1966,128 @@ fn exercise() -> u256 {
     );
     assert!(report.is_empty(), "{report}");
 }
+
+fn check_argument_control(method: &str, annotation: &str, body: &str) -> String {
+    check_source(&format!(
+        r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+fn exercise(_ stop: bool) {{
+    let outer = || -> DynString {{
+        let text{annotation} = "hi"
+        var read = || text
+        {body}
+        read.call_once()
+    }}
+    let _ = outer()
+}}
+"#,
+        body = body.replace("METHOD", method)
+    ))
+}
+
+#[test]
+fn delayed_blocks_return_from_their_own_closure() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let block = r#"
+        let n: u256 = read.METHOD({
+            if stop {
+                let early: DynString = "bye"
+                return early
+            }
+            7
+        })
+"#;
+            let report = check_argument_control(method, annotation, block);
+            assert!(report.is_empty(), "{method}{annotation}\n{report}");
+            let report = check_argument_control(
+                method,
+                annotation,
+                &block.replace("return early", "return"),
+            );
+            assert!(
+                report.contains("8-0013") && report.contains("return"),
+                "{method}{annotation}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_blocks_keep_the_lexical_loop_and_its_only_break() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let block = r#"
+        loop {
+            let n: u256 = read.METHOD({
+                loop { break }
+                if stop { break }
+                if !stop { continue }
+                7
+            })
+        }
+"#;
+            let report = check_argument_control(method, annotation, block);
+            assert!(report.is_empty(), "{method}{annotation}\n{report}");
+            let tail = format!("let invalid: u256 = {{ {block} }}");
+            let report = check_argument_control(method, annotation, &tail);
+            assert!(
+                report.contains("type mismatch") && !report.contains("outside of loop"),
+                "{method}{annotation}\n{report}"
+            );
+            let bad = r#"
+        let n: u256 = read.METHOD({
+            if stop { break }
+            if !stop { continue }
+            7
+        })
+        loop {
+            let m: u256 = read.METHOD({
+                let callback = || { break }
+                7
+            })
+            break
+        }
+"#;
+            let report = check_argument_control(method, annotation, bad);
+            assert_eq!(
+                report.matches("8-0019").count(),
+                3,
+                "{method}{annotation}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delayed_blocks_try_the_closure_result() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+fn exercise(_ input: Option<u256>) {{
+    let outer = || -> Option<DynString> {{
+        let text{annotation} = "hi"
+        var read = || text
+        let n: u256 = read.{method}({{
+            let value = input?
+            value
+        }})
+        Option::Some(read.call_once())
+    }}
+    let _ = outer()
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(report.is_empty(), "{source}\n{report}");
+        }
+    }
+}
