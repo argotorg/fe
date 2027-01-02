@@ -784,7 +784,12 @@ fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--
 ### Discovery and filtering
 
 - Tests are functions marked with a `#[test]` attribute.
-- `--filter <pattern>` is a substring match against the test’s name.
+- A bare filter matches a substring of the function name. For example, `--filter identity`
+  runs every test whose name contains `identity`.
+- A filter containing `::` selects an exact path from the root module. Use
+  `--filter add::identity` for a test in `add` or `--filter ingot::identity` for a root test.
+  For tests in an `impl`, use `--filter Counter::identity` or `--filter '<Counter as Check>::identity'`.
+  When several tests share a name, the runner prints their paths so each can be run separately.
 
 ### Execution
 
@@ -795,7 +800,10 @@ fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--
 ### Debugging
 
 - `--trace-evm`, `--trace-evm-keep`, `--trace-evm-stack-n` enable EVM opcode tracing.
-- `--debug-dir <dir>` writes debug outputs (traces) into a directory.
+- `--debug-dir <dir>` writes EVM traces as `<suite>.<test>.evm_trace.txt`.
+  The filename uses the displayed test name with dots between path components.
+  For example, a test displayed as `add::identity` in `ops.fe` writes `ops.add.identity.evm_trace.txt`.
+  Repeated input names get a suffix such as `ops-2`.
 - `--call-trace` prints a normalized call trace for each test.
 
 ### Output

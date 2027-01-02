@@ -5588,6 +5588,126 @@ fn test_cli_test_ingot_discovers_tests_in_non_root_modules() {
 }
 
 #[test]
+fn test_cli_test_disambiguates_same_named_tests_before_filtering() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("ops.fe"),
+        r#"
+#[test]
+fn identity() {}
+
+mod add {
+    #[test]
+    fn identity() {}
+}
+
+mod checked_add {
+    #[test]
+    fn identity() { assert!(false) }
+}
+
+#[test]
+fn add__identity() {}
+"#,
+    )
+    .unwrap();
+    let (output, status) = run_fe_main_in_dir(
+        &[
+            "test",
+            "ops.fe",
+            "--jobs",
+            "2",
+            "-f",
+            "identity",
+            "--trace-evm",
+            "--debug-dir",
+            "debug",
+        ],
+        root,
+    );
+    assert_eq!(status, 1, "{output}");
+    assert!(output.contains("3 passed; 1 failed"), "{output}");
+    assert!(
+        output.contains("FAIL  [<time>] checked_add::identity"),
+        "{output}"
+    );
+    assert!(
+        output.contains("failures:\n    checked_add::identity"),
+        "{output}"
+    );
+    for name in ["ingot::identity", "add::identity", "add__identity"] {
+        assert!(
+            output.contains(&format!("PASS  [<time>] {name}")),
+            "{output}"
+        );
+    }
+    let traces = fs::read_dir(root.join("debug"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(traces.len(), 4, "{traces:?}");
+    for trace in traces {
+        let text = fs::read_to_string(trace.path()).unwrap();
+        assert_eq!(text.matches("TRACE (").count(), 1, "{text}");
+    }
+    for name in ["add::identity", "ingot::identity"] {
+        let (output, status) =
+            run_fe_main_in_dir(&["test", "ops.fe", "--grouped", "--filter", name], root);
+        assert_eq!(status, 0, "{output}");
+        assert!(output.contains("1 passed; 0 failed"), "{output}");
+        assert!(
+            output.contains(&format!("PASS  [<time>] {name}")),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_keeps_suite_and_test_names_distinct_in_artifacts() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("other")).unwrap();
+    for (file, test) in [
+        ("other/ops.fe", "same"),
+        ("ops.fe", "same"),
+        ("ops_2.fe", "add__same"),
+        ("ops_2__add.fe", "same"),
+    ] {
+        fs::write(root.join(file), format!("#[test]\nfn {test}() {{}}\n")).unwrap();
+    }
+    let (output, status) = run_fe_main_in_dir(
+        &[
+            "test",
+            "other/ops.fe",
+            "ops.fe",
+            "ops_2.fe",
+            "ops_2__add.fe",
+            "--trace-evm",
+            "--debug-dir",
+            "debug",
+            "--emit",
+            "ir",
+        ],
+        root,
+    );
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("4 passed; 0 failed"), "{output}");
+    for stem in ["other/out/ops", "out/ops-2", "out/ops_2", "out/ops_2__add"] {
+        assert!(root.join(format!("{stem}.test.sona")).is_file(), "{output}");
+    }
+    for name in [
+        "ops.same",
+        "ops-2.same",
+        "ops_2.add__same",
+        "ops_2__add.same",
+    ] {
+        let trace = root.join(format!("debug/{name}.evm_trace.txt"));
+        assert!(trace.is_file(), "{output}");
+    }
+}
+
+#[test]
 fn test_cli_test_ingot_reports_mir_diagnostics_in_non_root_modules() {
     let temp = tempdir().expect("tempdir");
     let src = temp.path().join("src");
