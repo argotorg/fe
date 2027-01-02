@@ -22,7 +22,7 @@ use crate::{BuildBackend, TestEmit};
 use camino::Utf8PathBuf;
 use codegen::{
     ExpectedRevert, OptLevel, SonatinaTestOptions, TestMetadata, TestSuiteOutput,
-    emit_runtime_package_sonatina_ir_optimized, emit_test_suite_sonatina,
+    emit_runtime_package_sonatina_ir_optimized, emit_test_package_sonatina,
 };
 use colored::Colorize;
 use common::{
@@ -35,7 +35,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use driver::DriverDataBase;
 use driver::project_target::dependency_target_mismatch;
 use hir::hir_def::{HirIngot, TopLevelMod};
-use mir::{build_runtime_package, build_test_runtime_package, format_runtime_package};
+use mir::{build_test_runtime_package, format_runtime_package};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     fmt::{self, Write as _},
@@ -266,7 +266,7 @@ struct WorkerSharedConfig {
 struct RequestedSuiteArtifacts<'a> {
     source_path: &'a Utf8PathBuf,
     suite_key: &'a str,
-    filter: Option<&'a str>,
+    report: Option<&'a ReportContext>,
     opt_level: OptLevel,
     emit: TestEmitSelection,
 }
@@ -1863,7 +1863,6 @@ fn prepare_tests_single_file(
         );
     }
 
-    maybe_write_suite_ir(db, top_mod, opt_level, report);
     prepare_evm_tests(
         db,
         &[top_mod],
@@ -2008,7 +2007,6 @@ fn prepare_tests_ingot(
         };
     }
 
-    let root_mod = ingot.root_mod(db);
     if !ingot_has_test_functions(db, ingot) {
         return SuitePreparation {
             results: Vec::new(),
@@ -2033,7 +2031,6 @@ fn prepare_tests_ingot(
         );
     }
 
-    maybe_write_suite_ir(db, root_mod, opt_level, report);
     prepare_evm_tests(
         db,
         &top_mods,
@@ -2067,64 +2064,37 @@ fn prepare_evm_tests(
     report: Option<&ReportContext>,
     output: &mut String,
 ) -> SuitePreparation {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        maybe_write_requested_suite_artifacts(
-            db,
-            top_mods,
-            RequestedSuiteArtifacts {
-                source_path,
-                suite_key,
-                filter,
-                opt_level,
-                emit,
-            },
-            output,
-        )
-    })) {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            let msg = err.format(
-                db,
-                top_mods[0].ingot(db),
-                "Failed to emit requested test artifacts",
-            );
-            let _ = writeln!(output, "{msg}");
-            if let Some(report) = report {
-                write_codegen_report_error(report, &msg);
-            }
-            return SuitePreparation {
-                results: suite_error_result(suite, "codegen", msg),
-                single_jobs: Vec::new(),
-            };
-        }
-        Err(payload) => {
-            let msg = format!(
-                "test artifact emission panicked: {}",
-                panic_payload_to_string(payload.as_ref())
-            );
-            let _ = writeln!(output, "{msg}");
-            if let Some(report) = report {
-                write_report_error(report, "codegen_panic.txt", &msg);
-            }
-            return SuitePreparation {
-                results: suite_error_result(suite, "codegen", msg),
-                single_jobs: Vec::new(),
-            };
-        }
-    }
-
-    let compiled = match emit_with_catch_unwind(
+    let mut artifact_output = String::new();
+    let result = emit_with_catch_unwind(
         db,
         top_mods[0].ingot(db),
         || {
-            emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter)
+            let package = build_test_runtime_package(db, top_mods, filter)?;
+            if package.root_objects(db).is_empty() {
+                return Ok(None);
+            }
+            maybe_write_requested_suite_artifacts(
+                db,
+                &package,
+                RequestedSuiteArtifacts {
+                    source_path,
+                    suite_key,
+                    report,
+                    opt_level,
+                    emit,
+                },
+                &mut artifact_output,
+            )?;
+            emit_test_package_sonatina(db, package, opt_level, sonatina_options)
                 .map_err(CompileError::from)
         },
         "Sonatina",
         suite,
         report,
         output,
-    ) {
+    );
+    output.push_str(&artifact_output);
+    let compiled = match result {
         Ok(Some(compiled)) => compiled,
         Ok(None) => {
             return SuitePreparation {
@@ -2320,101 +2290,72 @@ fn default_test_emit_dir(path: &Utf8PathBuf) -> Result<Utf8PathBuf, String> {
     }
 }
 
-fn emit_runtime_package_ir(
-    db: &DriverDataBase,
-    opt_level: OptLevel,
-    package: &mir::RuntimePackage<'_>,
-) -> Result<(&'static str, String), codegen::LowerError> {
-    Ok((
-        "sona",
-        emit_runtime_package_sonatina_ir_optimized(db, package, opt_level)?,
-    ))
-}
-
 fn maybe_write_requested_suite_artifacts(
     db: &DriverDataBase,
-    top_mods: &[TopLevelMod<'_>],
+    package: &mir::RuntimePackage<'_>,
     request: RequestedSuiteArtifacts<'_>,
     output: &mut String,
 ) -> Result<(), CompileError> {
-    if request.emit.is_empty() {
+    if request.emit.is_empty() && request.report.is_none() {
         return Ok(());
     }
-
-    let package = build_test_runtime_package(db, top_mods, request.filter)?;
-    if package.root_objects(db).is_empty() {
-        return Ok(());
-    }
-    let out_dir = default_test_emit_dir(request.source_path)?;
+    let report_dir = request
+        .report
+        .map(|report| report.root_dir.join("artifacts"));
+    let out_dir = (!request.emit.is_empty())
+        .then(|| default_test_emit_dir(request.source_path))
+        .transpose()?;
     let stem = test_emit_stem(request.suite_key);
-    if request.emit.ir {
-        let (ext, ir) = emit_runtime_package_ir(db, request.opt_level, &package)?;
-        write_test_emit_artifact(&out_dir, &stem, ext, &ir, output)?;
+
+    // A report should keep the diagnostic if one artifact cannot be produced.
+    // An explicitly requested --emit artifact must still succeed.
+    let report_ir = |name: &str, result: &Result<String, codegen::LowerError>| {
+        let Some(dir) = &report_dir else { return };
+        match result {
+            Ok(contents) => {
+                let _ = std::fs::write(dir.join(format!("{name}.txt")), contents);
+            }
+            Err(err) => {
+                let root = package.top_mod(db).ingot(db);
+                let _ = std::fs::write(
+                    dir.join(format!("{name}_error.txt")),
+                    format_lowering_error(db, root, err),
+                );
+            }
+        }
+    };
+    if let Some(dir) = &report_dir {
+        let _ = create_dir_all_utf8(dir);
+        report_ir(
+            "sonatina_ir",
+            &codegen::emit_runtime_package_sonatina_ir(db, package),
+        );
+        report_ir(
+            "sonatina_validate",
+            &codegen::validate_runtime_package_sonatina_ir(db, package),
+        );
     }
-    if request.emit.rmir {
-        let rmir = format_runtime_package(db, &package);
-        write_test_emit_artifact(&out_dir, &stem, "rmir", &rmir, output)?;
+    if request.emit.rmir || report_dir.is_some() {
+        let rmir = format_runtime_package(db, package);
+        if let Some(dir) = &report_dir {
+            let _ = std::fs::write(dir.join("runtime_package.txt"), &rmir);
+        }
+        if request.emit.rmir
+            && let Some(dir) = &out_dir
+        {
+            write_test_emit_artifact(dir, &stem, "rmir", &rmir, output)?;
+        }
+    }
+    if request.emit.ir || report_dir.is_some() {
+        let ir = emit_runtime_package_sonatina_ir_optimized(db, package, request.opt_level);
+        report_ir("sonatina_ir_optimized", &ir);
+        if request.emit.ir
+            && let Some(dir) = &out_dir
+        {
+            write_test_emit_artifact(dir, &stem, "sona", &ir?, output)?;
+        }
     }
     Ok(())
-}
-
-fn maybe_write_suite_ir(
-    db: &DriverDataBase,
-    top_mod: TopLevelMod<'_>,
-    opt_level: OptLevel,
-    report: Option<&ReportContext>,
-) {
-    let Some(report) = report else {
-        return;
-    };
-
-    let artifacts_dir = report.root_dir.join("artifacts");
-    let _ = create_dir_all_utf8(&artifacts_dir);
-    let root = top_mod.ingot(db);
-
-    match build_runtime_package(db, top_mod) {
-        Ok(package) => {
-            let path = artifacts_dir.join("runtime_package.txt");
-            let _ = std::fs::write(&path, format!("{package:#?}"));
-        }
-        Err(err) => {
-            let path = artifacts_dir.join("runtime_package_error.txt");
-            let _ = std::fs::write(&path, format_lowering_error(db, root, &err.into()));
-        }
-    }
-
-    match codegen::emit_module_sonatina_ir(db, top_mod) {
-        Ok(ir) => {
-            let path = artifacts_dir.join("sonatina_ir.txt");
-            let _ = std::fs::write(&path, ir);
-        }
-        Err(err) => {
-            let path = artifacts_dir.join("sonatina_ir_error.txt");
-            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
-        }
-    }
-
-    match codegen::emit_module_sonatina_ir_optimized(db, top_mod, opt_level, None) {
-        Ok(ir) => {
-            let path = artifacts_dir.join("sonatina_ir_optimized.txt");
-            let _ = std::fs::write(&path, ir);
-        }
-        Err(err) => {
-            let path = artifacts_dir.join("sonatina_ir_optimized_error.txt");
-            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
-        }
-    }
-
-    match codegen::validate_module_sonatina_ir(db, top_mod) {
-        Ok(report) => {
-            let path = artifacts_dir.join("sonatina_validate.txt");
-            let _ = std::fs::write(&path, report);
-        }
-        Err(err) => {
-            let path = artifacts_dir.join("sonatina_validate_error.txt");
-            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
-        }
-    }
 }
 
 fn suite_name_for_path(path: &Utf8PathBuf) -> String {
