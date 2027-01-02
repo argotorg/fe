@@ -1,6 +1,7 @@
 use fe_hir::analysis::initialize_analysis_pass;
 use fe_hir::analysis::semantic::SemanticAccessAnalysisPass;
-use fe_hir::analysis::ty::ty_check::SmirLoweringIssue;
+use fe_hir::analysis::ty::ty_check::{BodyOwner, SmirLoweringIssue};
+use fe_hir::span::LazySpan;
 use fe_hir::test_db::{HirAnalysisTestDb, format_diagnostics};
 
 fn check_source(source: &str) -> String {
@@ -19,11 +20,27 @@ impl std::fmt::Display for Report {
     }
 }
 
-fn check_result(source: &str) -> Report {
-    check_result_with(source, None)
+enum Admission<'a> {
+    Unchecked,
+    Ready,
+    Blocked(&'a str, &'a str),
 }
 
-fn check_result_with(source: &str, blocked_by: Option<fn(&SmirLoweringIssue) -> bool>) -> Report {
+fn check_result(source: &str) -> Report {
+    check_report(source, Admission::Unchecked)
+}
+
+fn check_admission(source: &str, blocked: Option<(&str, &str)>) -> Report {
+    check_report(
+        source,
+        match blocked {
+            Some((owner, site)) => Admission::Blocked(owner, site),
+            None => Admission::Ready,
+        },
+    )
+}
+
+fn check_report(source: &str, admission: Admission<'_>) -> Report {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("owned_callable.fe".into(), source);
     let (top_mod, _) = db.top_mod(file);
@@ -31,12 +48,47 @@ fn check_result_with(source: &str, blocked_by: Option<fn(&SmirLoweringIssue) -> 
     pass_manager.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
     let diags = pass_manager.run_on_module(&db, top_mod);
     let text = format_diagnostics(&db, &diags);
-    if let Some(cause) = blocked_by {
+    if !matches!(admission, Admission::Unchecked) {
         let blocked = fe_hir::analysis::semantic::collect_blocked_semantic_bodies(&db, top_mod);
-        assert!(
-            blocked.iter().any(|body| body.causes.iter().any(cause)),
-            "{source}\n{text}\n{blocked:?}"
-        );
+        if let Admission::Blocked(name, site) = admission {
+            let found = blocked.iter().any(|entry| {
+                let owner = entry.instance.key(&db).owner(&db);
+                let Some(body) = owner.body(&db) else {
+                    return false;
+                };
+                let parent = match owner {
+                    BodyOwner::Closure { def, .. } => BodyOwner::closure_parent(&db, def),
+                    _ => Some(owner),
+                };
+                let Some(BodyOwner::Func(function, _)) = parent else {
+                    return false;
+                };
+                if function
+                    .name(&db)
+                    .to_opt()
+                    .is_none_or(|id| id.data(&db) != name)
+                {
+                    return false;
+                }
+                entry.causes.iter().any(|issue| {
+                    let span = match *issue {
+                        SmirLoweringIssue::InvalidExpr(expr) => expr.span(body).resolve(&db),
+                        SmirLoweringIssue::InvalidStmt(stmt) => stmt.span(body).resolve(&db),
+                        _ => None,
+                    };
+                    span.is_some_and(|span| {
+                        span.file == file
+                            && &source[std::ops::Range::<usize>::from(span.range)] == site
+                    })
+                })
+            });
+            assert!(
+                found,
+                "expected a rejected node in {name} at {site}\n{source}\n{text}\n{blocked:?}"
+            );
+        } else {
+            assert!(blocked.is_empty(), "{source}\n{text}\n{blocked:?}");
+        }
     }
     let primaries = diags
         .iter()
@@ -2518,10 +2570,7 @@ fn exercise(_ input: {input_ty}) {{
 #[test]
 fn exit_contract_standalone_non_sum_try_blocks_lowering() {
     let check = |source: &str| {
-        let report = check_result_with(
-            source,
-            Some(|issue| matches!(issue, SmirLoweringIssue::InvalidExpr(_))),
-        );
+        let report = check_admission(source, Some(("exercise", "input?")));
         assert_eq!(
             report.text.matches("error[").count(),
             1,
@@ -2571,12 +2620,10 @@ impl Cell {
 "#;
     let check = |source: &str, valid: bool| {
         let report = if valid {
-            check_result(source)
+            check_admission(source, None)
         } else {
-            check_result_with(
-                source,
-                Some(|issue| matches!(issue, SmirLoweringIssue::InvalidStmt(_))),
-            )
+            let returned = &source[source.find("return {").unwrap()..source.rfind("\n}").unwrap()];
+            check_admission(source, Some(("exercise", returned.trim())))
         };
         assert_eq!(
             report.text.matches("error[").count(),
