@@ -432,6 +432,24 @@ fn delayed_projection_writes_to_the_original_place() {
     assert(delayed_projection::exercise() == 10)
 }
 
+fn inspect_option(_ input: Option<u256>) -> ref Option<u256> {
+    ref input
+}
+
+fn through_option(_ input: Option<u256>) -> Option<u256> {
+    let read = || {
+        let word = inspect_option(input)?
+        Option::Some(word + 1)
+    }
+    read()
+}
+
+#[test]
+fn try_reads_the_projected_option_before_testing_its_tag() {
+    assert(through_option(Option::Some(7)).unwrap() == 8)
+    assert(through_option(Option::None).is_none())
+}
+
 mod delayed_overload {
     use core::functional::FnOnce
 

@@ -32,8 +32,9 @@ use crate::{
             ty_check::{
                 BindingAccess, BodyOwner, BuiltinOp, CallParam, Callable, CodeRegionIntrinsicKind,
                 ConstIntrinsicKind, ConstRef, ForLoopStep, LocalBinding, PathReadSemantics,
-                RecordInitLowering, RecordLike, SemanticExprLowering, SumShapeOp, TypedBody,
-                ValuePathRef, constructed_variant, infer_body, transparent_newtype_field_ty,
+                RecordInitLowering, RecordLike, SemanticExprLowering, SumShapeOp, TryPlan,
+                TypedBody, ValuePathRef, constructed_variant, infer_body,
+                transparent_newtype_field_ty,
             },
             ty_def::{BorrowKind, TyData, TyId},
             ty_is_copy, ty_is_snapshot,
@@ -1061,10 +1062,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             {
                 self.lower_call_like_expr(expr, ty, Some(*base), &[*index])
             }
-            Partial::Present(Expr::Try(inner)) => {
-                let value = self.lower_source(*inner);
-                self.lower_try(expr, ty, value)
-            }
+            Partial::Present(Expr::Try(inner)) => self.lower_try_operand(expr, *inner, ty),
             // An unsafe split: one session granting each component.
             Partial::Present(Expr::Tuple(elems)) if self.typed_body.is_unsafe_split(expr) => {
                 let fields: Vec<_> = elems
@@ -1138,6 +1136,18 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 )
             }
         }
+    }
+
+    fn lower_try_operand(&mut self, expr: ExprId, inner: ExprId, ty: TyId<'db>) -> SValueId {
+        let value = match self
+            .typed_body
+            .try_plan(expr)
+            .expect("an admitted try has a plan")
+        {
+            TryPlan::ReadValue => self.lower_expr(inner),
+            TryPlan::GrantPayload => self.lower_access(inner),
+        };
+        self.lower_try(expr, ty, value)
     }
 
     /// Lowers `expr`, `inner?` with `value` the lowered `inner`: the payload
@@ -1506,10 +1516,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         match expr_data {
             Expr::Lit(lit) => self.lower_leaf_literal(expr, lit),
             Expr::Path(_) => self.lower_path_expr(expr),
-            Expr::Try(inner) => {
-                let value = self.lower_source(*inner);
-                self.lower_try(expr, ty, value)
-            }
+            Expr::Try(inner) => self.lower_try_operand(expr, *inner, ty),
             Expr::Tuple(elems) | Expr::Array(elems) => {
                 let fields = self.lower_expr_operands(elems).into_boxed_slice();
                 self.emit_expr_with_origin(origin, ty, SExpr::AggregateMake { ty, fields })

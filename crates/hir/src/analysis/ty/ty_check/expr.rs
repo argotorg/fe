@@ -1407,12 +1407,20 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
+        let (result, projection) = self.return_target(self.regions().expr(expr));
         let exit = super::env::TryExit {
             expr,
             scope,
             kind,
+            plan: if matches!(&prop.shape, Some(Shape::Sum { .. })) {
+                super::TryPlan::GrantPayload
+            } else {
+                super::TryPlan::ReadValue
+            },
             operand: ty,
-            result: self.return_target(self.regions().expr(expr)).0,
+            // The empty variant must be constructible in the actual
+            // result carrier. A grant of the entire sum is not a sum.
+            result: projection.map_or(result, |shape| shape.carrier_ty(self.db)),
         };
         if self.check_try_exit(exit, false) == Some(false) {
             return ExprProp::invalid(self.db);
@@ -1450,11 +1458,10 @@ impl<'db> TyChecker<'db> {
         }
         let valid = kind == Some(exit.kind)
             && (exit.kind == SumKind::Option
-                || self
-                    .table
-                    .unify(operand.generic_args(db)[0], ret.generic_args(db)[0])
-                    .is_ok());
-        if !valid {
+                || self.can_forward_error(operand.generic_args(db)[0], ret.generic_args(db)[0]));
+        if valid {
+            self.env.record_try_plan(exit.expr, exit.plan);
+        } else {
             self.env.reject_expr_for_lowering(exit.expr);
             if !ret.has_invalid(db) {
                 self.push_diag(BodyDiag::TryReturnMismatch {
@@ -1465,6 +1472,25 @@ impl<'db> TyChecker<'db> {
             }
         }
         Some(valid)
+    }
+
+    /// An impossible failure transfers no payload. Otherwise the error is
+    /// forwarded unchanged, so even nested types must agree after inference.
+    /// Ordinary unification alone allows `!` on either side at any depth.
+    fn can_forward_error(&mut self, from: TyId<'db>, to: TyId<'db>) -> bool {
+        if from.is_never(self.db) {
+            return true;
+        }
+        let snapshot = self.table.snapshot();
+        if self.table.unify(from, to).is_ok()
+            && from.fold_with(self.db, &mut self.table) == to.fold_with(self.db, &mut self.table)
+        {
+            self.table.commit(snapshot);
+            true
+        } else {
+            self.table.rollback_to(snapshot);
+            false
+        }
     }
 
     fn check_cast(

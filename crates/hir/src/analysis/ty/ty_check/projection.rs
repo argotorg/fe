@@ -539,6 +539,7 @@ impl<'db> TyChecker<'db> {
     }
 
     fn invalid_yield(&mut self, expr: ExprId, shape: &Shape<'db>) {
+        self.env.reject_expr_for_lowering(expr);
         self.push_diag(BodyDiag::InvalidYield {
             primary: expr.span(self.body()).into(),
             shape: shape.pretty_print(self.db),
@@ -614,6 +615,7 @@ impl<'db> TyChecker<'db> {
             .flatten()
             .collect();
         for expr in misused.into_iter().filter(|expr| !chosen.contains(expr)) {
+            self.env.reject_expr_for_lowering(expr);
             let primary = expr.span(self.body()).into();
             // A value of an opaque shape is only passed on, never used.
             self.push_diag(
@@ -627,6 +629,7 @@ impl<'db> TyChecker<'db> {
             );
         }
         for expr in choices {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::AccessChoiceNeedsProjection {
                 primary: expr.span(self.body()).into(),
             });
@@ -662,6 +665,7 @@ impl<'db> TyChecker<'db> {
             })
             .collect::<Vec<_>>();
         for expr in tuples {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::TupleOfAccesses {
                 primary: expr.span(self.body()).into(),
             });

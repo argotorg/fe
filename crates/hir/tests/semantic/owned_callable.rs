@@ -2721,6 +2721,133 @@ fn exercise(_ input: u256) -> (u256, DynString) {{
     }
 }
 
+#[test]
+fn carrier_contract_try_reads_a_projected_sum() {
+    let source = r#"
+fn inspect(_ input: Option<u256>) -> ref Option<u256> {
+    ref input
+}
+
+fn exercise(_ input: Option<u256>) -> Option<u256> {
+    let value = inspect(input)?
+    Option::Some(value)
+}
+"#;
+    let report = check_admission(source, None);
+    assert!(report.text.is_empty(), "{source}\n{report}");
+}
+
+#[test]
+fn carrier_contract_try_grants_the_projected_payload() {
+    let source = r#"
+fn inspect(_ input: ref u256) -> Option<ref u256> {
+    Option::Some(ref input)
+}
+
+fn exercise(_ input: ref u256) -> Option<ref u256> {
+    let value = ref inspect(ref input)?
+    Option::Some(ref value)
+}
+"#;
+    let report = check_admission(source, None);
+    assert!(report.text.is_empty(), "{source}\n{report}");
+}
+
+#[test]
+fn carrier_contract_try_rejects_a_whole_access_result() {
+    let source = r#"
+fn exercise(_ input: Option<u256>) -> ref Option<u256> {
+    let value = input?
+    Option::Some(value)
+}
+"#;
+    let report = check_admission(source, Some(("exercise", "input?")));
+    assert_primary(&report, "8-0104", "let value = input?", "input?");
+}
+
+#[test]
+fn carrier_contract_result_try_checks_error_payloads_directionally() {
+    for (input_error, result_error, valid) in [
+        ("!", "u8", true),
+        ("u8", "!", false),
+        ("Option<u8>", "Option<!>", false),
+    ] {
+        let source = format!(
+            r#"
+fn exercise(_ input: own Result<{input_error}, u256>) -> Result<{result_error}, u256> {{
+    let value = input?
+    Result::Ok(value)
+}}
+"#
+        );
+        let report = check_admission(&source, (!valid).then_some(("exercise", "input?")));
+        if valid {
+            assert!(report.text.is_empty(), "{source}\n{report}");
+        } else {
+            assert_primary(&report, "8-0104", "let value = input?", "input?");
+        }
+    }
+}
+
+#[test]
+fn carrier_contract_inferred_closure_try_rejects_an_inhabited_error_into_never() {
+    let source = r#"
+fn exercise(_ input: own Result<u8, u256>) {
+    let callback = || {
+        let value = input?
+        let result: Result<!, u256> = Result::Ok(value)
+        result
+    }
+    let _ = callback()
+}
+"#;
+    let report = check_admission(source, Some(("exercise", "input?")));
+    assert_primary(&report, "8-0104", "let value = input?", "input?");
+}
+
+#[test]
+fn carrier_contract_projection_exits_require_valid_grants() {
+    for (result, exit, line) in [
+        ("mut u256", "PLACE", "cell.word"),
+        ("mut u256", "return PLACE", "return cell.word"),
+        ("mut u256", "yield PLACE", "yield cell.word"),
+        (
+            "(u256, mut u256)",
+            "if choose {\n        (1, PLACE)\n    } else {\n        (2, mut cell.other)\n    }",
+            "(1, cell.word)",
+        ),
+        (
+            "Option<mut u256>",
+            "yield Option::Some(PLACE)",
+            "yield Option::Some(cell.word)",
+        ),
+    ] {
+        for (place, rejected) in [("cell.word", Some("cell.word")), ("mut cell.word", None)] {
+            let exit = exit.replace("PLACE", place);
+            let condition = if exit.starts_with("if") {
+                ", _ choose: bool"
+            } else {
+                ""
+            };
+            let source = format!(
+                r#"
+struct Cell {{ word: u256, other: u256 }}
+
+fn exercise(_ cell: mut Cell{condition}) -> {result} {{
+    {exit}
+}}
+"#
+            );
+            let report = check_admission(&source, rejected.map(|expr| ("exercise", expr)));
+            if let Some(expr) = rejected {
+                assert_primary(&report, "8-0099", line, expr);
+            } else {
+                assert!(report.text.is_empty(), "{source}\n{report}");
+            }
+        }
+    }
+}
+
 fn projected_effect_source(outer_mode: &str, method_mode: &str, early_read: &str) -> String {
     format!(
         r#"

@@ -1962,6 +1962,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_ty: SecondaryMap::new(),
         rejected_exprs: FxHashSet::default(),
         rejected_stmts: FxHashSet::default(),
+        try_plans: SecondaryMap::new(),
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashSet::default(),
         never_coercions: FxHashSet::default(),
@@ -5939,6 +5940,7 @@ mod typed_body_tables {
         /// Rejected nodes can retain types for error recovery, but cannot be lowered.
         pub(super) rejected_exprs: FxHashSet<ExprId>,
         pub(super) rejected_stmts: FxHashSet<StmtId>,
+        pub(super) try_plans: SecondaryMap<ExprId, Option<TryPlan>>,
         pub(super) yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
         /// Index expressions naming an entry of a collection whose elements
         /// are places.
@@ -6178,6 +6180,14 @@ pub enum ConstIntrinsicKind {
 pub enum BuiltinOp {
     Unary(UnaryOp),
     Binary(BinaryOp),
+}
+
+/// A checked failure exit. A projection of the whole sum is read as
+/// a value, while a sum granting its payload passes the grant through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TryPlan {
+    ReadValue,
+    GrantPayload,
 }
 
 /// A core `Option` or `Result` method called on a sum shape, the optional
@@ -6797,6 +6807,7 @@ impl<'db> TypedBody<'db> {
         };
 
         match expr_data {
+            Expr::Try(_) if self.try_plan(expr).is_none() => missing_plan(),
             Expr::Path(_)
                 if expr_ty.has_invalid(db)
                     && self.expr_binding(expr).is_none()
@@ -6985,6 +6996,10 @@ impl<'db> TypedBody<'db> {
     /// grants.
     pub fn yield_shape(&self, expr: ExprId) -> Option<&Shape<'db>> {
         self.tables.yield_shapes[expr].as_ref()
+    }
+
+    pub(crate) fn try_plan(&self, expr: ExprId) -> Option<TryPlan> {
+        self.tables.try_plans[expr]
     }
 
     /// Whether the index expression `expr` names an entry of a collection
@@ -8756,6 +8771,7 @@ impl<'db> TypedBody<'db> {
             expr_ty: SecondaryMap::new(),
             rejected_exprs: FxHashSet::default(),
             rejected_stmts: FxHashSet::default(),
+            try_plans: SecondaryMap::new(),
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),

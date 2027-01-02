@@ -88,7 +88,10 @@ the original bindings, imports and effect providers. The enclosing closure
 supplies its own return type. Loop targets are lexical, so an argument
 that contains a loop's only `break` still determines whether that loop
 can finish. A `?` can expose its success value while the enclosing result
-is still unknown. Its failure must fit that result once inferred.
+is still unknown. Its failure must fit that result once inferred. An
+admitted `?` records whether to read the sum as a value or to preserve
+a projected payload. A failure can return only into an actual sum.
+The error type must match, except when the source error is impossible.
 
 A projected result grants access to a place. When lookup first identifies
 a projection after its consumers were checked, the checker repeats the

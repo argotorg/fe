@@ -251,6 +251,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
     covered_providers: FxHashSet<ExprId>,
+    try_plans: SecondaryMap<ExprId, Option<super::TryPlan>>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
 
@@ -483,6 +484,7 @@ impl<'db> TyCheckEnv<'db> {
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
+            try_plans: SecondaryMap::new(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
@@ -2159,6 +2161,10 @@ impl<'db> TyCheckEnv<'db> {
         )
     }
 
+    pub(super) fn record_try_plan(&mut self, expr: ExprId, plan: super::TryPlan) {
+        self.try_plans[expr] = Some(plan);
+    }
+
     pub(super) fn register_try_exit(&mut self, exit: TryExit<'db>) {
         self.deferred.push(DeferredTask::TryExit(exit));
     }
@@ -2319,6 +2325,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_ty: self.expr_ty,
             rejected_exprs: self.rejected_exprs,
             rejected_stmts: self.rejected_stmts,
+            try_plans: self.try_plans,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
             never_coercions: self.never_coercions,
@@ -3672,6 +3679,7 @@ pub(super) struct TryExit<'db> {
     pub expr: ExprId,
     pub scope: ScopeId<'db>,
     pub kind: SumKind,
+    pub plan: super::TryPlan,
     pub operand: TyId<'db>,
     pub result: TyId<'db>,
 }
