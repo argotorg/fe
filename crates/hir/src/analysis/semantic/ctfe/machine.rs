@@ -317,6 +317,36 @@ pub fn eval_const_instance<'db>(
     eval_const_instance_with_profile(db, instance, profile)
 }
 
+pub(crate) fn eval_const_instance_with_trust_root<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    profile: EvalProfile,
+    trust_root: common::ingot::Ingot<'db>,
+) -> (EvalReport<'db, SemConstId<'db>>, usize) {
+    let config = CtfeConfig {
+        profile,
+        ..CtfeConfig::default()
+    };
+    let mut machine = CtfeMachine::new(db, config);
+    machine.trust_root = Some(trust_root);
+    let outcome = machine
+        .eval_root(
+            instance,
+            Vec::new(),
+            SemOrigin::Body(instance.key(db).owner(db)),
+        )
+        .into();
+    (
+        EvalReport {
+            outcome,
+            evidence: EvalEvidence {
+                reflected_ingots: machine.reflected_ingots,
+            },
+        },
+        machine.steps,
+    )
+}
+
 #[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
 pub fn eval_const_ref<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -4572,6 +4602,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 Ok(CtfeConstValue::bool(all_visible))
             }
+            ReflectIntrinsic::TypeName => {
+                let [ty_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.reflect_shape_arg(instance, ty_arg, origin)?;
+                let ident = match ReflectedDeclaration::for_type(self.db, ty) {
+                    Some(ReflectedDeclaration::Struct(s)) => s.name(self.db).to_opt(),
+                    Some(ReflectedDeclaration::Enum(e)) => e.name(self.db).to_opt(),
+                    Some(ReflectedDeclaration::Contract(c)) => c.name(self.db).to_opt(),
+                    _ => None,
+                }
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "non-nominal type has no identifier name".into(),
+                })?;
+                Ok(CtfeConstValue::meta(
+                    result_ty,
+                    crate::core::meta::MetaValue::Ident(crate::core::meta::IdentHandle {
+                        text: ident.data(self.db).to_string(),
+                    }),
+                ))
+            }
             ReflectIntrinsic::Arity => {
                 let [ty_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -5187,11 +5239,44 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let rhs = self.expect_ident_handle(rhs_arg, origin)?;
                 Ok(CtfeConstValue::bool(lhs.text == rhs.text))
             }
-            MetaExternIntrinsic::Fail => {
-                let [site_arg, message_arg] = args else {
+            MetaExternIntrinsic::IdentLen => {
+                let [id_arg] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
-                let bytes = self.expect_byte_array_const(message_arg, origin)?;
+                let ident = self.expect_ident_handle(id_arg, origin)?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(ident.text.len()),
+                ))
+            }
+            MetaExternIntrinsic::IdentByteAt => {
+                let [id_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ident = self.expect_ident_handle(id_arg, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                let Some(&byte) = ident.text.as_bytes().get(index) else {
+                    return Err(CtfeError::OutOfBounds { origin }.into());
+                };
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(byte)))
+            }
+            MetaExternIntrinsic::Fail | MetaExternIntrinsic::FailRange => {
+                let (site_arg, bytes) = match (kind, args) {
+                    (MetaExternIntrinsic::Fail, [site_arg, message_arg]) => {
+                        (site_arg, self.expect_byte_array_const(message_arg, origin)?)
+                    }
+                    (MetaExternIntrinsic::FailRange, [site_arg, message_arg, start, end]) => {
+                        let raw = self.expect_byte_array_const(message_arg, origin)?;
+                        let start = self.expect_usize_const(start, origin)?;
+                        let end = self.expect_usize_const(end, origin)?;
+                        if start > end || end > raw.len() {
+                            return Err(CtfeError::OutOfBounds { origin }.into());
+                        }
+                        (site_arg, raw[start..end].to_vec())
+                    }
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
+                };
                 let message = std::str::from_utf8(&bytes)
                     .map_err(|_| CtfeError::InvalidOperation {
                         origin,

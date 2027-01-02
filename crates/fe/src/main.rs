@@ -328,6 +328,10 @@ pub enum Command {
         /// Comma-delimited artifacts to emit.
         #[arg(long, short = 'e', value_enum, value_delimiter = ',')]
         emit: Vec<BuildEmit>,
+        /// Emit a public compile-time constant `(usize, [u8; N])` as `OUT_FILE`
+        /// (`ROOT=FILE`). Repeatable. Does not use a codegen backend.
+        #[arg(long = "emit-artifact", value_name = "ROOT=FILE")]
+        emit_artifact: Vec<String>,
         /// Link an object file or archive into a native executable, to
         /// implement `extern` functions. Repeatable.
         #[arg(long, value_name = "PATH")]
@@ -892,6 +896,7 @@ pub fn run(opts: &Options) {
             out_dir,
             profile,
             emit,
+            emit_artifact,
             link,
             link_lib,
             wasm_stack_size,
@@ -900,6 +905,59 @@ pub fn run(opts: &Options) {
             report_failed_only,
             recovery_mode,
         } => {
+            if !emit_artifact.is_empty() {
+                let mut conflicts = Vec::new();
+                if backend.is_some() {
+                    conflicts.push("--backend");
+                }
+                if contract.is_some() {
+                    conflicts.push("--contract");
+                }
+                if !emit.is_empty() {
+                    conflicts.push("--emit");
+                }
+                if from_metadata.is_some() {
+                    conflicts.push("--from-metadata");
+                }
+                if optimize.as_deref().is_some() {
+                    conflicts.push("--optimize");
+                }
+                if optimize_runs.is_some() {
+                    conflicts.push("--optimize-runs");
+                }
+                if !link.is_empty() {
+                    conflicts.push("--link");
+                }
+                if !link_lib.is_empty() {
+                    conflicts.push("--link-lib");
+                }
+                if wasm_stack_size.is_some() {
+                    conflicts.push("--wasm-stack-size");
+                }
+                if *report {
+                    conflicts.push("--report");
+                }
+                if !conflicts.is_empty() {
+                    eprintln!(
+                        "Error: `--emit-artifact` evaluates compile-time constants without a codegen backend and cannot be combined with {}",
+                        conflicts.join(", ")
+                    );
+                    std::process::exit(1);
+                }
+                if let Err(err) = build::build_artifacts(
+                    path,
+                    ingot.as_deref(),
+                    *standalone,
+                    emit_artifact,
+                    out_dir.as_ref(),
+                    profile,
+                    *recovery_mode,
+                ) {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             let backend = if from_metadata.is_some() {
                 backend.unwrap_or(BuildBackend::Sonatina)
             } else {

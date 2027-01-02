@@ -553,7 +553,14 @@ pub fn all_fields_visible(_ t: Type) -> bool uses (Reflect) {
     __reflect_all_fields_visible(t)
 }
 
+/// Returns the nominal identifier name of a struct, enum, or contract type.
+/// Refuses non-nominal types and opaque formal parameters.
+pub fn type_name(_ t: Type) -> Ident uses (Reflect) {
+    __reflect_type_name(t)
+}
+
 extern {
+    const fn __reflect_type_name(_ t: Type) -> Ident
     const fn __reflect_arity(_ t: Type) -> usize
     const fn __reflect_parameter(_ t: Type, _ index: usize) -> Type
     const fn __reflect_app_head(_ t: Type) -> Type

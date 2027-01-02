@@ -577,6 +577,7 @@ const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
     reflect_intrinsic("__reflect_app_arg_count", &[CT_TYPE], CT_USIZE),
     reflect_intrinsic("__reflect_app_arg", &[CT_TYPE, CT_USIZE], CT_TYPE),
     reflect_intrinsic("__reflect_all_fields_visible", &[CT_TYPE], CT_BOOL),
+    reflect_intrinsic("__reflect_type_name", &[CT_TYPE], CT_IDENT),
     meta_intrinsic(
         "__meta_ident",
         GEN_CONST_USIZE,
@@ -590,10 +591,23 @@ const CORE_INTRINSIC_SPECS: &[CoreIntrinsicSpec] = &[
         CT_IDENT,
     ),
     meta_intrinsic("__meta_ident_eq", &[], &[CT_IDENT, CT_IDENT], CT_BOOL),
+    meta_intrinsic("__meta_ident_len", &[], &[CT_IDENT], CT_USIZE),
+    meta_intrinsic("__meta_ident_byte_at", &[], &[CT_IDENT, CT_USIZE], CT_U8),
     meta_intrinsic(
         "__meta_fail",
         GEN_CONST_USIZE,
         &[CT_DIAG_SITE, ContractTy::ByteArrayParam(0)],
+        CT_NEVER,
+    ),
+    meta_intrinsic(
+        "__meta_fail_range",
+        GEN_CONST_USIZE,
+        &[
+            CT_DIAG_SITE,
+            ContractTy::ByteArrayParam(0),
+            CT_USIZE,
+            CT_USIZE,
+        ],
         CT_NEVER,
     ),
     meta_intrinsic(
