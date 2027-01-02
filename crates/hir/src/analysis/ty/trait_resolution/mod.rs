@@ -1936,8 +1936,9 @@ impl TraitSolveCompletion {
         })
     }
 
-    /// A requirement needs evidence, not a unique implementor. A truncated
-    /// answer list cannot establish it without a separate complete check.
+    /// A requirement asks whether the goal holds as written. At the root
+    /// answer limit, even infinitely many proofs of a closed goal establish
+    /// the same fact. Open goals need a proof without further refinements.
     pub(super) fn proves_requirement<'db>(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -1946,9 +1947,17 @@ impl TraitSolveCompletion {
         solutions: &IndexSet<Solution<'db, TraitGoalSolution<'db>>>,
     ) -> Result<bool, Self> {
         let open = collect_flags(db, query.goal()).contains(TyFlags::HAS_VAR);
-        if open && self.hit_root_answer_limit() && goal_query_has_unchanged_solution(db, cx, query)
-        {
-            return Ok(true);
+        if self.hit_root_answer_limit() {
+            if !open {
+                return if solutions.is_empty() {
+                    Err(self)
+                } else {
+                    Ok(true)
+                };
+            }
+            if goal_query_has_unchanged_solution(db, cx, query) {
+                return Ok(true);
+            }
         }
         if !self.covers_projected_answers(db, cx, query, solutions) {
             return Err(self);
