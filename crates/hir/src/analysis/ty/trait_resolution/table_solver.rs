@@ -2063,22 +2063,34 @@ impl<'db> TraitResolutionContext<'db> {
         if modules
             .iter()
             .any(|&m| crate::core::meta_pending::owns_trait_goal(db, m, goal))
-            || goal.args(db).iter().any(|ty| ty.has_var(db))
         {
             return Err(super::PendingReason::GeneratedModule);
         }
-        if goal
-            .args(db)
-            .iter()
-            .any(|ty| ty.flags(db).contains(TyFlags::HAS_NEVER))
-        {
-            // An output may supply a fresh type matching ! even without
-            // an authored pending path. A covering impl precludes both.
-            return if self.covers_open_goal(goal) {
-                Ok(clauses)
-            } else {
-                Err(super::PendingReason::GeneratedModule)
-            };
+        if crate::core::meta_pending::ingot_may_implement_trait_goal(
+            db,
+            self.origin_ingot.ingot(db),
+            goal,
+        ) {
+            if goal
+                .args(db)
+                .iter()
+                .any(|&ty| crate::core::meta_pending::ty_may_unify_with_generated_decl(db, ty))
+            {
+                return Err(super::PendingReason::GeneratedModule);
+            }
+            if goal
+                .args(db)
+                .iter()
+                .any(|ty| ty.flags(db).contains(TyFlags::HAS_NEVER))
+            {
+                // An output may supply a fresh type matching ! even without
+                // an authored pending path. A covering impl precludes both.
+                return if self.covers_open_goal(goal) {
+                    Ok(clauses)
+                } else {
+                    Err(super::PendingReason::GeneratedModule)
+                };
+            }
         }
         let env = crate::analysis::ty::trait_def::ingot_trait_env(db, self.origin_ingot);
         clauses.extend(
