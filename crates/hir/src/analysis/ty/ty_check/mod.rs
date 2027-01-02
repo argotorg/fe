@@ -42,7 +42,7 @@ use crate::analysis::ty::trait_resolution::constraint::{
 };
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
-    CallArg, CallableDef, FieldParent, GenericArgListId, IdentId, ImplTrait, ModeMarker, Trait,
+    CallArg, CallableDef, FieldParent, GenericArgListId, ImplTrait, ModeMarker, Trait,
     params::FuncParamMode, scope_graph::ScopeId,
 };
 use crate::{
@@ -2019,6 +2019,19 @@ struct PathFormedTypes<'db> {
     types: Vec<TyId<'db>>,
 }
 
+/// A call whose result consumers may need a projection grant. A declaration
+/// can supply a shape before it is confirmed, never a lowering plan or effects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredResult {
+    AwaitingSelection,
+    AwaitingConfirmation,
+}
+
+enum MethodSignature<'db> {
+    Preview(Trait<'db>),
+    Selected(TraitInstId<'db>),
+}
+
 pub struct TyChecker<'db> {
     refutable_pattern: bool,
     pub(crate) db: &'db dyn HirAnalysisDb,
@@ -2031,8 +2044,7 @@ pub struct TyChecker<'db> {
     /// Only a declaration can cross an elaboration boundary. Its arguments,
     /// receiver, modes and effects belong to this pass's inference table.
     projection_methods: FxHashMap<ExprId, (Func<'db>, Trait<'db>)>,
-    deferred_results: Vec<ExprId>,
-    unconfirmed_projections: FxHashSet<ExprId>,
+    deferred_results: FxHashMap<ExprId, DeferredResult>,
     /// The return shape of the projection being checked.
     projection_shape: Option<Shape<'db>>,
     /// Whether the body yields with `yield` statements. Every yield is then
@@ -2183,8 +2195,9 @@ impl<'db> TyChecker<'db> {
             // learns at least one new call site. Ordinary values never restart.
             let mut projections = std::mem::take(&mut self.projection_methods);
             let known = projections.len();
-            for &expr in &self.deferred_results {
-                if let Some(callable) = self.env.callable_expr(expr)
+            for (&expr, &state) in &self.deferred_results {
+                if state == DeferredResult::AwaitingSelection
+                    && let Some(callable) = self.env.callable_expr(expr)
                     && let CallableDef::Func(method) = callable.callable_def()
                     && let Some(inst) = callable.trait_inst()
                     && callable.ret_shape(self.db).is_some()
@@ -2197,11 +2210,16 @@ impl<'db> TyChecker<'db> {
             if projections.len() == known {
                 break;
             }
+            tracing::trace!(
+                known,
+                learned = projections.len() - known,
+                "rechecking projection consumers"
+            );
             self = Self::new(self.db, self.env.owner()).expect("the body has already been opened");
             self.projection_methods = projections;
         }
-        for expr in std::mem::take(&mut self.deferred_results) {
-            if !self.unconfirmed_projections.remove(&expr) {
+        for (expr, state) in std::mem::take(&mut self.deferred_results) {
+            if state != DeferredResult::AwaitingConfirmation {
                 continue;
             }
             self.env.reject_expr_for_lowering(expr);
@@ -3362,6 +3380,9 @@ impl<'db> TyChecker<'db> {
                     let _ = self.process_trait_obligation(obligation, true);
                 }
                 env::DeferredTask::Method(pending) => {
+                    // No selected declaration exists. A recovery type (even a
+                    // common return type) is insufficient to lower the call.
+                    self.env.reject_expr_for_lowering(pending.expr);
                     let Some(expr_prop) = self.env.typed_expr(pending.expr) else {
                         continue;
                     };
@@ -3433,6 +3454,7 @@ impl<'db> TyChecker<'db> {
                     }
                 }
                 env::DeferredTask::ClosureCall { expr, .. } => {
+                    self.env.reject_expr_for_lowering(expr);
                     if !self
                         .diags
                         .iter()
@@ -3498,7 +3520,7 @@ impl<'db> TyChecker<'db> {
         // Fixed-point pass over deferred tasks.
         let mut fallback = false;
         let mut progressed = true;
-        while closure.is_none_or(|def| self.env.has_pending_method_in(def)) {
+        loop {
             if !progressed {
                 if fallback || closure.is_some() {
                     break;
@@ -3509,8 +3531,10 @@ impl<'db> TyChecker<'db> {
                     fallback = true;
                 }
             }
+            let Some(tasks) = self.env.pending_round(closure) else {
+                break;
+            };
             progressed = false;
-            let tasks = self.env.take_deferred_tasks();
             for task in tasks {
                 match task {
                     env::DeferredTask::TypeEquality(equality) => {
@@ -3526,10 +3550,6 @@ impl<'db> TyChecker<'db> {
                         }
                     }
                     env::DeferredTask::ClosureCall { expr, mut site } => {
-                        if closure.is_some() && site.closure != closure {
-                            self.env.register_pending_closure_call(expr, site);
-                            continue;
-                        }
                         let Some((callee, _, args)) = pending_call_parts(db, body, &self.env, expr)
                         else {
                             unreachable!("a deferred closure invocation has a receiver")
@@ -3563,11 +3583,6 @@ impl<'db> TyChecker<'db> {
                             self.resolve_capture_operands(expr);
                         }
                         progressed = true;
-                    }
-                    env::DeferredTask::Method(pending)
-                        if closure.is_some() && pending.site.closure != closure =>
-                    {
-                        self.env.register_pending_method(pending);
                     }
                     env::DeferredTask::Method(mut pending) => {
                         let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr)
@@ -3603,11 +3618,6 @@ impl<'db> TyChecker<'db> {
                         } else {
                             self.env.register_pending_method(pending);
                         }
-                    }
-                    env::DeferredTask::Effects(pending)
-                        if closure.is_some() && pending.site.closure != closure =>
-                    {
-                        self.env.register_pending_effects(pending);
                     }
                     env::DeferredTask::Effects(pending) => {
                         progressed |= self.resolve_pending_effects(pending, false);
@@ -3687,23 +3697,35 @@ impl<'db> TyChecker<'db> {
                 span: pending.expr.span(self.body()).into(),
             });
         }
-        self.check_pending_signature(pending, candidate.method, inst, recv_ty, expr_ty, parts);
+        self.check_pending_signature(
+            pending,
+            candidate.method,
+            MethodSignature::Selected(inst),
+            recv_ty,
+            expr_ty,
+            parts,
+        );
     }
 
     fn check_pending_signature(
         &mut self,
         pending: &env::PendingMethod<'db>,
         method: Func<'db>,
-        inst: TraitInstId<'db>,
+        signature: MethodSignature<'db>,
         recv_ty: TyId<'db>,
         expr_ty: TyId<'db>,
-        parts @ (receiver, ..): PendingCallParts<'db>,
+        (receiver, generic_args, call_args): PendingCallParts<'db>,
     ) {
         let db = self.db;
         let body = self.env.body();
+        let inst = match signature {
+            MethodSignature::Preview(owner) => self.trait_inst_for_receiver(owner, recv_ty),
+            MethodSignature::Selected(inst) => inst,
+        };
         let func_ty = self.instantiate_trait_method_to_term(method, recv_ty, inst);
 
-        let callable = match Callable::new(db, func_ty, receiver.span(body).into(), Some(inst)) {
+        let mut callable = match Callable::new(db, func_ty, receiver.span(body).into(), Some(inst))
+        {
             Ok(callable) => callable,
             Err(diag) => {
                 self.push_diag(diag);
@@ -3711,36 +3733,14 @@ impl<'db> TyChecker<'db> {
             }
         };
 
-        if self.confirm_projection(pending.expr, &callable).is_some() {
+        let expr = pending.expr;
+        if matches!(signature, MethodSignature::Selected(_))
+            && self.confirm_projection(expr, &callable).is_some()
+        {
             return;
         }
-        self.finish_pending_call(
-            pending.expr,
-            pending.span.clone(),
-            pending.method_name,
-            callable,
-            recv_ty,
-            expr_ty,
-            parts,
-        );
-    }
-
-    /// Completes the deferred call `expr`, typed `expr_ty`, once its method
-    /// is chosen: checks the arguments, which are already typed, against
-    /// `callable`, and registers the call.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_pending_call(
-        &mut self,
-        expr: ExprId,
-        span: DynLazySpan<'db>,
-        method_name: IdentId<'db>,
-        mut callable: Callable<'db>,
-        recv_ty: TyId<'db>,
-        expr_ty: TyId<'db>,
-        (receiver, generic_args, call_args): PendingCallParts<'db>,
-    ) {
-        let db = self.db;
-        let body = self.env.body();
+        let span = pending.span.clone();
+        let method_name = pending.method_name;
         let call_span = expr.span(body);
 
         let receiver_prop = self
@@ -3798,6 +3798,17 @@ impl<'db> TyChecker<'db> {
             }
         }
 
+        if matches!(signature, MethodSignature::Preview(_)) {
+            // Consumers may request a stronger mode. Keep the provisional
+            // callable for that purpose without publishing a semantic call.
+            let result = self.call_result(&callable, ret_ty);
+            self.env.register_callable(expr, callable);
+            self.deferred_results
+                .insert(expr, DeferredResult::AwaitingConfirmation);
+            self.retype_expr_or_pat(Typeable::Expr(expr, result), expr_ty);
+            return;
+        }
+
         self.check_callable_effects(expr, &mut callable);
 
         if let Some(kind) = self.code_region_method_kind(recv_ty, method_name)
@@ -3818,15 +3829,19 @@ impl<'db> TyChecker<'db> {
         expr: ExprId,
         selected: &Callable<'db>,
     ) -> Option<ExprProp<'db>> {
-        if !self.unconfirmed_projections.remove(&expr) {
+        if self.deferred_results.get(&expr) != Some(&DeferredResult::AwaitingConfirmation) {
             return None;
         }
-        let checked = self.env.callable_expr(expr).expect("checked projection");
+        self.deferred_results.remove(&expr);
+        let mut checked = self.env.take_preview(expr);
         if checked.callable_def() == selected.callable_def()
-            && let (Some(checked), Some(selected)) = (checked.trait_inst(), selected.trait_inst())
-            && self.table.unify(selected, checked).is_ok()
+            && let (Some(prior), Some(actual)) = (checked.trait_inst(), selected.trait_inst())
+            && self.table.unify(actual, prior).is_ok()
         {
-            return self.env.typed_expr(expr);
+            // Authorize the consumer's final mode only at the original
+            // selection site, under its lexical effect policy.
+            self.check_callable_effects(expr, &mut checked);
+            return Some(self.finish_call(expr, checked));
         }
         self.env.reject_expr_for_lowering(expr);
         self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(self.body()).into()));
@@ -4185,8 +4200,7 @@ impl<'db> TyChecker<'db> {
             expected,
             closure_results: FxHashMap::default(),
             projection_methods: FxHashMap::default(),
-            deferred_results: Vec::new(),
-            unconfirmed_projections: FxHashSet::default(),
+            deferred_results: FxHashMap::default(),
             projection_shape,
             explicit_yields,
             effect_provider_keys: FxHashSet::default(),

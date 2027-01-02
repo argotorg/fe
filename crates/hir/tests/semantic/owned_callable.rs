@@ -2720,3 +2720,178 @@ fn exercise(_ input: u256) -> (u256, DynString) {{
         }
     }
 }
+
+fn projected_effect_source(outer_mode: &str, method_mode: &str, early_read: &str) -> String {
+    format!(
+        r#"
+struct Log {{ n: u256 }}
+struct W<T> {{ v: T }}
+
+trait Note {{
+    fn note(self) -> ref u256 uses (log: {method_mode}Log)
+}}
+
+impl Note for W<u256> {{
+    fn note(self) -> ref u256 uses (log: {method_mode}Log) {{ ref log.n }}
+}}
+
+impl Note for W<u8> {{
+    fn note(self) -> ref u256 uses (log: {method_mode}Log) {{ ref log.n }}
+}}
+
+fn read_log() -> u256 uses (log: Log) {{ log.n }}
+
+fn exercise() uses (log: {outer_mode}Log) {{
+    let x = 5
+    let g = || {{
+        {early_read}
+        let r = ref W {{ v: x }}.note()
+    }}
+    let y: u256 = x
+    g()
+}}
+"#
+    )
+}
+
+#[test]
+fn projected_effect_cannot_extend_a_finished_closure_row() {
+    let source = projected_effect_source("", "", "");
+    let report = check_result(&source);
+    assert_primary(
+        &report,
+        "8-0151",
+        "let r = ref W { v: x }.note()",
+        "W { v: x }.note()",
+    );
+    assert!(report.text.contains("`note` needs `Log`"), "{report}");
+}
+
+#[test]
+fn projected_effect_cannot_upgrade_a_finished_closure_row() {
+    let source = projected_effect_source("mut ", "mut ", "let before = read_log()");
+    let report = check_result(&source);
+    assert_primary(
+        &report,
+        "8-0151",
+        "let r = ref W { v: x }.note()",
+        "W { v: x }.note()",
+    );
+    assert!(report.text.contains("`note` needs `mut Log`"), "{report}");
+}
+
+#[test]
+fn projected_effect_can_read_an_existing_closure_effect() {
+    let source = projected_effect_source("", "", "let before = read_log()");
+    let diags = check_source(&source);
+    assert!(diags.is_empty(), "{source}\n{diags}");
+}
+
+#[test]
+fn pending_effects_do_not_depend_on_an_unrelated_call() {
+    let source = r#"
+struct Log { n: u256 }
+struct W<T> { v: T }
+trait Act {
+    uses E
+    fn read(self) -> u256 uses E
+}
+impl Act for W<u8> {
+    uses E = (log: Log)
+    fn read(self) -> u256 uses E { log.n }
+}
+impl Act for W<u256> {
+    uses E = ()
+    fn read(self) -> u256 uses E { 0 }
+}
+fn invoke<T: Act>(_ w: T) -> u256 uses T::E { w.read() }
+fn run() -> u256 uses (log: Log) {
+    let f = || {
+        let n = 5
+        let w = W { v: n }
+        let v = invoke(w)
+        OTHER
+        let choose: u8 = n
+        v
+    }
+    f()
+}
+"#;
+    for other in [
+        "",
+        "let text = \"hi\"\n        let get = || text\n        let got: String<2> = get()",
+        "let text: String<2> = \"hi\"\n        let get = || text\n        let got: String<2> = get()",
+    ] {
+        let source = source.replace("OTHER", other);
+        for source in [source.replace("let n =", "let n: u8 ="), source] {
+            let valid = check_admission(&source, None);
+            assert!(valid.text.is_empty(), "{source}\n{valid}");
+            let absent = source.replace("fn run() -> u256 uses (log: Log)", "fn run() -> u256");
+            let report = check_result(&absent);
+            assert_primary(&report, "8-0036", "f()", "f()");
+            assert!(!report.text.contains("error[16-0004]"), "{report}");
+            let pure = absent
+                .replace("let choose: u8", "let choose: u256")
+                .replace("let n: u8", "let n: u256");
+            let valid = check_admission(&pure, None);
+            assert!(valid.text.is_empty(), "{pure}\n{valid}");
+        }
+    }
+}
+
+#[test]
+fn unresolved_calls_are_rejected_before_lowering() {
+    let source = r#"
+struct W<T> { v: T }
+trait Act { fn read(self) -> u256 }
+impl Act for W<u8> { fn read(self) -> u256 { 0 } }
+impl Act for W<u256> { fn read(self) -> u256 { 1 } }
+fn run() -> u256 {
+    let f = || W { v: 5 }.read()
+    f()
+}
+"#;
+    let report = check_admission(source, Some(("run", "W { v: 5 }.read()")));
+    assert!(report.text.contains("error[8-0026]"), "{report}");
+    assert!(!report.text.contains("error[16-0004]"), "{report}");
+    for ty in ["u8", "u256"] {
+        let source = source
+            .replace("    let f", &format!("    let n: {ty} = 5\n    let f"))
+            .replace("v: 5", "v: n");
+        let report = check_admission(&source, None);
+        assert!(report.text.is_empty(), "{source}\n{report}");
+    }
+}
+
+#[test]
+fn result_projection_chain_preserves_grants_and_receiver_exclusivity() {
+    for annotation in [": DynString", ""] {
+        for method in ["call", "call_mut"] {
+            let mut chain = String::new();
+            for index in 1..=6 {
+                let base = if index == 1 {
+                    "input".to_owned()
+                } else {
+                    format!("p{}", index - 1)
+                };
+                chain.push_str(&format!(
+                    "let p{index} = mut read.{method}(mut {base})\n    "
+                ));
+            }
+            chain.push_str("p6 += 1\n    let total = p6");
+            let report = check_result_projection(method, annotation, true, "mut u256", "n", &chain);
+            if method == "call" {
+                assert!(report.text.is_empty(), "{chain}\n{report}");
+            } else {
+                // The first grant still holds the method's mutable receiver.
+                assert_primary(
+                    &report,
+                    "16-0001",
+                    "let p2 = mut read.call_mut(mut p1)",
+                    "read",
+                );
+                assert_eq!(report.text.matches("error[").count(), 1, "{report}");
+            }
+        }
+    }
+}

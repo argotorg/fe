@@ -898,6 +898,13 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    pub(super) fn take_preview(&mut self, expr: ExprId) -> Callable<'db> {
+        debug_assert!(!self.semantic_expr_lowering.contains_key(&expr));
+        self.callables[expr]
+            .take()
+            .expect("a preview has a signature")
+    }
+
     /// Calls the callee `expr` resolved to at `mode`.
     pub(super) fn set_call_mode(&mut self, expr: ExprId, mode: Option<BorrowKind>) {
         if let Some(callable) = &mut self.callables[expr] {
@@ -1739,8 +1746,9 @@ impl<'db> TyCheckEnv<'db> {
         CallSite {
             frames: self.effect_env.with_frames(),
             scope: self.scope(),
-            closure: self.current_closure(),
-            keeps_open: false,
+            region: self
+                .current_closure()
+                .map_or(CallRegion::Body, CallRegion::Lexical),
             arguments: None,
         }
     }
@@ -1749,14 +1757,16 @@ impl<'db> TyCheckEnv<'db> {
     /// effects even with no arguments. Keep the enclosing environments open
     /// until the call and any work it passes on have both finished.
     pub(super) fn defer_dispatch(&mut self, site: &mut CallSite<'db>) {
-        debug_assert!(!site.keeps_open);
         // A fixed body may wait for another closure's row without
         // acquiring permission to extend its own environment.
         let Some(expr) = self.capture_owner() else {
             return;
         };
-        debug_assert_eq!(site.closure.map(|def| def.expr), Some(expr));
-        site.keeps_open = true;
+        let CallRegion::Lexical(def) = site.region else {
+            unreachable!("only a closure can retain a dispatch")
+        };
+        debug_assert_eq!(def.expr, expr);
+        site.region = CallRegion::Extending(def);
         let mut owner = Some(expr);
         while let Some(expr) = owner {
             let state = self.capture_state_mut(expr);
@@ -1792,12 +1802,12 @@ impl<'db> TyCheckEnv<'db> {
             }),
             dispatch_owner: self.dispatch_owner,
         };
-        self.dispatch_owner = site.closure.filter(|_| site.keeps_open).map(|def| def.expr);
+        self.dispatch_owner = site.extension();
         debug_assert!(
-            site.closure.is_some() || self.closure_stack.is_empty(),
+            site.closure().is_some() || self.closure_stack.is_empty(),
             "a call outside closures resolves after them"
         );
-        if let Some(def) = site.closure
+        if let Some(def) = site.closure()
             && self
                 .closure_stack
                 .last()
@@ -2112,13 +2122,28 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    /// Whether a method call in `closure`'s body waits to resolve.
-    pub(super) fn has_pending_method_in(&self, closure: ClosureDef<'db>) -> bool {
-        self.deferred.iter().any(|task| match task {
-            DeferredTask::Method(pending) => pending.site.closure == Some(closure),
-            DeferredTask::ClosureCall { site, .. } => site.closure == Some(closure),
-            _ => false,
-        })
+    /// Retry a closure's own calls and the constraints that can settle
+    /// them together. Never resume a sibling's call in this environment.
+    pub(super) fn pending_round(
+        &mut self,
+        closure: Option<ClosureDef<'db>>,
+    ) -> Option<Vec<DeferredTask<'db>>> {
+        let Some(def) = closure else {
+            return Some(self.take_deferred_tasks());
+        };
+        let local = |site: &CallSite<'db>| site.closure() == Some(def);
+        if !self
+            .deferred
+            .iter()
+            .any(|task| task.call_site().is_some_and(local))
+        {
+            return None;
+        }
+        Some(
+            self.deferred
+                .extract_if(.., |task| task.call_site().is_none_or(local))
+                .collect(),
+        )
     }
 
     pub(super) fn register_try_exit(&mut self, exit: TryExit<'db>) {
@@ -2453,10 +2478,7 @@ impl<'db> TyChecker<'db> {
     }
 
     pub(super) fn complete_dispatch(&mut self, site: CallSite<'db>) {
-        if !site.keeps_open {
-            return;
-        }
-        let mut owner = site.closure.map(|def| def.expr);
+        let mut owner = site.extension();
         while let Some(expr) = owner {
             let state = self.env.capture_state_mut(expr);
             owner = state.parent;
@@ -3574,10 +3596,35 @@ pub(super) struct CallContext<'db> {
 #[derive(Debug, Clone)]
 pub(super) struct CallSite<'db> {
     pub scope: ScopeId<'db>,
-    keeps_open: bool,
+    region: CallRegion<'db>,
     frames: Vec<keyed_effect_env::EffectFrame<'db>>,
-    pub closure: Option<ClosureDef<'db>>,
     arguments: Option<DeferredArguments<'db>>,
+}
+
+/// Lexical work can infer effects only while its closure is active.
+/// Dispatch that still checks part of the body retains the environment
+/// until the last such obligation finishes, including nested arguments.
+#[derive(Debug, Clone, Copy)]
+enum CallRegion<'db> {
+    Body,
+    Lexical(ClosureDef<'db>),
+    Extending(ClosureDef<'db>),
+}
+
+impl<'db> CallSite<'db> {
+    fn closure(&self) -> Option<ClosureDef<'db>> {
+        match self.region {
+            CallRegion::Body => None,
+            CallRegion::Lexical(def) | CallRegion::Extending(def) => Some(def),
+        }
+    }
+
+    fn extension(&self) -> Option<ExprId> {
+        match self.region {
+            CallRegion::Extending(def) => Some(def.expr),
+            _ => None,
+        }
+    }
 }
 
 /// Contextual argument checking uses the names visible at the original call.
@@ -3625,6 +3672,21 @@ pub(super) enum DeferredTask<'db> {
     Effects(PendingEffects<'db>),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
+}
+
+impl<'db> DeferredTask<'db> {
+    /// Selection, invocation and provider resolution are successive
+    /// prerequisites of one call. Each must run in its saved context.
+    fn call_site(&self) -> Option<&CallSite<'db>> {
+        match self {
+            Self::Method(pending) => Some(&pending.site),
+            Self::ClosureCall { site, .. } => Some(site),
+            Self::Effects(pending) => Some(&pending.site),
+            Self::TryExit(_) | Self::Obligation(_) | Self::Negation(_) | Self::TypeEquality(_) => {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

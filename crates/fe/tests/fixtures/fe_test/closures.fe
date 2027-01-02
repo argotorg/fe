@@ -418,7 +418,8 @@ mod delayed_projection {
         var input: u256 = 7
         {
             let value = mut read.call(mut input)
-            value += 3
+            let next = mut read.call(mut value)
+            next += 3
         }
         let result: DynString = read.call_once()
         assert(result.span().len() == 2)

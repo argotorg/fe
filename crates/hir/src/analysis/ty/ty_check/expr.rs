@@ -2953,7 +2953,7 @@ impl<'db> TyChecker<'db> {
 
     /// The instance of `def` that `Trait::method(receiver, ..)` has: `receiver`
     /// for `Self` and an open type for each other parameter.
-    fn trait_inst_for_receiver(
+    pub(super) fn trait_inst_for_receiver(
         &mut self,
         def: Trait<'db>,
         receiver_ty: TyId<'db>,
@@ -3147,7 +3147,9 @@ impl<'db> TyChecker<'db> {
         span: DynLazySpan<'db>,
         deferral: MethodDeferral,
     ) -> Option<ExprProp<'db>> {
-        let typed = if self.unconfirmed_projections.contains(&expr) {
+        let typed = if self.deferred_results.get(&expr)
+            == Some(&super::DeferredResult::AwaitingConfirmation)
+        {
             self.env
                 .typed_expr(expr)
                 .expect("a projection awaiting confirmation is typed")
@@ -3217,7 +3219,9 @@ impl<'db> TyChecker<'db> {
                 self.equate_ty(typed.ty, *ret_ty, pending.span.clone());
             }
         }
-        self.deferred_results.push(expr);
+        self.deferred_results
+            .entry(expr)
+            .or_insert(super::DeferredResult::AwaitingSelection);
         // Once the declaration is known, check the call here, where all
         // consumers can use its grant. Keep the original lookup pending
         // until it independently confirms the provider and its instance.
@@ -3225,11 +3229,14 @@ impl<'db> TyChecker<'db> {
             && self.env.callable_expr(expr).is_none()
             && let Some(parts) = super::pending_call_parts(self.db, self.body(), &self.env, expr)
         {
-            let inst = self.trait_inst_for_receiver(owner, receiver_ty);
-            self.check_pending_signature(&pending, method, inst, receiver_ty, typed.ty, parts);
-            if self.env.callable_expr(expr).is_some() {
-                self.unconfirmed_projections.insert(expr);
-            }
+            self.check_pending_signature(
+                &pending,
+                method,
+                super::MethodSignature::Preview(owner),
+                receiver_ty,
+                typed.ty,
+                parts,
+            );
         }
         if !args.is_empty() {
             self.env.save_argument_scopes(&mut pending.site);
@@ -5388,9 +5395,7 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
         self.report_instantiated_const_fault(&callable, ret_ty, expr);
-        let shape = callable
-            .ret_shape(self.db)
-            .map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
+        let result = self.call_result(&callable, ret_ty);
         if let Some(kind) = self.const_intrinsic_kind(callable.callable_def()) {
             if !self.check_and_register_const_intrinsic(expr, callable, kind) {
                 return ExprProp::invalid(self.db);
@@ -5398,6 +5403,17 @@ impl<'db> TyChecker<'db> {
         } else {
             self.env.register_semantic_call(expr, callable);
         }
+        result
+    }
+
+    pub(super) fn call_result(
+        &mut self,
+        callable: &Callable<'db>,
+        ret_ty: TyId<'db>,
+    ) -> ExprProp<'db> {
+        let shape = callable
+            .ret_shape(self.db)
+            .map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
         ExprProp {
             is_mut: matches!(shape, None | Some(Shape::Access(BorrowKind::Mut, _))),
             shape,

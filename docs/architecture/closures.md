@@ -74,6 +74,11 @@ parameters and result before choosing a receiver. For example, the result
 can fix a captured string literal to either an inline string or an owning
 `DynString`. Only the inline value can be copied on each call.
 
+Before a closure closes, the checker resolves local calls and their
+effect requirements together until no more progress is possible.
+Defaulting literals waits for the enclosing body. An unrelated call
+cannot determine whether an effect is visible to the closure.
+
 A call waiting on closure ownership keeps the enclosing environments
 open until its arguments and effects are checked. A resumed check uses
 the original bindings, imports and effect providers. The enclosing closure
@@ -86,8 +91,10 @@ A projected result grants access to a place. When lookup first identifies
 a projection after its consumers were checked, the checker repeats the
 body with that declaration available at the call. Each pass learns at
 least one new projection. Only declaration identities cross passes. The
-checker instantiates each signature afresh and requires ordinary lookup
-to confirm the same method and trait instance. This lets a binding write
+checker instantiates each signature afresh. The provisional signature
+supplies the result shape, including the mode requested by its consumer.
+Only ordinary lookup can confirm the same method and trait instance,
+authorize its effects at the original site and publish a lowering plan. This lets a binding write
 through a mutable result even when its receiver was inferred. Whole-body
 access and binding checks follow completion of the deferred arguments.
 
