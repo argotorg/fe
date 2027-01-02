@@ -4580,6 +4580,7 @@ bitflags! {
         const HAS_FAMILY = 0b0001_0000;
         const HAS_PENDING = 0b0010_0000;
         const HAS_NEVER = 0b0100_0000;
+        const HAS_OPEN_CLOSURE = 0b1000_0000;
     }
 }
 
@@ -4637,6 +4638,9 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
     let mut collector = Collector {
         db,
         flags: match ty.data(db) {
+            TyData::TyBase(TyBase::Closure(closure)) if closure.call_kind(db).captures_open() => {
+                TyFlags::HAS_OPEN_CLOSURE
+            }
             TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => {
                 TyFlags::HAS_PROJECTION
             }

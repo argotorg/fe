@@ -1654,3 +1654,315 @@ fn handle(_ reply: own PendingReply) {{
     let reuse = check_source(&source(&format!("{transfer}\n    {transfer}")));
     assert!(reuse.contains("moved") && reuse.contains("send"), "{reuse}");
 }
+
+#[test]
+fn deferred_dispatch_keeps_the_generic_argument_scope() {
+    for method in ["call", "call_mut"] {
+        for (param, arg) in [("", ""), (", _ n: u256", "input")] {
+            for annotation in [": DynString", ""] {
+                let source = format!(
+                    r#"
+use core::abi::DynString
+use core::functional::FnOnce
+trait Number {{ fn number() -> u256 }}
+impl Number for u16 {{ fn number() -> u256 {{ 16 }} }}
+trait Inspect {{
+    fn {method}<U: Number>(self{param}) -> u256
+}}
+impl<T> Inspect for T {{
+    fn {method}<U: Number>(self{param}) -> u256 {{ U::number() }}
+}}
+fn exercise(_ input: u256) -> (u256, DynString) {{
+    let text{annotation} = "hi"
+    let read = || text
+    let n: u256 = {{
+        type Pick = u16
+        read.{method}<Pick>({arg})
+    }}
+    (n, read.call_once())
+}}
+"#
+                );
+                let report = check_source(&source);
+                assert!(report.is_empty(), "{source}\n{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_dispatch_keeps_the_block_import() {
+    for annotation in [": DynString", ""] {
+        let other = CALL_METHOD_EXTENSIONS.replace("helpers", "other");
+        let source = format!(
+            r#"
+use core::abi::DynString
+use core::functional::FnOnce
+{CALL_METHOD_EXTENSIONS}
+{other}
+fn exercise(_ input: u256) -> DynString {{
+    let text{annotation} = "hi"
+    var read = || text
+    {{
+        use helpers::Inspect
+        let a: u256 = read.call(input)
+        let b: u256 = read.call_mut(input)
+    }}
+    read.call_once()
+}}
+"#
+        );
+        let report = check_source(&source);
+        assert!(report.is_empty(), "{source}\n{report}");
+    }
+}
+
+#[test]
+fn deferred_dispatch_contributes_to_the_enclosing_effects() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+struct Counter {{ count: u256 }}
+trait Inspect {{
+    fn {method}(self, _ n: u256) -> u256 uses (Counter)
+}}
+impl<T> Inspect for T {{
+    fn {method}(self, _ n: u256) -> u256 uses (Counter) {{ n }}
+}}
+fn exercise() -> DynString {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        let read = || text
+        let n: u256 = read.{method}(7)
+        read.call_once()
+    }}
+    var counter = Counter {{ count: 0 }}
+    with (Counter = mut counter) {{
+        outer()
+    }}
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(report.is_empty(), "{source}\n{report}");
+            let missing = source.replace("with (Counter = mut counter)", "");
+            let report = check_source(&missing);
+            assert!(
+                report.contains("missing effect")
+                    && report.contains("Counter")
+                    && report.contains("outer()")
+                    && !report.contains("8-0151"),
+                "{missing}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deferred_dispatch_forwards_effects_through_callable_rows() {
+    for annotation in [": DynString", ""] {
+        let source = format!(
+            r#"
+use core::abi::DynString
+use core::functional::FnOnce
+struct Counter {{ count: u256 }}
+fn touch() uses (counter: mut Counter) {{ counter.count += 1 }}
+fn invoke<F: FnOnce() -> DynString>(_ f: own F) -> DynString uses F::E {{ f() }}
+
+trait Inspect {{
+    fn call(self) uses (Counter)
+}}
+impl<T> Inspect for T {{
+    fn call(self) uses (Counter) {{}}
+}}
+
+fn direct() -> DynString uses (counter: mut Counter) {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        let read = || {{
+            touch()
+            text
+        }}
+        read()
+    }}
+    outer()
+}}
+
+struct Wrapped<F> {{ f: F }}
+trait Run {{
+    uses E
+    fn run(own self) -> DynString uses E
+}}
+impl<F: FnOnce() -> DynString> Run for Wrapped<F> {{
+    uses E = F::E
+    fn run(own self) -> DynString uses E {{ invoke(self.f) }}
+}}
+
+fn through_bound() -> DynString uses (counter: mut Counter) {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        let read = || text
+        read.call()
+        read.call_once()
+    }}
+    let relay = || invoke(outer)
+    let wrapped = Wrapped {{ f: relay }}
+    let caller = || wrapped.run()
+    caller()
+}}
+"#
+        );
+        let report = check_source(&source);
+        assert!(report.is_empty(), "{source}\n{report}");
+    }
+}
+
+#[test]
+fn late_overload_waits_for_a_callback_without_reopening_the_caller() {
+    for effect in ["", "touch()"] {
+        let source = format!(
+            r#"
+use core::functional::FnOnce
+struct Counter {{ count: u256 }}
+fn touch() uses (counter: mut Counter) {{ counter.count += 1 }}
+
+struct W<T> {{ v: T }}
+trait Apply {{
+    fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E
+}}
+impl Apply for W<u256> {{
+    fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E {{ f() }}
+}}
+impl Apply for W<u8> {{
+    fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E {{ f() }}
+}}
+
+fn exercise() -> u256 {{
+    let f = || {{
+        {effect}
+        let text = "hi"
+        let read = || text
+        let saved = read()
+        let result: u256 = 7
+        result
+    }}
+    let x = 5
+    let g = || W {{ v: x }}.apply(f)
+    let y: u256 = x
+    g()
+}}
+"#
+        );
+        let report = check_source(&source);
+        if effect.is_empty() {
+            assert!(report.is_empty(), "{source}\n{report}");
+        } else {
+            assert!(
+                report.contains("8-0151")
+                    && report.contains("Counter")
+                    && report.contains(".apply(f)"),
+                "{source}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contextual_type_arguments_keep_their_local_binding() {
+    for annotation in [": DynString", ""] {
+        for outer in ["", "let local: u256 = 1"] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+trait Inspect {{
+    fn call(self, _ value: Type) -> u256
+    fn call_mut(mut self, _ value: Type) -> u256
+}}
+impl<T> Inspect for T {{
+    fn call(self, _ value: Type) -> u256 {{ 7 }}
+    fn call_mut(mut self, _ value: Type) -> u256 {{ 7 }}
+}}
+fn exercise() -> (u256, u256, DynString) {{
+    let text{annotation} = "hi"
+    var read = || text
+    {outer}
+    let pair: (u256, u256) = {{
+        let local: Type = u16
+        (read.call(local), read.call_mut(local))
+    }}
+    (pair.0, pair.1, read.call_once())
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(report.is_empty(), "{source}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn contextual_type_arguments_keep_the_parameter_hint() {
+    for annotation in [": DynString", ""] {
+        let source = format!(
+            r#"
+use core::abi::DynString
+use core::functional::FnOnce
+struct Box<T> {{ item: T }}
+trait Inspect {{
+    fn call(self, _ value: Type) -> u256
+    fn call_mut(mut self, _ value: Type) -> u256
+}}
+impl<T> Inspect for T {{
+    fn call(self, _ value: Type) -> u256 {{ 7 }}
+    fn call_mut(mut self, _ value: Type) -> u256 {{ 7 }}
+}}
+fn exercise() -> DynString {{
+    let text{annotation} = "hi"
+    var read = || text
+    {{
+        let length: usize = 2
+        let t: Type = u16
+        let a: u256 = read.call([u8; length])
+        let b: u256 = read.call_mut(Box<t>)
+    }}
+    read.call_once()
+}}
+"#
+        );
+        let report = check_source(&source);
+        assert!(report.is_empty(), "{source}\n{report}");
+    }
+}
+
+#[test]
+fn contextual_type_arguments_keep_bindings_through_ordinary_overload_resolution() {
+    let report = check_source(
+        r#"
+struct W<T> { v: T }
+trait Inspect {
+    fn inspect(self, _ t: Type) -> u256
+}
+impl Inspect for W<u8> {
+    fn inspect(self, _ t: Type) -> u256 { 8 }
+}
+impl Inspect for W<u256> {
+    fn inspect(self, _ t: Type) -> u256 { 256 }
+}
+fn exercise() -> u256 {
+    let x = 5
+    let local: u256 = 0
+    let n = {
+        let local: Type = u16
+        W { v: x }.inspect(local)
+    }
+    let y: u256 = x
+    n
+}
+"#,
+    );
+    assert!(report.is_empty(), "{report}");
+}

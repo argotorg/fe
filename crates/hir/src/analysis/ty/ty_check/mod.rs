@@ -3479,7 +3479,7 @@ impl<'db> TyChecker<'db> {
                             self.env.register_pending_closure_call(expr, site);
                             continue;
                         }
-                        self.env.enter_call_site(&site);
+                        let context = self.env.enter_call_site(&mut site);
                         if self.env.is_value_call(expr) {
                             self.check_value_call(expr, callee, prop, args, true);
                         } else {
@@ -3487,16 +3487,14 @@ impl<'db> TyChecker<'db> {
                                 unreachable!("a deferred method has a call expression")
                             };
                             let expected = self.env.typed_expr(expr).expect("deferred result").ty;
-                            self.env.swap_argument_scopes(&mut site);
                             self.env.enter_expr(expr);
                             let result = self.check_method_call(expr, data, expected, Some(prop));
                             self.env.leave_expr();
-                            self.env.swap_argument_scopes(&mut site);
                             let actual = result.ty;
                             self.unify_ty(Typeable::Expr(expr, result), actual, expected);
                         }
-                        self.env.leave_call_site();
-                        self.complete_arguments(site);
+                        self.env.leave_call_site(context);
+                        self.complete_dispatch(site);
                         // Lookup can hand off to ordinary overload resolution.
                         if self.env.callable_expr(expr).is_some() {
                             self.resolve_capture_operands(expr);
@@ -3508,7 +3506,7 @@ impl<'db> TyChecker<'db> {
                     {
                         self.env.register_pending_method(pending);
                     }
-                    env::DeferredTask::Method(pending) => {
+                    env::DeferredTask::Method(mut pending) => {
                         let Some(parts) = pending_call_parts(db, body, &self.env, pending.expr)
                         else {
                             continue;
@@ -3528,7 +3526,7 @@ impl<'db> TyChecker<'db> {
                             .viable_pending_candidates(&pending, recv_ty, expr_ty, parts, fallback);
                         if let [candidate] = viable.as_slice() {
                             if self.env.callable_expr(pending.expr).is_none() {
-                                self.env.enter_call_site(&pending.site);
+                                let context = self.env.enter_call_site(&mut pending.site);
                                 self.resolve_pending_method(
                                     &pending,
                                     *candidate,
@@ -3536,10 +3534,10 @@ impl<'db> TyChecker<'db> {
                                     expr_prop.ty,
                                     parts,
                                 );
-                                self.env.leave_call_site();
+                                self.env.leave_call_site(context);
                                 self.resolve_capture_operands(pending.expr);
                             }
-
+                            self.complete_dispatch(pending.site);
                             progressed = true;
                         } else {
                             self.env.register_pending_method(pending);
@@ -3902,7 +3900,8 @@ impl<'db> TyChecker<'db> {
     ) -> CandidateFit<'db> {
         let db = self.db;
         let body = self.env.body();
-        let scope = self.env.scope();
+        let scope = pending.site.scope;
+        let previous = self.env.replace_scope(scope);
         let assumptions = self.env.assumptions();
         let snap = self.snapshot_state();
 
@@ -4056,6 +4055,7 @@ impl<'db> TyChecker<'db> {
         }
         let pending_dependency = self.env.pending_dependency.take();
         self.rollback_state(snap);
+        self.env.replace_scope(previous);
         CandidateFit {
             pending_dependency,
             viability,

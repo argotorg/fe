@@ -487,13 +487,14 @@ impl<'db> TyChecker<'db> {
                 }
                 let authority = self.expr_has_authority(base.0);
                 self.bind_pattern_accesses(*pat, &plan.shape, authority, AccessBinding::Result);
-                let waits = plan
+                let waiting: Vec<_> = plan
                     .calls
                     .iter()
-                    .any(|call| !self.rows_awaiting_inference(&call.callable).is_empty());
+                    .flat_map(|call| self.rows_awaiting_inference(&call.callable))
+                    .collect();
                 self.env.register_for_loop_plan(stmt, plan);
-                if waits {
-                    let site = self.env.call_site();
+                if !waiting.is_empty() {
+                    let site = self.pending_effect_site(&waiting);
                     self.env.register_pending_effects(PendingEffects {
                         target: PendingEffectsTarget::Loop(stmt),
                         site,

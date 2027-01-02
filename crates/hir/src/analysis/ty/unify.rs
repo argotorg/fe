@@ -270,19 +270,19 @@ where
                 let mixed = open1 != open2;
                 let captures1 = closure1.captures(db).len();
                 let captures2 = closure2.captures(db).len();
-                if mixed
-                    && ((open1 && captures1 > captures2)
-                        || (open2 && captures2 > captures1)
-                        || closure1.parent_args(db).len() != closure2.parent_args(db).len())
+                // Only a provisional environment may be a strict prefix.
+                let compatible = |left, right| match (open1, open2) {
+                    (true, false) => left <= right,
+                    (false, true) => right <= left,
+                    _ => left == right,
+                };
+                if !compatible(captures1, captures2)
+                    || closure1.parent_args(db).len() != closure2.parent_args(db).len()
                 {
                     return Err(UnificationError::TypeMismatch);
                 }
                 // Capture settlement can append fields to the open environment.
-                let capture_limit = if mixed {
-                    captures1.min(captures2)
-                } else {
-                    usize::MAX
-                };
+                let capture_limit = captures1.min(captures2);
                 let components = |closure: ClosureTy<'db>| {
                     closure
                         .parent_args(db)
@@ -310,7 +310,7 @@ where
                         .zip(params2)
                         .all(|(param1, param2)| param1.same_modes(db, param2))
                     || lhs.len() != rhs.len()
-                    || lhs_row.len() != rhs_row.len()
+                    || !compatible(lhs_row.len(), rhs_row.len())
                 {
                     return Err(UnificationError::TypeMismatch);
                 }

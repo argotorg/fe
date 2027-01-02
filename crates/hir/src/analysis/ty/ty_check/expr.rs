@@ -992,7 +992,7 @@ impl<'db> TyChecker<'db> {
         req: &EffectRequirementDecl<'db>,
         query: &EffectQuery<'db>,
     ) -> bool {
-        if !self.env.in_closure() {
+        if !self.env.in_closure() || self.env.fixed_closure().is_some() {
             return false;
         }
         let key = match &query.key {
@@ -2449,8 +2449,12 @@ impl<'db> TyChecker<'db> {
                         self.check_expr_unknown(arg.expr);
                     }
                 }
-                self.env
-                    .register_pending_closure_call(expr, self.env.call_site());
+                let mut site = self.env.call_site();
+                if !args.is_empty() {
+                    self.env.save_argument_scopes(&mut site);
+                }
+                self.env.defer_dispatch(&mut site);
+                self.env.register_pending_closure_call(expr, site);
                 return ExprProp::new(closure.ret_ty(self.db), true);
             }
             return self.check_value_call(expr, *callee, callee_prop, args, false);
@@ -3144,7 +3148,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-        let pending = super::env::PendingMethod {
+        let mut pending = super::env::PendingMethod {
             expr,
             recv_ty: receiver_ty,
             method_name,
@@ -3188,18 +3192,19 @@ impl<'db> TyChecker<'db> {
                 self.equate_ty(typed.ty, *ret_ty, pending.span.clone());
             }
         }
+        if !args.is_empty() {
+            self.env.save_argument_scopes(&mut pending.site);
+        }
         if deferral == MethodDeferral::ClosureReceiver {
             // Even a unique signature match may be hidden after inference.
             // Retry lookup at the original site, retaining the common result.
             let mut site = pending.site;
-            if args
-                .iter()
-                .any(|arg| self.env.typed_expr(arg.expr).is_none())
-            {
-                self.env.save_argument_scopes(&mut site);
-            }
+            self.env.defer_dispatch(&mut site);
             self.env.register_pending_closure_call(expr, site);
         } else {
+            if self.env.continues_dispatch() {
+                self.env.defer_dispatch(&mut pending.site);
+            }
             self.env.register_pending_method(pending);
         }
         Some(typed)
@@ -3329,15 +3334,37 @@ impl<'db> TyChecker<'db> {
     }
 
     pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
-        if !self.rows_awaiting_inference(callable).is_empty()
-            || !self.resolve_call_effects(expr, callable, false)
-        {
-            let site = self.env.call_site();
+        let waiting = self.rows_awaiting_inference(callable);
+        if !waiting.is_empty() || !self.resolve_call_effects(expr, callable, false) {
+            let site = self.pending_effect_site(&waiting);
             self.env.register_pending_effects(PendingEffects {
                 target: PendingEffectsTarget::Call(expr),
                 site,
             });
         }
+    }
+
+    pub(super) fn pending_effect_site(
+        &mut self,
+        waiting: &[RowKey<'db>],
+    ) -> super::env::CallSite<'db> {
+        let mut site = self.env.call_site();
+        // A forwarding implementation can hide the closure inside a
+        // receiver or a trait argument. Inspect the whole row obligation.
+        let open = |ty: &TyId<'db>| ty.flags(self.db).contains(TyFlags::HAS_OPEN_CLOSURE);
+        if self.env.continues_dispatch()
+            || waiting.iter().any(|row| {
+                row.inst.args(self.db).iter().any(open)
+                    || row
+                        .inst
+                        .assoc_ty_bindings(self.db)
+                        .iter()
+                        .any(|(_, ty)| open(ty))
+            })
+        {
+            self.env.defer_dispatch(&mut site);
+        }
+        site
     }
 
     fn resolve_call_effects(
@@ -3407,7 +3434,7 @@ impl<'db> TyChecker<'db> {
     /// depend on that type, so it can't change afterwards.
     pub(super) fn resolve_pending_effects(
         &mut self,
-        pending: PendingEffects<'db>,
+        mut pending: PendingEffects<'db>,
         force: bool,
     ) -> bool {
         let callables: Vec<_> = match pending.target {
@@ -3438,7 +3465,7 @@ impl<'db> TyChecker<'db> {
             );
             self.table.unify(arg, settled).ok();
         }
-        self.env.enter_call_site(&pending.site);
+        let context = self.env.enter_call_site(&mut pending.site);
         let mut resolved = true;
         match pending.target {
             PendingEffectsTarget::Call(expr) => {
@@ -3479,11 +3506,12 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-        self.env.leave_call_site();
+        self.env.leave_call_site(context);
         if !resolved {
             self.env.register_pending_effects(pending);
             return false;
         }
+        self.complete_dispatch(pending.site);
         true
     }
 
@@ -3737,7 +3765,7 @@ impl<'db> TyChecker<'db> {
                         if let Some(provider_var) = provider_var {
                             failed_provider_vars.push(provider_var);
                         }
-                        let diag = match this.env.late_closure() {
+                        let diag = match this.env.fixed_closure() {
                             Some(closure) => BodyDiag::LateClosureEffect {
                                 primary: call_span.clone(),
                                 func,
@@ -3838,8 +3866,9 @@ impl<'db> TyChecker<'db> {
                 ) || inference_keys(self.db, &row.inst)
                     .iter()
                     .any(|key| failed_provider_keys.contains(key)) => {}
-                None if self.env.late_closure().is_none() && self.ambiguous_row_candidate(row) => {}
-                None => self.push_diag(match self.env.late_closure() {
+                None if self.env.fixed_closure().is_none() && self.ambiguous_row_candidate(row) => {
+                }
+                None => self.push_diag(match self.env.fixed_closure() {
                     Some(closure) => BodyDiag::LateClosureEffect {
                         primary: call_span.clone(),
                         func,
@@ -3905,8 +3934,8 @@ impl<'db> TyChecker<'db> {
             .iter()
             .map(|requirement| match requirement.key {
                 SemanticEffectRequirementKey::Row(row) => {
-                    let inst = instantiate_trait_effect_key(self.db, row.inst, callable)
-                        .fold_with(self.db, &mut self.table);
+                    let inst = instantiate_trait_effect_key(self.db, row.inst, callable);
+                    let inst = self.probe_pending(inst, false);
                     let inst = normalize_effect_identity_trait(
                         self.db,
                         inst,
@@ -3939,7 +3968,7 @@ impl<'db> TyChecker<'db> {
         row: RowKey<'db>,
     ) -> Option<(LocalBinding<'db>, RowPath)> {
         // In a closure's body, a row is a component of the closure's row.
-        if self.env.in_closure() || self.env.late_closure().is_some() {
+        if self.env.in_closure() {
             let (binding, _) = self.env.closure_effect(
                 SemanticEffectRequirementKey::Row(row),
                 requirement.binding_name,
@@ -4710,10 +4739,9 @@ impl<'db> TyChecker<'db> {
                     | Expr::Try(..),
                 ) => true,
                 _ => match known {
-                    Err(
-                        MethodSelectionError::AmbiguousTraitMethod(_)
-                        | MethodSelectionError::PendingClosureReceiver(_),
-                    ) => true,
+                    // Until receiver eligibility settles, an extension can
+                    // still supply a contextual type for this expression.
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => true,
                     Ok(MethodCandidate::TraitMethod(cand)) => {
                         let params = cand.method.arg_tys(db);
                         params.len() == args.len() + 1

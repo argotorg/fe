@@ -350,6 +350,140 @@ fn delayed_callback_uses_its_transitive_capture() {
     assert(text.span().len() == 2)
 }
 
+mod delayed_overload {
+    use core::functional::FnOnce
+
+    struct Wrapper<T> { value: T }
+
+    trait Apply {
+        fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E
+    }
+
+    impl Apply for Wrapper<u8> {
+        fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E { f() + 1 }
+    }
+
+    impl Apply for Wrapper<u256> {
+        fn apply<F: FnOnce() -> u256>(self, _ f: own F) -> u256 uses F::E { f() }
+    }
+
+    pub fn exercise() -> u256 {
+        let callback = || {
+            let text = "hi"
+            let read = || text
+            let saved = read()
+            let result: u256 = 7
+            result
+        }
+        let value = 5
+        let caller = || Wrapper { value }.apply(callback)
+        let chosen: u256 = value
+        caller()
+    }
+}
+
+#[test]
+fn late_overload_awaits_the_callbacks_effects() {
+    assert(delayed_overload::exercise() == 7)
+}
+
+mod delayed_effect {
+    use core::abi::DynString
+    use core::functional::FnOnce
+
+    struct Counter { count: u256 }
+
+    trait Inspect {
+        fn call(self, _ n: u256) uses (counter: mut Counter)
+    }
+
+    impl<T> Inspect for T {
+        fn call(self, _ n: u256) uses (counter: mut Counter) {
+            counter.count += n
+        }
+    }
+
+    fn invoke<F: FnOnce() -> DynString>(_ f: own F) -> DynString uses F::E {
+        f()
+    }
+
+    pub fn exercise() -> u256 {
+        let outer = || {
+            let text = "hi"
+            let read = || text
+            read.call(7)
+            read.call_once()
+        }
+        var counter = Counter { count: 0 }
+        with (Counter = mut counter) {
+            let text = invoke(outer)
+        }
+        counter.count
+    }
+}
+
+#[test]
+fn deferred_dispatch_forwards_the_callers_effect() {
+    assert(delayed_effect::exercise() == 7)
+}
+
+mod delayed_generic_dispatch {
+    use core::abi::DynString
+    use core::functional::FnOnce
+
+    trait Number { fn number() -> u256 }
+    impl Number for u8 { fn number() -> u256 { 8 } }
+    impl Number for u16 { fn number() -> u256 { 16 } }
+
+    type Pick = u8
+
+    trait Inspect {
+        fn call<U: Number>(self) -> u256
+        fn call_mut<U: Number>(mut self) -> u256
+    }
+
+    impl<T> Inspect for T {
+        fn call<U: Number>(self) -> u256 { U::number() }
+        fn call_mut<U: Number>(mut self) -> u256 { U::number() }
+    }
+
+    pub fn inferred() -> DynString {
+        let text = "hi"
+        var read = || text
+        let local: (u256, u256) = {
+            type Pick = u16
+            (read.call<Pick>(), read.call_mut<Pick>())
+        }
+        assert(local.0 == 16)
+        assert(local.1 == 16)
+        assert(read.call<Pick>() == 8)
+        assert(read.call_mut<Pick>() == 8)
+        read.call_once()
+    }
+
+    pub fn annotated() -> DynString {
+        let text: DynString = "hi"
+        var read = || text
+        let local: (u256, u256) = {
+            type Pick = u16
+            (read.call<Pick>(), read.call_mut<Pick>())
+        }
+        assert(local.0 == 16)
+        assert(local.1 == 16)
+        assert(read.call<Pick>() == 8)
+        assert(read.call_mut<Pick>() == 8)
+        read.call_once()
+    }
+}
+
+#[test]
+fn deferred_dispatch_uses_the_local_generic_argument() {
+    let inferred = delayed_generic_dispatch::inferred()
+    let annotated = delayed_generic_dispatch::annotated()
+    assert(inferred.span().len() == 2)
+    assert(annotated.span().len() == 2)
+}
+
 struct Counted {
     counter: *u256,
     id: u256,

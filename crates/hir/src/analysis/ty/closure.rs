@@ -337,8 +337,10 @@ impl<'db> CallableValue<'db> {
 
     /// The effects a call runs, the callable trait's row `E`: those a
     /// closure's body uses, or a function's own effects.
-    pub(crate) fn effects(self, db: &'db dyn HirAnalysisDb) -> Vec<RowComponent<'db>> {
-        match self {
+    /// Even a known `FnOnce` can still be inferring its body's effects.
+    pub(crate) fn effects(self, db: &'db dyn HirAnalysisDb) -> Option<Vec<RowComponent<'db>>> {
+        Some(match self {
+            Self::Closure(closure) if closure.call_kind(db).captures_open() => return None,
             Self::Closure(closure) => closure.effects(db).clone(),
             // A `mut?` function is no callable value.
             Self::Func(func, args) => func
@@ -351,7 +353,7 @@ impl<'db> CallableValue<'db> {
                     key_syntax: requirement.binding_ty,
                 })
                 .collect(),
-        }
+        })
     }
 
     /// Whether this value supports the trait, if capture inference has settled.

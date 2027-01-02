@@ -315,7 +315,7 @@ pub(crate) fn direct_row_components<'db>(
         && let Some(value) = CallableValue::of(db, key.inst.self_ty(db))
         && value.supports(db, callable)
     {
-        return Some(value.effects(db));
+        return value.effects(db);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let name = key.name(db)?;
