@@ -10268,6 +10268,449 @@ pub mod bad with (BadGen)
 }
 
 #[test]
+fn import_attr_validation_splicing_and_pretty_print() {
+    use salsa::Setter;
+
+    // 1. Valid forms, block inheritance, function-level override, reversed key order,
+    //    `#[cfg(target = "wasm")]` interaction, and HIR pretty-print round-trip.
+    let valid_src = r#"
+#[import(module = "Canvas2D")]
+extern {
+    #[import(name = "fillRect")]
+    pub fn fill_rect(_ ctx: u32, _ x: u32)
+
+    #[import(module = "AudioNode", name = "stop")]
+    pub fn stop_audio(_ node: u32)
+
+    #[import(name = "clearRect", module = "Canvas2D")]
+    pub fn clear_rect(_ ctx: u32)
+
+    pub fn release(_ ctx: u32)
+}
+
+#[import(module = "AudioNode")]
+extern {
+    pub fn release_audio(_ node: u32)
+}
+
+#[cfg(target = "wasm")]
+#[import(module = "WasmOnly")]
+extern {
+    pub fn wasm_only(_ x: u32)
+}
+
+extern {
+    #[import(name = "putchar")]
+    pub fn put_char(_ c: i32) -> i32
+
+    pub fn bare_fn(_ x: i32) -> i32
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let (codes, formatted) = collect_all_diags(&mut db, "import_attr_valid", valid_src);
+    assert!(
+        codes.is_empty(),
+        "expected no diagnostics, got {codes:?}\n{formatted}"
+    );
+
+    let url = Url::parse("file:///import_attr_valid.fe").unwrap();
+    let file = db.workspace().get(&db, &url).unwrap();
+    let top_mod = db.top_mod(file);
+    let lookup = |name: &str| {
+        top_mod
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|f| f.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+            .unwrap_or_else(|| panic!("missing func `{name}`"))
+            .extern_import(&db)
+            .map(|imp| {
+                (
+                    imp.module.map(|s| s.data(&db).to_string()),
+                    imp.name.map(|s| s.data(&db).to_string()),
+                )
+            })
+    };
+    assert_eq!(
+        lookup("fill_rect"),
+        Some((Some("Canvas2D".into()), Some("fillRect".into())))
+    );
+    assert_eq!(
+        lookup("stop_audio"),
+        Some((Some("AudioNode".into()), Some("stop".into())))
+    );
+    assert_eq!(
+        lookup("clear_rect"),
+        Some((Some("Canvas2D".into()), Some("clearRect".into())))
+    );
+    assert_eq!(lookup("release"), Some((Some("Canvas2D".into()), None)));
+    assert_eq!(
+        lookup("release_audio"),
+        Some((Some("AudioNode".into()), None))
+    );
+    assert_eq!(lookup("put_char"), Some((None, Some("putchar".into()))));
+    assert_eq!(lookup("bare_fn"), None);
+    assert!(
+        top_mod.all_funcs(&db).iter().all(|f| f
+            .name(&db)
+            .to_opt()
+            .is_none_or(|n| n.data(&db) != "wasm_only")),
+        "cfg(target = \"wasm\") extern block must be excluded on evm"
+    );
+
+    let printed = top_mod.pretty_print(&db);
+    assert!(
+        printed.contains("#[import(module = \"Canvas2D\")]\nextern {\n    #[import(name = \"fillRect\")]\n    pub fn fill_rect("),
+        "unexpected pretty_print:\n{printed}"
+    );
+    assert!(
+        printed.contains("#[import(module = \"AudioNode\")]\nextern {\n    pub fn release_audio("),
+        "unexpected pretty_print:\n{printed}"
+    );
+    let mut rt_db = DriverDataBase::default();
+    let (rt_codes, rt_diags) = collect_all_diags(&mut rt_db, "import_attr_rt", &printed);
+    assert!(
+        rt_codes.is_empty(),
+        "pretty-printed output must re-check cleanly, got {rt_codes:?}\n{rt_diags}\n{printed}"
+    );
+    let rt_url = Url::parse("file:///import_attr_rt.fe").unwrap();
+    let rt_file = rt_db.workspace().get(&rt_db, &rt_url).unwrap();
+    let rt_top = rt_db.top_mod(rt_file);
+    let rt_lookup = |name: &str| {
+        rt_top
+            .all_funcs(&rt_db)
+            .iter()
+            .copied()
+            .find(|f| {
+                f.name(&rt_db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&rt_db) == name)
+            })
+            .unwrap()
+            .extern_import(&rt_db)
+            .map(|imp| {
+                (
+                    imp.module.map(|s| s.data(&rt_db).to_string()),
+                    imp.name.map(|s| s.data(&rt_db).to_string()),
+                )
+            })
+    };
+    for name in [
+        "fill_rect",
+        "stop_audio",
+        "clear_rect",
+        "release",
+        "release_audio",
+        "put_char",
+        "bare_fn",
+    ] {
+        assert_eq!(
+            rt_lookup(name),
+            lookup(name),
+            "round-trip mismatch for {name}:\n{printed}"
+        );
+    }
+
+    // Also verify Wasm target keeps `#[cfg(target = "wasm")] #[import(...)] extern`.
+    let mut wasm_db = DriverDataBase::default();
+    wasm_db
+        .compilation_settings()
+        .set_target(&mut wasm_db)
+        .to(common::compilation::Target::Wasm);
+    let (w_codes, w_diags) = collect_all_diags(&mut wasm_db, "import_attr_wasm_cfg", valid_src);
+    assert!(w_codes.is_empty(), "got {w_codes:?}\n{w_diags}");
+    let w_top = wasm_db.top_mod(
+        wasm_db
+            .workspace()
+            .get(
+                &wasm_db,
+                &Url::parse("file:///import_attr_wasm_cfg.fe").unwrap(),
+            )
+            .unwrap(),
+    );
+    assert!(
+        w_top.all_funcs(&wasm_db).iter().any(|f| f
+            .name(&wasm_db)
+            .to_opt()
+            .is_some_and(|n| n.data(&wasm_db) == "wasm_only")
+            && f.extern_import(&wasm_db)
+                .and_then(|i| i.module)
+                .is_some_and(|m| m.data(&wasm_db) == "WasmOnly")),
+        "cfg(target = \"wasm\") extern block must be active on wasm"
+    );
+
+    // 2. Quote-spliced `#[import(...)]` and spliced `extern fn` items (nested Concat).
+    let gen_src = r#"
+use core::meta::{Code, Expr, Item}
+
+pub mod api = {
+    let mod_expr: Code<Expr> = quote { "Canvas2D" }
+    let mod_scalar = "Canvas2D"
+    let nested_name: Code<Expr> = quote { ${"clearRect"} }
+    let dyn_name: Code<Expr> = quote { "fillRect" }
+    let part1: Code<Item> = quote {
+        #[import(name = ${dyn_name})]
+        pub fn fill_rect(_ ctx: u32)
+    }
+    let part2: Code<Item> = quote {
+        #[import(name = ${nested_name})]
+        pub fn clear_rect(_ ctx: u32)
+        #[import(module = "OverrideMod", name = "ping")]
+        pub fn ping(_ ctx: u32)
+        pub fn release(_ ctx: u32)
+    }
+    quote {
+        #[import(module = ${mod_expr})]
+        extern {
+            ${part1}
+            ${part2}
+        }
+        #[import(module = ${mod_scalar})]
+        extern {
+            pub fn scalar_mod(_ ctx: u32)
+        }
+    }
+}
+"#;
+    let mut gen_db = DriverDataBase::default();
+    let (g_codes, g_diags) = collect_all_diags(&mut gen_db, "import_attr_gen", gen_src);
+    assert!(g_codes.is_empty(), "got {g_codes:?}\n{g_diags}");
+    let g_top = gen_db.top_mod(
+        gen_db
+            .workspace()
+            .get(&gen_db, &Url::parse("file:///import_attr_gen.fe").unwrap())
+            .unwrap(),
+    );
+    let g_lookup = |name: &str| {
+        g_top
+            .all_funcs(&gen_db)
+            .iter()
+            .copied()
+            .find(|f| {
+                f.name(&gen_db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&gen_db) == name)
+            })
+            .unwrap_or_else(|| panic!("missing generated func `{name}`"))
+            .extern_import(&gen_db)
+            .map(|imp| {
+                (
+                    imp.module.map(|s| s.data(&gen_db).to_string()),
+                    imp.name.map(|s| s.data(&gen_db).to_string()),
+                )
+            })
+    };
+    assert_eq!(
+        g_lookup("fill_rect"),
+        Some((Some("Canvas2D".into()), Some("fillRect".into())))
+    );
+    assert_eq!(
+        g_lookup("clear_rect"),
+        Some((Some("Canvas2D".into()), Some("clearRect".into())))
+    );
+    assert_eq!(
+        g_lookup("ping"),
+        Some((Some("OverrideMod".into()), Some("ping".into())))
+    );
+    assert_eq!(g_lookup("release"), Some((Some("Canvas2D".into()), None)));
+    assert_eq!(
+        g_lookup("scalar_mod"),
+        Some((Some("Canvas2D".into()), None))
+    );
+
+    // 3. Invalid forms (12-0002), exact count = 1 for `#[unsafe(import(...))]`.
+    for (label, src) in [
+        ("bare_block", "#[import]\nextern { fn f() }\n"),
+        ("empty_block", "#[import()]\nextern { fn f() }\n"),
+        ("eq_block", "#[import = \"x\"]\nextern { fn f() }\n"),
+        (
+            "empty_mod_block",
+            "#[import(module = \"\")]\nextern { fn f() }\n",
+        ),
+        (
+            "name_on_block",
+            "#[import(name = \"x\")]\nextern { fn f() }\n",
+        ),
+        (
+            "mod_and_name_on_block",
+            "#[import(module = \"a\", name = \"b\")]\nextern { fn f() }\n",
+        ),
+        (
+            "dup_key_block",
+            "#[import(module = \"a\", module = \"b\")]\nextern { fn f() }\n",
+        ),
+        (
+            "unknown_key_block",
+            "#[import(foo = \"bar\")]\nextern { fn f() }\n",
+        ),
+        ("pos_arg_block", "#[import(\"x\")]\nextern { fn f() }\n"),
+        (
+            "missing_val_block",
+            "#[import(module)]\nextern { fn f() }\n",
+        ),
+        (
+            "int_val_block",
+            "#[import(module = 42)]\nextern { fn f() }\n",
+        ),
+        (
+            "bool_val_block",
+            "#[import(module = true)]\nextern { fn f() }\n",
+        ),
+        (
+            "ident_val_block",
+            "#[import(module = Foo)]\nextern { fn f() }\n",
+        ),
+        (
+            "byte_val_block",
+            "#[import(module = b'a')]\nextern { fn f() }\n",
+        ),
+        (
+            "unsafe_block",
+            "#[unsafe(import(module = \"a\"))]\nextern { fn f() }\n",
+        ),
+        ("bare_fn", "extern { #[import]\n fn f() }\n"),
+        ("empty_fn", "extern { #[import()]\n fn f() }\n"),
+        ("eq_fn", "extern { #[import = \"x\"]\n fn f() }\n"),
+        (
+            "empty_name_fn",
+            "extern { #[import(name = \"\")]\n fn f() }\n",
+        ),
+        (
+            "empty_mod_fn",
+            "extern { #[import(module = \"\")]\n fn f() }\n",
+        ),
+        (
+            "dup_name_fn",
+            "extern { #[import(name = \"a\", name = \"b\")]\n fn f() }\n",
+        ),
+        (
+            "dup_mod_fn",
+            "extern { #[import(module = \"a\", module = \"b\")]\n fn f() }\n",
+        ),
+        (
+            "unknown_key_fn",
+            "extern { #[import(foo = \"bar\")]\n fn f() }\n",
+        ),
+        ("pos_arg_fn", "extern { #[import(\"x\")]\n fn f() }\n"),
+        ("missing_val_fn", "extern { #[import(name)]\n fn f() }\n"),
+        ("non_str_fn", "extern { #[import(name = 123)]\n fn f() }\n"),
+        (
+            "unsafe_fn",
+            "extern { #[unsafe(import(name = \"a\"))]\n fn f() }\n",
+        ),
+        (
+            "unsafe_malformed_fn",
+            "extern {\n    #[unsafe(import(name = \"\"))]\n    fn f()\n}\n",
+        ),
+    ] {
+        let mut bad_db = DriverDataBase::default();
+        let (codes, diags) = collect_all_diags(&mut bad_db, label, src);
+        assert_eq!(
+            codes,
+            vec!["12-0002"],
+            "case `{label}` expected single 12-0002, got {codes:?}\n{diags}"
+        );
+    }
+
+    // 4. Duplicate `#[import(...)]` attributes (12-0003).
+    for (label, src) in [
+        (
+            "dup_attr_block",
+            "#[import(module = \"a\")]\n#[import(module = \"b\")]\nextern { fn f() }\n",
+        ),
+        (
+            "dup_attr_fn",
+            "extern {\n    #[import(name = \"a\")]\n    #[import(name = \"b\")]\n    fn f()\n}\n",
+        ),
+    ] {
+        let mut bad_db = DriverDataBase::default();
+        let (codes, diags) = collect_all_diags(&mut bad_db, label, src);
+        assert!(
+            codes.contains(&"12-0003".to_string()),
+            "case `{label}` expected 12-0003, got {codes:?}\n{diags}"
+        );
+    }
+
+    // 5. Unsupported targets (12-0001).
+    for (label, src) in [
+        ("free_fn", "#[import(name = \"x\")]\nfn f() {}\n"),
+        (
+            "method",
+            "struct S {}\nimpl S { #[import(name = \"x\")]\n fn m(self) {} }\n",
+        ),
+        (
+            "trait_fn",
+            "trait T { #[import(name = \"x\")]\n fn m(self) }\n",
+        ),
+        ("struct_item", "#[import(module = \"x\")]\nstruct S {}\n"),
+        ("enum_item", "#[import(module = \"x\")]\nenum E { A }\n"),
+        ("mod_item", "#[import(module = \"x\")]\nmod m {}\n"),
+        ("inner_attr", "#![import(module = \"x\")]\n"),
+        ("const_item", "#[import(name = \"x\")]\nconst C: u256 = 1\n"),
+        ("type_alias", "#[import(name = \"x\")]\ntype T = u256\n"),
+        ("trait_item", "#[import(module = \"x\")]\ntrait T {}\n"),
+        (
+            "impl_item",
+            "struct S {}\n#[import(module = \"x\")]\nimpl S {}\n",
+        ),
+        ("use_item", "#[import(module = \"x\")]\nuse core::mem\n"),
+        (
+            "for_loop",
+            "fn f() { #[import(name = \"x\")]\n for i in 0..1 {} }\n",
+        ),
+        (
+            "struct_field",
+            "struct S { #[import(name = \"x\")]\n x: u256 }\n",
+        ),
+        ("enum_variant", "enum E { #[import(name = \"x\")]\n A }\n"),
+        (
+            "contract_init",
+            "contract C {\n    #[import(name = \"x\")]\n    init() {}\n}\n",
+        ),
+        (
+            "contract_recv_arm",
+            "msg M { #[selector = 1]\n Go }\ncontract C {\n    recv M {\n        #[import(name = \"x\")]\n        Go {}\n    }\n}\n",
+        ),
+    ] {
+        let mut bad_db = DriverDataBase::default();
+        let (codes, diags) = collect_all_diags(&mut bad_db, label, src);
+        assert!(
+            codes.contains(&"12-0001".to_string()),
+            "case `{label}` expected 12-0001, got {codes:?}\n{diags}"
+        );
+    }
+
+    // 6. Invalid / empty spliced values fail closed with 12-0002.
+    for (label, binding) in [
+        ("splice_empty", "let v = \"\""),
+        ("splice_bool", "let v = true"),
+        ("splice_int", "let v: Code<Expr> = quote { 1 }"),
+    ] {
+        let src = format!(
+            r#"
+use core::meta::{{Code, Expr, Item}}
+pub mod bad = {{
+    {binding}
+    quote {{
+        #[import(module = ${{v}})]
+        extern {{
+            fn f()
+        }}
+    }}
+}}
+"#
+        );
+        let mut bad_db = DriverDataBase::default();
+        let (codes, diags) = collect_all_diags(&mut bad_db, label, &src);
+        assert_eq!(
+            codes,
+            vec!["12-0002"],
+            "case `{label}` expected 12-0002, got {codes:?}\n{diags}"
+        );
+    }
+}
+
+#[test]
 fn mod_expr_generate_pure_reflect_closure_and_cfg() {
     let source = r#"
 use core::meta::{BindMode, Code, Item, Pat, PatScope, ident_of, with_type_pat}

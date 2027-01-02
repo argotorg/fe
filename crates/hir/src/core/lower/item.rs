@@ -4,7 +4,8 @@ use parser::ast::{self, WhereClauseOwner, prelude::*};
 use super::{
     FileLowerCtxt,
     attr::{
-        AttrForm, AttrRule, AttrTarget, cfg_holds, report_unsupported_attr, validate_attr_rules,
+        AttrForm, AttrRule, AttrTarget, cfg_holds, lower_extern_block_import_module,
+        lower_extern_func_import, report_unsupported_attr, validate_attr_rules,
     },
 };
 use crate::{
@@ -158,6 +159,8 @@ const UNROLL_FORM: AttrForm = AttrForm::SingleArg {
     allowed_args: &["never"],
 };
 const BARE_FORM: AttrForm = AttrForm::Bare;
+const IMPORT_BLOCK_FORM: AttrForm = AttrForm::Import { allow_name: false };
+const IMPORT_FUNC_FORM: AttrForm = AttrForm::Import { allow_name: true };
 const POINTER_FORM: AttrForm = AttrForm::SingleArg {
     allow_bare: false,
     allowed_args: &["storage", "transient", "calldata", "code"],
@@ -166,6 +169,8 @@ const POINTER_FORM: AttrForm = AttrForm::SingleArg {
 const ARITHMETIC_EXPECTED: &str = "`#[arithmetic(checked)]` or `#[arithmetic(unchecked)]`";
 const INLINE_EXPECTED: &str = "`#[inline]`, `#[inline(always)]`, or `#[inline(never)]`";
 const MUST_USE_EXPECTED: &str = "`#[must_use]`";
+const IMPORT_BLOCK_EXPECTED: &str = "`#[import(module = \"...\")]`";
+const IMPORT_FUNC_EXPECTED: &str = "`#[import(name = \"...\")]`, `#[import(module = \"...\")]`, or `#[import(module = \"...\", name = \"...\")]`";
 const POINTER_EXPECTED: &str = "`#[pointer(storage)]`, `#[pointer(transient)]`, \
      `#[pointer(calldata)]`, or `#[pointer(code)]`";
 
@@ -177,6 +182,7 @@ const MUST_USE_TARGETS: &str = "functions, structs, and enums";
 const VIEW_TARGETS: &str = "structs and enums";
 const RAW_PLACE_TARGETS: &str = "functions";
 const COLD_TARGETS: &str = "functions";
+pub(super) const IMPORT_TARGETS: &str = "`extern` blocks and `extern` functions";
 const PAYABLE_TARGETS: &str = "init blocks and recv arms";
 const EXPORT_TARGETS: &str = "free functions";
 const INDEXED_TARGETS: &str = "event fields";
@@ -207,6 +213,7 @@ fn validate_mod_attrs<'db>(
             AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -226,6 +233,7 @@ pub(super) fn validate_module_inner_attrs<'db>(
             AttrRule::supported("arithmetic", ARITHMETIC_FORM, ARITHMETIC_EXPECTED),
             AttrRule::unsupported("must_use", MUST_USE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("abi", ABI_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -258,6 +266,11 @@ pub(super) fn validate_func_attrs<'db>(
     } else {
         AttrRule::unsupported("export", EXPORT_TARGETS)
     };
+    let import = if kind == FuncKind::Extern {
+        AttrRule::supported("import", IMPORT_FUNC_FORM, IMPORT_FUNC_EXPECTED)
+    } else {
+        AttrRule::unsupported("import", IMPORT_TARGETS)
+    };
     let target_kind = if kind == FuncKind::Extern {
         "extern fn"
     } else {
@@ -279,6 +292,7 @@ pub(super) fn validate_func_attrs<'db>(
         &[
             arithmetic,
             export,
+            import,
             AttrRule::supported("inline", INLINE_FORM, INLINE_EXPECTED),
             AttrRule::supported("must_use", BARE_FORM, MUST_USE_EXPECTED),
             AttrRule::supported("raw_place", BARE_FORM, "`#[raw_place]`"),
@@ -288,6 +302,28 @@ pub(super) fn validate_func_attrs<'db>(
             AttrRule::unsupported("error", ERROR_TARGETS),
             AttrRule::unsupported("abi", ABI_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+        ],
+    );
+}
+
+fn validate_extern_attrs<'db>(ctxt: &mut FileLowerCtxt<'db>, attrs: Option<ast::AttrList>) {
+    validate_attr_rules(
+        ctxt,
+        attrs,
+        target("extern", None),
+        &[
+            AttrRule::supported("import", IMPORT_BLOCK_FORM, IMPORT_BLOCK_EXPECTED),
+            AttrRule::unsupported("arithmetic", ARITHMETIC_TARGETS),
+            AttrRule::unsupported("event", EVENT_TARGETS),
+            AttrRule::unsupported("error", ERROR_TARGETS),
+            AttrRule::unsupported("abi", ABI_TARGETS),
+            AttrRule::unsupported("must_use", MUST_USE_TARGETS),
+            AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
+            AttrRule::unsupported("cold", COLD_TARGETS),
+            AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
+            AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
@@ -311,6 +347,7 @@ fn validate_struct_attrs<'db>(
             AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -337,6 +374,7 @@ fn validate_enum_attrs<'db>(
             AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -370,6 +408,7 @@ fn validate_type_alias_attrs<'db>(
             AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -396,6 +435,7 @@ fn validate_unsupported_item_attrs<'db>(
             AttrRule::unsupported("raw_place", RAW_PLACE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -433,16 +473,22 @@ pub(super) fn validate_for_loop_attrs<'db>(
             AttrRule::supported("unroll", UNROLL_FORM, "`#[unroll]` or `#[unroll(never)]`"),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("cfg", CFG_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
     );
 }
 
-pub(super) const UNSUPPORTED_MEMBER_ATTR_NAMES: &[&str] =
-    &["payable", "cfg", "contract_init", "contract_runtime"];
+pub(super) const UNSUPPORTED_MEMBER_ATTR_NAMES: &[&str] = &[
+    "payable",
+    "cfg",
+    "import",
+    "contract_init",
+    "contract_runtime",
+];
 
-/// Reports `payable`, `cfg`, and manual contract root attrs on a field, variant or other part of an item.
+/// Reports `payable`, `cfg`, `import`, and manual contract root attrs on a field, variant or other part of an item.
 pub(super) fn report_unsupported_member_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
@@ -456,6 +502,7 @@ pub(super) fn report_unsupported_member_attrs<'db>(
         &[
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
             AttrRule::unsupported("cfg", CFG_TARGETS),
+            AttrRule::unsupported("import", IMPORT_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -613,7 +660,10 @@ impl<'db> ItemKind<'db> {
                 Use::lower_ast(ctxt, use_);
             }
             ast::ItemKind::Extern(extern_) => {
-                validate_unsupported_item_attrs(ctxt, extern_.attr_list(), "extern", None);
+                validate_extern_attrs(ctxt, extern_.attr_list());
+                let prev_import_module = ctxt.extern_import_module;
+                ctxt.extern_import_module =
+                    lower_extern_block_import_module(ctxt, extern_.attr_list());
                 if let Some(extern_block) = extern_.extern_block() {
                     for child in extern_block.syntax().children() {
                         if let Some(fn_) = ast::Func::cast(child.clone()) {
@@ -638,6 +688,7 @@ impl<'db> ItemKind<'db> {
                         }
                     }
                 }
+                ctxt.extern_import_module = prev_import_module;
             }
         }
     }
@@ -775,11 +826,12 @@ impl<'db> Mod<'db> {
 
 impl<'db> Func<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func) -> Self {
-        Self::lower_ast_impl(ctxt, ast, false, None)
+        Self::lower_ast_impl(ctxt, ast, false, None, None)
     }
 
     pub(super) fn lower_ast_extern(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func) -> Self {
-        Self::lower_ast_impl(ctxt, ast, true, None)
+        let extern_import = lower_extern_func_import(ctxt, ast.attr_list());
+        Self::lower_ast_impl(ctxt, ast, true, None, extern_import)
     }
 
     pub(super) fn lower_signature(
@@ -822,6 +874,7 @@ impl<'db> Func<'db> {
         ast: ast::Func,
         is_extern: bool,
         interface: Option<super::generated::PendingInterface<'db>>,
+        extern_import: Option<ExternImport<'db>>,
     ) -> Self {
         let sig = ast.sig();
         let name = lower_declared_name(ctxt, sig.name(), sig.name_hole());
@@ -879,7 +932,7 @@ impl<'db> Func<'db> {
             params,
             effects,
             ret_ty,
-            (modifiers, interface),
+            (modifiers, interface, extern_import),
             eager_body,
             top_mod,
             origin,

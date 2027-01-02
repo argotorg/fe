@@ -69,14 +69,14 @@ pub fn emit_test_wasm(
     }
 
     let isa = create_wasm32_isa();
-    let (module, functions) = lower_runtime::compile_runtime_package_sonatina_for_isa(
-        db,
-        &package,
-        &isa,
-        false,
-        &[],
-        lower_runtime::NativePanics::HostRevertOrTrap,
-    )?;
+    let (module, functions, import_overrides) =
+        lower_runtime::compile_wasm_runtime_package_sonatina_for_isa(
+            db,
+            &package,
+            &isa,
+            &[],
+            lower_runtime::NativePanics::HostRevertOrTrap,
+        )?;
     let mut entries = Vec::with_capacity(roots.len());
     for (name, expected_revert, instance) in roots {
         let entry = functions[&instance];
@@ -93,8 +93,11 @@ pub fn emit_test_wasm(
     }
     remove_unreachable_functions(&module);
 
-    let mut compile =
-        Compile::new(module, WasmBackend::new()).with_opt_level(to_sonatina_opt_level(opt_level));
+    let mut compile = Compile::new(
+        module,
+        WasmBackend::new().with_import_overrides(import_overrides),
+    )
+    .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
     finalize_module_panic_state(compile.module(), isa.inst_set())?;
     ensure_module_sonatina_ir_valid(compile.module())?;

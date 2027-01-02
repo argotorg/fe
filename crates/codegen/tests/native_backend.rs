@@ -392,6 +392,18 @@ fn native_environ_reads_the_c_library_global() {
     .unwrap();
     assert!(ir.contains("global external *i8 $environ;"), "{ir}");
     assert!(ir.contains("mload $environ *i8;"), "{ir}");
+
+    let argv_ir = with_top_mod_for_source(
+        "native_argv.fe",
+        "extern {\n    fn __fe_native_argv() -> **u8\n}\npub fn main() -> i32 {\n    if unsafe { __fe_native_argv() } as usize == 0 { 1 } else { 0 }\n}\n",
+        |db, top_mod| fe_codegen::emit_module_native_ir(db, top_mod, fe_codegen::OptLevel::O0),
+    )
+    .unwrap();
+    assert!(
+        argv_ir.contains("global private *i8 $__fe_argv;"),
+        "{argv_ir}"
+    );
+    assert!(argv_ir.contains("mload $__fe_argv *i8;"), "{argv_ir}");
 }
 
 #[test]
@@ -679,6 +691,160 @@ pub fn main() -> i32 {
         if level == OptLevel::O0 {
             assert!(ir.contains("math__add(v0.i64, v1.i64)"), "{ir}");
         }
+    }
+}
+
+#[test]
+fn native_external_functions_support_import_name_and_reject_import_module() {
+    // 1. `#[import(name = "putchar")]` overrides C linker symbol even when an
+    //    internal Fe helper is also named `putchar`.
+    let rename_src = r#"
+extern {
+    #[import(name = "putchar")]
+    pub fn write_char(_ c: i32) -> i32
+    #[import(name = "putchar")]
+    pub fn emit_char(_ c: i32) -> i32
+}
+
+#[inline(never)]
+fn putchar(_ x: i32) -> i32 {
+    x + 1
+}
+
+pub fn main() -> i32 {
+    unsafe { write_char(putchar(64)) + emit_char(10) }
+}
+"#;
+    let ir = with_top_mod_for_source("native_import_name.fe", rename_src, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("import(name = ...) should compile on native");
+    assert_eq!(
+        ir.matches("declare external %putchar(i32) -> i32;").count(),
+        1,
+        "matching import(name = \"putchar\") declarations should deduplicate:\n{ir}"
+    );
+    assert!(
+        ir.contains("func private %putchar_1(") || !ir.contains("func private %putchar("),
+        "internal helper must not collide with or rename external symbol:\n{ir}"
+    );
+
+    // 2. Mixed bare `extern` and `#[import(name = "putchar")]` deduplicate.
+    let mixed_src = r#"
+extern {
+    pub fn putchar(_ c: i32) -> i32
+    #[import(name = "putchar")]
+    pub fn emit_ch(_ c: i32) -> i32
+}
+pub fn main() -> i32 {
+    unsafe { putchar(65) + emit_ch(66) }
+}
+"#;
+    let mixed_ir = with_top_mod_for_source("native_import_mixed.fe", mixed_src, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("mixed bare and import(name = ...) declarations should deduplicate");
+    assert_eq!(
+        mixed_ir
+            .matches("declare external %putchar(i32) -> i32;")
+            .count(),
+        1,
+        "{mixed_ir}"
+    );
+
+    // 3. Conflicting signatures on the same `#[import(name = "...")]` are rejected.
+    let conflict_src = r#"
+extern {
+    #[import(name = "putchar")]
+    pub fn write_char(_ c: i32) -> i32
+    #[import(name = "putchar")]
+    pub fn write_wide(_ c: i64) -> i64
+}
+pub fn main() -> i32 {
+    unsafe {
+        let _ = write_wide(66)
+        write_char(65)
+    }
+}
+"#;
+    let conflict_err =
+        with_top_mod_for_source("native_import_conflict.fe", conflict_src, |db, top_mod| {
+            fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+        })
+        .expect_err("conflicting import(name = ...) signatures must fail")
+        .to_string();
+    assert!(
+        conflict_err.contains("conflicting `extern` declarations of `putchar`:"),
+        "{conflict_err}"
+    );
+
+    // 4. Reserved `__fe_` prefix is rejected on native `#[import(name = "...")]`,
+    //    including aliases of `HostState` accessors and wrong-signature bare declarations.
+    for (label, reserved_src, expected_symbol) in [
+        (
+            "generic_reserved",
+            "extern {\n    #[import(name = \"__fe_secret\")]\n    pub fn sneak() -> i32\n}\npub fn main() -> i32 {\n    unsafe { sneak() }\n}\n",
+            "__fe_secret",
+        ),
+        (
+            "alias_environ_unit",
+            "extern {\n    #[import(name = \"__fe_native_environ\")]\n    fn sneak()\n}\npub fn main() -> i32 {\n    unsafe { sneak() }\n    0\n}\n",
+            "__fe_native_environ",
+        ),
+        (
+            "alias_environ_i32",
+            "extern {\n    #[import(name = \"__fe_native_environ\")]\n    fn sneak() -> i32\n}\npub fn main() -> i32 {\n    unsafe { sneak() }\n}\n",
+            "__fe_native_environ",
+        ),
+        (
+            "bare_environ_bad_sig",
+            "extern {\n    fn __fe_native_environ()\n}\npub fn main() -> i32 {\n    unsafe { __fe_native_environ() }\n    0\n}\n",
+            "__fe_native_environ",
+        ),
+        (
+            "bare_environ_shallow_ptr",
+            "extern {\n    fn __fe_native_environ() -> *u8\n}\npub fn main() -> i32 {\n    if unsafe { __fe_native_environ() } as usize == 0 { 1 } else { 0 }\n}\n",
+            "__fe_native_environ",
+        ),
+    ] {
+        let reserved_err =
+            with_top_mod_for_source("native_import_reserved.fe", reserved_src, |db, top_mod| {
+                fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+            })
+            .expect_err(&format!(
+                "{label}: reserved __fe_ import must fail on native"
+            ))
+            .to_string();
+        assert!(
+            reserved_err.contains(&format!("extern symbol `{expected_symbol}` is reserved")),
+            "{label}: {reserved_err}"
+        );
+    }
+
+    // 5. `#[import(module = ...)]` is rejected on native for both non-`"env"` and `"env"`.
+    for module in ["Canvas2D", "env"] {
+        let mod_src = format!(
+            r#"
+#[import(module = "{module}")]
+extern {{
+    pub fn host_fn() -> i32
+}}
+pub fn main() -> i32 {{
+    unsafe {{ host_fn() }}
+}}
+"#
+        );
+        let mod_err =
+            with_top_mod_for_source("native_import_module.fe", &mod_src, |db, top_mod| {
+                fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+            })
+            .expect_err("import(module = ...) must fail on native")
+            .to_string();
+        assert!(
+            mod_err.contains(&format!("`#[import(module = \"{module}\")]`"))
+                && mod_err.contains("only supported on WebAssembly"),
+            "unexpected error for module `{module}`: {mod_err}"
+        );
     }
 }
 

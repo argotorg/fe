@@ -1030,7 +1030,7 @@ pub contract UninhabitedContract {
     lowerer.declare_functions().unwrap();
     lowerer.lower_bodies().unwrap();
     lowerer.declare_objects().unwrap();
-    let (module, _) = lowerer.finish();
+    let (module, _, _) = lowerer.finish();
 
     let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
     assert!(report.is_ok(), "Sonatina verification failed:\n{report:?}");
@@ -1209,7 +1209,7 @@ pub contract Contract {
     lowerer.declare_functions().unwrap();
     lowerer.lower_bodies().unwrap();
     lowerer.declare_objects().unwrap();
-    let (module, _) = lowerer.finish();
+    let (module, _, _) = lowerer.finish();
 
     let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
     assert!(report.is_ok(), "Sonatina verification failed:\n{report:?}");
@@ -1328,7 +1328,7 @@ pub contract Adder {
         .unwrap();
         lowerer.declare_functions().unwrap();
         lowerer.lower_bodies().unwrap();
-        let (module, _) = lowerer.finish();
+        let (module, _, _) = lowerer.finish();
         module
             .funcs()
             .into_iter()

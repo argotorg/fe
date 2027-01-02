@@ -489,3 +489,30 @@ fn mod_expr_generate_formats_and_roundtrips() {
         assert!(errors.is_empty(), "{errors:#?}\n{out}");
     }
 }
+
+#[test]
+fn import_attr_on_extern_blocks_formats_idempotently() {
+    let config = Config::default();
+    let cases = [
+        (
+            "#[import(module=\"Canvas2D\")]\nextern {\n#[import(name=\"fillRect\")]\npub fn fill_rect(_ ctx:u32)\npub fn release(_ ctx:u32)\n}\n",
+            "#[import(module = \"Canvas2D\")]\nextern {\n    #[import(name = \"fillRect\")]\n    pub fn fill_rect(_ ctx: u32)\n    pub fn release(_ ctx: u32)\n}\n",
+        ),
+        (
+            "#[import(module = \"Empty\")]\nextern {  }\n",
+            "#[import(module = \"Empty\")]\nextern {}\n",
+        ),
+        (
+            "fn make() {\n    quote {\n        #[import(module=${m})]\n        extern {\n            #[import(name=${n})]\n            pub fn f(_ x: u32)\n        }\n    }\n}\n",
+            "fn make() {\n    quote {\n        #[import(module = ${m})]\n        extern {\n            #[import(name = ${n})]\n            pub fn f(_ x: u32)\n        }\n    }\n}\n",
+        ),
+    ];
+    for (src, expected) in cases {
+        let out = format_str(src, &config).expect("format should succeed");
+        assert_eq!(out, expected, "source:\n{src}");
+        let second = format_str(&out, &config).expect("reformat should succeed");
+        assert_eq!(out, second, "not idempotent:\n{out}");
+        let (_, errors) = parse_source_file(&out, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{out}");
+    }
+}

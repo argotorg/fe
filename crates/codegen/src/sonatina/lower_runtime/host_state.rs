@@ -70,6 +70,45 @@ impl HostState {
             .into_iter()
             .find(|state| state.accessor() == symbol)
     }
+
+    /// Checks that a bare declaration matches the original Fe signature of this
+    /// compiler-synthesized host state accessor before native pointer lowering
+    /// erases pointer depth (`**u8` -> `*i8`).
+    pub(super) fn matches_fe_signature<'db>(
+        self,
+        db: &'db driver::DriverDataBase,
+        func: hir::hir_def::Func<'db>,
+    ) -> bool {
+        use hir::analysis::ty::{
+            AddressSpace,
+            ty_def::{PrimTy, TyData},
+        };
+        if func.is_variadic(db)
+            || func.params(db).next().is_some()
+            || !func.has_explicit_return_ty(db)
+        {
+            return false;
+        }
+        let ret = func.return_ty(db);
+        match self {
+            Self::Argc => matches!(
+                ret.data(db),
+                TyData::TyBase(hir::analysis::ty::ty_def::TyBase::Prim(PrimTy::I32))
+            ),
+            Self::Argv | Self::Environ => {
+                let Some((inner, AddressSpace::Memory)) = ret.as_ptr(db) else {
+                    return false;
+                };
+                let Some((leaf, AddressSpace::Memory)) = inner.as_ptr(db) else {
+                    return false;
+                };
+                matches!(
+                    leaf.data(db),
+                    TyData::TyBase(hir::analysis::ty::ty_def::TyBase::Prim(PrimTy::U8))
+                )
+            }
+        }
+    }
 }
 
 impl<I: LoweringInstSet> ModuleLowerer<'_, '_, I> {
