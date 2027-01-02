@@ -4061,6 +4061,30 @@ fn runtime() {}
 "#;
 
 #[test]
+fn test_cli_build_emit_abi_standalone_preserves_case_variant_of_manual_contract() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let exported =
+        include_str!("fixtures/cli_output/emit_abi/abi_contract.fe").replace("Foo", "FOO");
+    fs::write(root.join("pair.fe"), format!("{exported}\n{MANUAL_FOO}")).unwrap();
+
+    let out = root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("Foo.abi.json"), "stale").unwrap();
+    let abi = out.join("FOO.abi.json");
+    // Exercise the same alias on case-sensitive Unix filesystems as on macOS.
+    #[cfg(unix)]
+    if !abi.exists() {
+        std::os::unix::fs::symlink("Foo.abi.json", &abi).unwrap();
+    }
+
+    let (output, status) = run_fe_main_in_dir(&["build", "--emit", "abi", "pair.fe"], root);
+    assert_eq!(status, 0, "{output}");
+    let json: Value = serde_json::from_slice(&fs::read(abi).expect("missing FOO ABI")).unwrap();
+    assert_eq!(json[0]["name"], "ping");
+}
+
+#[test]
 fn test_cli_build_emit_abi_removes_stale_abi_for_manual_contract() {
     let temp = tempdir().unwrap();
     let source = temp.path().join("lib.fe");

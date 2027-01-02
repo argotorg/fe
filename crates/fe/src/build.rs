@@ -2188,6 +2188,9 @@ fn write_abi_artifacts(
 ) -> bool {
     let mut had_errors = false;
     let contracts = mir::ingot_contracts(db, ingot);
+    // Finish cleanup before writing either copy. A manual Foo and an ABI
+    // producer FOO can refer to the same file in the output or report.
+    let mut pending = Vec::new();
     for name in names_to_build {
         let Some(declared) = contracts.iter().find(|candidate| candidate.name == *name) else {
             // The entry point main is not a contract.
@@ -2215,15 +2218,7 @@ fn write_abi_artifacts(
         let abi_path = out_dir.join(format!("{base}.abi.json"));
         let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
         if let Some(json) = abi {
-            if let Err(err) = fs::write(&abi_path, &json) {
-                eprintln!("Error: Failed to write ABI: {err}");
-                had_errors = true;
-            } else {
-                if let Some(path) = report_path {
-                    let _ = fs::write(path, &json);
-                }
-                println!("Wrote {abi_path}");
-            }
+            pending.push((abi_path, report_path, json));
         } else {
             if cleanup == AbiCleanup::PerContract
                 && let Err(err) = remove_file_if_exists(&abi_path)
@@ -2239,6 +2234,17 @@ fn write_abi_artifacts(
                 had_errors = true;
             }
         }
+    }
+    for (abi_path, report_path, json) in pending {
+        if let Err(err) = fs::write(&abi_path, &json) {
+            eprintln!("Error: Failed to write ABI: {err}");
+            had_errors = true;
+            continue;
+        }
+        if let Some(path) = report_path {
+            let _ = fs::write(path, &json);
+        }
+        println!("Wrote {abi_path}");
     }
     had_errors
 }
