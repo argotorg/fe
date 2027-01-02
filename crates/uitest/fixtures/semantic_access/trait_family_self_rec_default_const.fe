@@ -1,0 +1,7 @@
+// A constant default whose evaluation does not read the default itself is not
+// a cycle, as for a type: master accepts `struct SC<const N: usize = {
+// count<SC>() }>`. Nothing is reported here.
+const fn count<P: * -> Constraint>() -> usize { 4 }
+trait SelfRecConst<const N: usize = { count<trait SelfRecConst>() }> {}
+struct Fam<P: * -> Constraint> {}
+type Boom = Fam<trait SelfRecConst>

@@ -1,0 +1,26 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/const_fn_trait_const_cycle.fe
+---
+error[3-0073]: move conflict in `fn f`
+   ┌─ const_fn_trait_const_cycle.fe:27:24
+   │
+17 │     take(t)
+   │          - value is moved here
+18 │     take(t)
+   │          - cannot use a value after it was moved
+   ·
+27 │     const LEN: usize = f<A>()
+   │                        ^^^^^^ while evaluating this
+
+error[3-0073]: move conflict in `fn f`
+   ┌─ const_fn_trait_const_cycle.fe:30:22
+   │
+17 │     take(t)
+   │          - value is moved here
+18 │     take(t)
+   │          - cannot use a value after it was moved
+   ·
+30 │ pub const X: usize = f<A>()
+   │                      ^^^^^^ while evaluating this

@@ -1,5 +1,4 @@
-use crate::core::hir_def::{HirIngot, IdentId, Impl, scope_graph::ScopeId};
-use common::ingot::Ingot;
+use crate::core::hir_def::{IdentId, Impl, scope_graph::ScopeId};
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -10,7 +9,7 @@ use super::{
     normalize::normalize_ty,
     trait_resolution::PredicateListId,
     ty_def::{TyBase, TyId},
-    unify::UnificationTable,
+    unify::{UnificationError, UnificationTable},
     visitor::{TyVisitable, TyVisitor},
 };
 use crate::analysis::{HirAnalysisDb, ty::ty_def::TyData};
@@ -27,7 +26,7 @@ use crate::hir_def::CallableDef;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct ProbedMethod<'db> {
     pub def: CallableDef<'db>,
-    bound: Solution<BoundInherentMethod<'db>>,
+    bound: Solution<'db, BoundInherentMethod<'db>>,
     pub(crate) query: MethodProbe<'db>,
 }
 
@@ -101,52 +100,72 @@ impl<'db> TyFoldable<'db> for BoundInherentMethod<'db> {
 #[salsa::tracked(cycle_initial=collect_methods_cycle_initial)]
 pub(crate) fn collect_methods<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> MethodTable<'db> {
-    let mut collector = MethodCollector::new(db, ingot);
+    let mut collector = MethodCollector::new(db, view);
 
-    for (_, external) in ingot.resolved_external_ingots(db).iter() {
-        collector.collect_impls(external.all_impls(db));
+    for (_, external) in view.resolved_external_ingots_at(db).iter() {
+        collector.collect_impls(external.all_impls_at(db));
     }
-    collector.collect_impls(ingot.all_impls(db));
+    collector.collect_impls(view.all_impls_at(db));
     collector.finalize()
 }
 
 fn collect_methods_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
-    _ingot: Ingot<'db>,
+    _view: crate::hir_def::IngotView<'db>,
 ) -> MethodTable<'db> {
     MethodTable::new()
 }
 
 pub(crate) fn probe_method<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     query: MethodProbe<'db>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
 ) -> Vec<ProbedMethod<'db>> {
-    probe_canonical_method(db, ingot, Canonical::new(db, query), scope, name)
+    probe_method_with_pending(db, view, query, scope, name).0
+}
+
+pub(crate) fn probe_method_with_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: crate::hir_def::IngotView<'db>,
+    query: MethodProbe<'db>,
+    scope: ScopeId<'db>,
+    name: IdentId<'db>,
+) -> (Vec<ProbedMethod<'db>>, &'db [CallableDef<'db>]) {
+    let result = probe_canonical_method(db, view, Canonical::new(db, query), scope, name);
+    let methods = result
+        .methods
         .iter()
         .map(|&(def, bound)| ProbedMethod { def, bound, query })
-        .collect()
+        .collect();
+    (methods, &result.pending_candidates)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
+struct ProbeResult<'db> {
+    methods: Vec<(CallableDef<'db>, Solution<'db, BoundInherentMethod<'db>>)>,
+    pending_candidates: Vec<CallableDef<'db>>,
 }
 
 #[salsa::tracked]
 fn probe_canonical_method<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
     query: Canonical<MethodProbe<'db>>,
     scope: ScopeId<'db>,
     name: IdentId<'db>,
-) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
-    let table = collect_methods(db, ingot);
+) -> ProbeResult<'db> {
+    let table = collect_methods(db, view);
     table.probe(db, query, scope, name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub struct MethodTable<'db> {
+    pub(crate) pending_impls: Vec<Impl<'db>>,
     buckets: FxHashMap<TyBase<'db>, MethodBucket<'db>>,
 }
 
@@ -157,25 +176,26 @@ impl<'db> MethodTable<'db> {
         query: Canonical<MethodProbe<'db>>,
         scope: ScopeId<'db>,
         name: IdentId<'db>,
-    ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
+    ) -> ProbeResult<'db> {
         let mut table = UnificationTable::new(db);
         // The table is fresh, so the extracted receiver vars share keys with
         // the canonical query vars — the precondition for canonicalizing
         // solutions against `query` below.
         let extracted = query.extract_identity(&mut table);
         let Some(base) = Self::extract_ty_base(extracted.receiver, db) else {
-            return vec![];
+            return ProbeResult::default();
         };
 
         if let Some(bucket) = self.buckets.get(base) {
             bucket.probe(query, &mut table, extracted, scope, name)
         } else {
-            vec![]
+            ProbeResult::default()
         }
     }
 
     fn new() -> Self {
         Self {
+            pending_impls: Vec::new(),
             buckets: FxHashMap::default(),
         }
     }
@@ -228,47 +248,49 @@ impl<'db> MethodBucket<'db> {
         query: MethodProbe<'db>,
         scope: ScopeId<'db>,
         name: IdentId<'db>,
-    ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
+    ) -> ProbeResult<'db> {
         let db = table.db;
-        let mut methods = vec![];
-        let ty = saturate_ty_for_method_probe(table, query.receiver);
+        let mut result = ProbeResult::default();
+        let ty = table.instantiate_to_term(query.receiver);
         for (&cand_key, funcs) in self.methods.iter() {
             let Some(&func) = funcs.get(&name) else {
                 continue;
             };
             let snapshot = table.snapshot();
 
-            let ty = table.instantiate_to_term(ty);
             // Apply fresh vars along the candidate's full binder spine, then
             // express the probe key in terms of those same vars (key params
             // index into the callable's arg list), so a successful match
             // yields the bound candidate, not just its identity.
-            let mut func_ty = TyId::func(db, func);
-            while let Some(prop) = func_ty.applicable_ty(db) {
-                let arg = table.new_var_for(prop);
-                func_ty = TyId::app(db, func_ty, arg);
-            }
+            let func_ty = table.instantiate_to_term(TyId::func(db, func));
             let key_ty = cand_key.instantiate(db, func_ty.generic_args(db));
             let key_ty = table.instantiate_to_term(key_ty);
 
-            if match_probe_key(table, key_ty, ty, scope, query.assumptions) {
-                let bound = canonical_query.canonicalize_solution(
-                    db,
-                    table,
-                    // The matched receiver records the same proven bindings
-                    // without reintroducing projections at the extraction site.
-                    BoundInherentMethod {
-                        func_ty,
-                        key_ty: ty,
-                        assumptions: query.assumptions,
-                    },
-                );
-                methods.push((func, bound));
+            let status = match_probe_key(table, key_ty, ty, scope, query.assumptions);
+            match status {
+                Err(UnificationError::PendingDependency) => {
+                    result.pending_candidates.push(func);
+                }
+                Ok(()) => {
+                    let bound = canonical_query.canonicalize_solution(
+                        db,
+                        table,
+                        // The matched receiver records the same proven bindings
+                        // without reintroducing projections at the extraction site.
+                        BoundInherentMethod {
+                            func_ty,
+                            key_ty: ty,
+                            assumptions: query.assumptions,
+                        },
+                    );
+                    result.methods.push((func, bound));
+                }
+                Err(_) => {}
             }
             table.rollback_to(snapshot);
         }
 
-        methods
+        result
     }
 }
 
@@ -281,7 +303,8 @@ fn match_probe_key<'db>(
     receiver: TyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-) -> bool {
+) -> Result<(), UnificationError> {
+    let mut status = Ok(());
     let db = table.db;
     let mut pending = vec![(key, receiver)];
     loop {
@@ -296,12 +319,15 @@ fn match_probe_key<'db>(
                 pending.extend([(*la, *ra), (*lb, *rb)]);
             } else if lhs.has_projection(db) || rhs.has_projection(db) {
                 deferred.push((lhs, rhs));
-            } else if table.unify(lhs, rhs).is_err() {
-                return false;
+            } else if let Err(error) = table.unify(lhs, rhs) {
+                match error {
+                    UnificationError::PendingDependency => status = Err(error),
+                    _ => return Err(error),
+                }
             }
         }
         if deferred.is_empty() {
-            return true;
+            return status;
         }
 
         let mut progressed = false;
@@ -309,39 +335,24 @@ fn match_probe_key<'db>(
             let assumptions = assumptions.fold_with(db, table);
             let normalized_lhs = normalize_ty(db, lhs.fold_with(db, table), scope, assumptions);
             let normalized_rhs = normalize_ty(db, rhs.fold_with(db, table), scope, assumptions);
-            if table.unify(normalized_lhs, normalized_rhs).is_ok() {
-                progressed = true;
-            } else {
-                progressed |= (normalized_lhs, normalized_rhs) != (lhs, rhs);
-                pending.push((normalized_lhs, normalized_rhs));
+            match table.probe_partial_match(normalized_lhs, normalized_rhs) {
+                Ok(()) => progressed = true,
+                Err(UnificationError::PendingDependency) => {
+                    status = Err(UnificationError::PendingDependency);
+                }
+                Err(_) => {
+                    progressed |= (normalized_lhs, normalized_rhs) != (lhs, rhs);
+                    pending.push((normalized_lhs, normalized_rhs));
+                }
             }
         }
+        if pending.is_empty() {
+            return status;
+        }
         if !progressed {
-            return false;
+            return Err(UnificationError::TypeMismatch);
         }
     }
-}
-
-fn saturate_ty_for_method_probe<'db>(
-    table: &mut UnificationTable<'db>,
-    mut ty: TyId<'db>,
-) -> TyId<'db> {
-    let db = table.db;
-    while !ty.is_star_kind(db) {
-        let Some(prop) = ty.applicable_ty(db) else {
-            break;
-        };
-
-        // Fresh vars, not invalid placeholders: the padding args can be
-        // unified into the candidate's binder args during the probe, and the
-        // bound candidate is part of the probe's result — a baked invalid
-        // type poisons downstream bound checks (goals containing invalids
-        // are skipped).
-        let arg = table.new_var_for(prop);
-
-        ty = TyId::app(db, ty, arg);
-    }
-    ty
 }
 
 struct MethodCollector<'db> {
@@ -350,7 +361,7 @@ struct MethodCollector<'db> {
 }
 
 impl<'db> MethodCollector<'db> {
-    fn new(db: &'db dyn HirAnalysisDb, _ingot: Ingot<'db>) -> Self {
+    fn new(db: &'db dyn HirAnalysisDb, _view: crate::hir_def::IngotView<'db>) -> Self {
         Self {
             db,
             method_table: MethodTable::new(),
@@ -360,6 +371,9 @@ impl<'db> MethodCollector<'db> {
     fn collect_impls(&mut self, impls: &[Impl<'db>]) {
         for &impl_ in impls {
             let Some(ty) = impl_.admissible_inherent_impl_ty(self.db) else {
+                if impl_.ty(self.db).has_pending(self.db) {
+                    self.method_table.pending_impls.push(impl_);
+                }
                 continue;
             };
 
@@ -401,6 +415,7 @@ impl<'db> MethodCollector<'db> {
                 func.scope(),
                 func.name(self.db).expect("callable has name"),
             )
+            .methods
             .is_empty()
         {
             self.method_table.insert(self.db, ty, func)
@@ -450,7 +465,7 @@ fn context<T: Output<Item = U>, U>(value: Pair<u256, T>) {}
             .map_or(receiver, |(_, inner)| inner);
         let candidates = probe_method(
             &db,
-            top_mod.ingot(&db),
+            top_mod.ingot_view(&db),
             MethodProbe {
                 receiver,
                 assumptions,

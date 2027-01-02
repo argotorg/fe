@@ -18,13 +18,16 @@ use mir::{
     WasmExport, WasmExportPackage, WasmParamShape, WasmResultShape, build_wasm_export_package,
 };
 use sonatina_codegen::Compile;
-use sonatina_ir::{ir_writer::ModuleWriter, isa::wasm32::Wasm32};
+use sonatina_ir::{
+    ir_writer::ModuleWriter,
+    isa::{Isa, wasm32::Wasm32},
+};
 use sonatina_triple::{Architecture, OperatingSystem, TargetTriple, Vendor};
 use sonatina_wasm::{WasmBackend, WasmError};
 
 use super::{
-    LowerError, ensure_module_sonatina_ir_valid, lower_runtime, remove_unreachable_functions,
-    to_sonatina_opt_level,
+    LowerError, ensure_module_sonatina_ir_valid, finalize_module_panic_state, lower_runtime,
+    remove_unreachable_functions, to_sonatina_opt_level,
 };
 use crate::OptLevel;
 
@@ -125,7 +128,7 @@ pub fn emit_module_wasm_artifacts(
         .filter(|export| !export.needs_adapter())
         .map(|export| (export.instance, export.name.as_str()))
         .collect::<Vec<_>>();
-    let module = lower_runtime::compile_wasm_package_sonatina(
+    let (module, import_overrides) = lower_runtime::compile_wasm_package_sonatina(
         db,
         &package,
         &isa,
@@ -133,7 +136,7 @@ pub fn emit_module_wasm_artifacts(
         &adapters,
     )?;
     remove_unreachable_functions(&module);
-    let mut backend = WasmBackend::new();
+    let mut backend = WasmBackend::new().with_import_overrides(import_overrides);
     if let Some(bytes) = stack_size {
         backend = backend.with_stack_size(bytes);
     }
@@ -144,6 +147,7 @@ pub fn emit_module_wasm_artifacts(
     let mut compile =
         Compile::new(module, backend).with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = outputs
         .ir

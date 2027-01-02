@@ -1,0 +1,128 @@
+use core::iter::Bidirectional
+
+const fn range_sums(_ lo: usize, _ hi: usize) -> (usize, usize, usize, usize) {
+    var known: usize = 0
+    for i in 0..4 {
+        known += i
+    }
+
+    var known_start: usize = 0
+    for i in 0..hi {
+        known_start += i
+    }
+
+    var known_end: usize = 0
+    for i in lo..4 {
+        known_end += i
+    }
+
+    var dynamic: usize = 0
+    for i in lo..hi {
+        dynamic += i
+    }
+
+    (known, known_start, known_end, dynamic)
+}
+
+const fn sum_n<const N: usize>() -> usize {
+    var total: usize = 0
+    for i in 0..N {
+        total += i
+    }
+    total
+}
+
+const fn cheapest(_ costs: [u32; 2]) -> u32 {
+    var best = costs[0]
+    for i in 0..2 {
+        if costs[i] < best {
+            best = costs[i]
+        }
+    }
+    best
+}
+
+const fn nested_and_control(_ limit: usize) -> usize {
+    var total: usize = 0
+    for i in 0..4 {
+        if i == 1 {
+            continue
+        }
+        for j in i..6 {
+            if j == 3 {
+                break
+            }
+            total += j
+        }
+        if total >= limit {
+            return total
+        }
+    }
+    total
+}
+
+const fn reuse_range() -> usize {
+    let r = 0..4
+    var acc: usize = 0
+    for i in r {
+        acc += i
+    }
+    for j in r {
+        acc += j
+    }
+    acc
+}
+
+const CTFE_SUMS: (usize, usize, usize, usize) = range_sums(2, 4)
+const CTFE_EMPTY: (usize, usize, usize, usize) = range_sums(4, 4)
+const CTFE_INVERTED: (usize, usize, usize, usize) = range_sums(5, 2)
+const CTFE_N_0: usize = sum_n<0>()
+const CTFE_N_5: usize = sum_n<5>()
+const CTFE_BEST: u32 = cheapest([9, 4])
+const CTFE_NESTED_EARLY: usize = nested_and_control(3)
+const CTFE_NESTED_FULL: usize = nested_and_control(100)
+const CTFE_REUSED: usize = reuse_range()
+
+#[test]
+fn const_and_runtime_range_sums_match() {
+    assert!(CTFE_SUMS.0 == 6)
+    assert!(CTFE_SUMS.1 == 6)
+    assert!(CTFE_SUMS.2 == 5)
+    assert!(CTFE_SUMS.3 == 5)
+    let rt = range_sums(2, 4)
+    assert!(rt.0 == CTFE_SUMS.0)
+    assert!(rt.1 == CTFE_SUMS.1)
+    assert!(rt.2 == CTFE_SUMS.2)
+    assert!(rt.3 == CTFE_SUMS.3)
+}
+
+#[test]
+fn const_and_runtime_empty_and_inverted_ranges() {
+    assert!(CTFE_EMPTY.1 == 6)
+    assert!(CTFE_EMPTY.2 == 0)
+    assert!(CTFE_EMPTY.3 == 0)
+    assert!(CTFE_INVERTED.3 == 0)
+    let rt_empty = range_sums(4, 4)
+    let rt_inv = range_sums(5, 2)
+    assert!(rt_empty.2 == 0 && rt_empty.3 == 0)
+    assert!(rt_inv.3 == 0)
+}
+
+#[test]
+fn const_and_runtime_nested_generic_and_reused() {
+    assert!(CTFE_N_0 == 0)
+    assert!(CTFE_N_5 == 10)
+    assert!(CTFE_BEST == 4)
+    assert!(CTFE_NESTED_EARLY == 3)
+    assert!(CTFE_NESTED_FULL == 5)
+    assert!(CTFE_REUSED == 12)
+    assert!(sum_n<0>() == CTFE_N_0)
+    assert!(sum_n<5>() == CTFE_N_5)
+    assert!(cheapest([9, 4]) == CTFE_BEST)
+    assert!(nested_and_control(3) == CTFE_NESTED_EARLY)
+    assert!(nested_and_control(100) == CTFE_NESTED_FULL)
+    assert!(reuse_range() == CTFE_REUSED)
+
+    let b = Bidirectional::prev(2..6, Bidirectional::last(2..6))
+    assert!(b == 4)
+}

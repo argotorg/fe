@@ -1,0 +1,32 @@
+// In a `where` subject what a family writes is reported, including visibility
+// (no other pass checks visibility of a `where` subject). Outside the family,
+// the rest of the subject is as for an ordinary type: an unknown or private
+// type beside a family reports what it reports beside a struct (nothing).
+mod hidden {
+    trait Secret {}
+    struct Priv {}
+}
+trait NoDef<A> {}
+trait Marker {}
+struct Fam<P: * -> Constraint> {}
+struct Box<T> {}
+struct Box2<A, B> {}
+
+fn ordinary_valid<T>() where (Box<hidden::Priv>, T): Marker {}
+fn ordinary_unknown<T>() where (Box<hidden::Priv>, NoSuch): Marker {}
+fn ordinary_unknown_in_args<T>() where Box2<hidden::Priv, NoSuch>: Marker {}
+
+fn family_valid<T>() where (Fam<trait hidden::Secret>, T): Marker {}
+fn family_unknown<T>() where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+fn family_unknown_in_args<T>() where Box2<Fam<trait hidden::Secret>, NoSuch>: Marker {}
+fn family_private_and_unknown<T>() where (hidden::Priv, Fam<trait hidden::Secret>, NoSuch): Marker {}
+
+// What the family itself writes wrong is reported, wherever it is.
+fn family_unknown_binding<T>() where Fam<trait hidden::Secret<NoSuch = u8>>: Marker {}
+fn family_missing_argument<T>() where (Fam<trait NoDef>, NoSuch): Marker {}
+
+// The same in the other places a `where` clause is written.
+struct Holder<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+trait TraitWhere<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+impl<T> Marker for Box<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+struct OrdinaryHolder<T> where (Box<hidden::Priv>, NoSuch): Marker {}

@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_generic_default_faults.fe
+---
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_generic_default_faults.fe:11:12
+   │
+ 4 │ trait T<const N: usize = { 1 / Self::V }>: K {}
+   │                            ----------- cannot divide by zero
+   ·
+11 │ type Bad = App<trait T, Z>
+   │            ^^^^^^^^^^^^^^^ in a default this reference applies

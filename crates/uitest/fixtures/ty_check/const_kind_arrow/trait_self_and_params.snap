@@ -1,0 +1,118 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/trait_self_and_params.fe
+---
+error[1-0001]: missing type bound for constant generic parameter
+   ┌─ trait_self_and_params.fe:98:51
+   │
+98 │ impl MissingTyTr for MissingTyUnit { fn m1<const N>() -> u8 { 1 } }
+   │                                                   ^ expected `:`
+
+error[2-0012]: invalid type argument kind for `Tr`
+   ┌─ trait_self_and_params.fe:27:6
+   │
+27 │ impl Tr<String> for S {}
+   │      ^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `Tr`
+   ┌─ trait_self_and_params.fe:28:14
+   │
+28 │ fn req_tr<T: Tr<String>>() {}
+   │              ^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_self_and_params.fe:12:16
+   │
+12 │     take_empty<String>()
+   │                ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_self_and_params.fe:13:16
+   │
+13 │     take_empty<Fixed>()
+   │                ^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_self_and_params.fe:32:14
+   │
+32 │ impl Tag for Hk<String> {}
+   │              ^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0012]: expected const type
+   ┌─ trait_self_and_params.fe:21:23
+   │
+21 │     fn id<A>(_ x: own String<A>) -> String<A> {
+   │                       ^^^^^^^^^ expected const type of `usize` here
+
+error[3-0012]: expected const type
+   ┌─ trait_self_and_params.fe:21:37
+   │
+21 │     fn id<A>(_ x: own String<A>) -> String<A> {
+   │                                     ^^^^^^^^^ expected const type of `usize` here
+
+error[6-0002]: given trait argument kind mismatch
+  ┌─ trait_self_and_params.fe:6:6
+  │
+6 │ impl EmptyHkt for String {}
+  │      ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[6-0002]: given trait argument kind mismatch
+  ┌─ trait_self_and_params.fe:7:6
+  │
+7 │ impl EmptyHkt for Fixed {}
+  │      ^^^^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ trait_self_and_params.fe:20:6
+   │
+20 │ impl Fun for String {
+   │      ^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:42:17
+   │
+42 │     fn m1<const N: usize>() {}
+   │                 ^ expected a type parameter of `(* -> *)` kind, but a const parameter of type `usize` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:43:17
+   │
+43 │     fn m2<const N: usize>() {}
+   │                 ^ expected a type parameter of `*` kind, but a const parameter of type `usize` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:44:11
+   │
+44 │     fn m3<T>() {}
+   │           ^ expected a const parameter of type `usize`, but a type parameter of `*` kind is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:45:17
+   │
+45 │     fn m4<const N: bool>() {}
+   │                 ^ expected a const parameter of type `usize`, but a const parameter of type `bool` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:63:16
+   │
+63 │     fn m<const C: u8>() {}
+   │                ^ expected a const parameter of type `GenColor<One>`, but a const parameter of type `u8` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:76:16
+   │
+76 │     fn m<const N: usize, shape B>() -> u8 {
+   │                ^ expected a const parameter of type `u8`, but a const parameter of type `usize` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:79:16
+   │
+79 │     fn n<const N: usize>() -> u8 {
+   │                ^ expected a const parameter of type `u8`, but a const parameter of type `usize` is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ trait_self_and_params.fe:89:16
+   │
+89 │     fn m<const N: usize, const M: u8>() -> u8 {
+   │                ^ expected a const parameter of type `u8`, but a const parameter of type `usize` is given

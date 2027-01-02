@@ -1,0 +1,66 @@
+use core::derive::Derive
+use core::meta::{
+    Code, Init, Item, ParamBinding, RecvArms, Stmts, bind_local, bind_param, construct, empty,
+    ident_of,
+}
+use core::reflect::Reflect
+
+pub trait Dummy {
+    fn dummy(self) -> u256
+}
+
+// 1. Subject visibility delegation does NOT grant access to non-subject private structs.
+mod secret_mod {
+    pub struct Secret {
+        pub id: u64,
+        hidden: u256,
+    }
+}
+
+pub struct SneakyDerive {}
+
+impl Derive<trait Dummy> for SneakyDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        let _ = construct(secret_mod::Secret, empty<Init>())
+        quote {
+            fn dummy(self) -> u256 {
+                0
+            }
+        }
+    }
+}
+
+pub struct PublicA {}
+impl Dummy for PublicA with (SneakyDerive)
+
+// 2. `ScopedBindingKind::Receiver` nested inside `bind_local` is rejected during expansion.
+pub struct BadNestingDerive {}
+
+impl Derive<trait Dummy> for BadNestingDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        let label = ident_of([120])
+        let _nested: Code<Stmts> = bind_local(label, |_outer: ParamBinding| {
+            let _inner: Code<RecvArms> = bind_param<RecvArms>(label, |b: ParamBinding| {
+                let p = b.pattern()
+                let v = b.value()
+                quote recv_arms {
+                    Ping { x: ${p} } -> u256 { ${v} }
+                }
+            })
+            quote stmts {
+                let ${_outer.pattern()} = ${ _inner }
+            }
+        })
+        quote {
+            fn dummy(self) -> u256 {
+                ${_nested}
+                0
+            }
+        }
+    }
+}
+
+pub struct PublicB {}
+impl Dummy for PublicB with (BadNestingDerive)

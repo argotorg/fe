@@ -1,0 +1,13 @@
+trait Constraint {}
+
+fn bounded<T: Constraint>() {}
+
+struct Family<P: * -> Constraint> {}
+
+struct Goal<G: (Constraint)> {}
+
+struct Bare<F: Constraint -> *> {}
+
+struct Parenthesized<F: (Constraint) -> *> {}
+
+struct Longer<F: Constraint -> Constraint -> *> {}

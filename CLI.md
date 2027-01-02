@@ -195,8 +195,8 @@ Builds use the Sonatina codegen pipeline and generate EVM bytecode directly.
 ### Synopsis
 
 ```
-fe build [--standalone] [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
-fe build --from-metadata <PATH|-> [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--emit <artifacts>]
+fe build [--standalone] [--contract <name>] [--optimize <level>] [--optimize-runs <N|max>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
+fe build --from-metadata <PATH|-> [--contract <name>] [--optimize <level>] [--optimize-runs <N|max>] [--out-dir <dir>] [--emit <artifacts>]
 ```
 
 If `path` is omitted, it defaults to `.`.
@@ -277,6 +277,15 @@ Defaults:
   - `1`: balanced (default)
   - `2`: aggressive
 
+For EVM builds, `--optimize-runs <N|max>` tells Sonatina how many executions to
+expect per deployment. For example, `fe build --optimize-runs 200` weighs the
+cost of deploying each byte against the gas saved over 200 executions. Use
+`0` to favor smaller bytecode or `max` to favor lower execution gas. These are
+cost estimates. Measure the result on your workload.
+
+Source builds with this flag default to `-O 2` and accept an explicit `-O 1`
+or `-O 2`. Omit the flag to keep the usual optimization policy. In particular,
+`-O s` and `--optimize-runs 0` can produce different bytecode.
 
 ### Artifacts and filenames
 
@@ -578,6 +587,9 @@ Behavior:
   `--contract <name>` overrides it.
 - **Optimizer level**: defaults to `settings.optimizer.level`; an explicit `-O`/`--optimize` wins,
   with a warning on stderr that the rebuilt bytecode will not match the verified artifact.
+- When present, `settings.optimizer.runs` is a non-negative integer or `"max"`.
+  A rebuild uses that value unless you override it with `--optimize-runs` or
+  disable it by selecting `-O 0` or `-O s`.
 - **Arithmetic**: the per-ingot effective `arithmetic` values from the metadata are applied via
   the regenerated `fe.toml` files (`dependency-arithmetic` is deliberately not re-applied; the
   metadata records post-forcing values).

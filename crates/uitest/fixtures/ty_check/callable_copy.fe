@@ -1,0 +1,94 @@
+// A closure implements `Copy` when every value it captures implements `Copy`,
+// and a function item always implements `Copy`.
+
+struct CopyVal {
+    x: u32,
+}
+
+impl Copy for CopyVal {}
+
+struct NonCopyVal {
+    x: u32,
+}
+
+fn apply<F: Fn(u32) -> u32>(_ f: F) -> u32 uses F::E {
+    f(41)
+}
+
+fn through<F: Copy + Fn(u32) -> u32>(_ rest: F) -> u32 uses F::E {
+    apply(|x: u32| { rest(x) })
+}
+
+fn add_one(_ n: u32) -> u32 {
+    n + 1
+}
+
+fn id<T>(_ x: own T) -> T {
+    x
+}
+
+fn call_twice<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
+    let a = f
+    let b = f
+    a(10) + b(20)
+}
+
+fn call_poly_noncopy<T, F: Copy + Fn(own T) -> T>(_ f: own F, _ a: own T, _ b: own T) -> (T, T)
+    uses F::E
+{
+    let f1 = f
+    let f2 = f
+    (f1(a), f2(b))
+}
+
+fn ok_zero_capture() -> u32 {
+    through(|n: u32| n + 1)
+}
+
+fn ok_copy_captures() -> u32 {
+    let k: u32 = 3
+    let v = CopyVal { x: 4 }
+    let f = |x: u32| x + k + v.x
+    call_twice(f)
+}
+
+fn ok_generic_copy_capture<T: Copy + Fn(u32) -> u32>(_ inner: T) -> u32 uses T::E {
+    let f = |x: u32| inner(x)
+    let g = f
+    g(1) + f(2)
+}
+
+fn ok_nested_copy_closure() -> u32 {
+    let k: u32 = 5
+    let inner = |x: u32| x + k
+    let outer = |x: u32| inner(x) + 1
+    call_twice(outer)
+}
+
+fn ok_func_items() -> (u32, (NonCopyVal, NonCopyVal)) {
+    let a = call_twice(add_one)
+    let b = call_poly_noncopy(id, NonCopyVal { x: 1 }, NonCopyVal { x: 2 })
+    (a, b)
+}
+
+fn err_non_copy_capture() -> u32 {
+    let v = NonCopyVal { x: 1 }
+    let f = |x: u32| x + v.x
+    call_twice(f)
+}
+
+fn use_unbounded_copy<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
+    f(1)
+}
+
+fn err_unbounded_generic_value<T: Fn(u32) -> u32>(_ rest: own T) -> u32 uses T::E {
+    let wrapped = |x: u32| rest(x)
+    use_unbounded_copy(wrapped)
+}
+
+fn err_nested_non_copy_closure() -> u32 {
+    let v = NonCopyVal { x: 1 }
+    let inner = |x: u32| x + v.x
+    let outer = |x: u32| inner(x) + 1
+    call_twice(outer)
+}

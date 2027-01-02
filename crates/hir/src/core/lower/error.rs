@@ -39,15 +39,14 @@ pub(super) fn report_event_error_attr_conflict<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     ast: &ast::Struct,
 ) {
-    let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
     let struct_name = ast.name().map(|n| n.text().to_string());
 
-    for attr in named_attr_specs(ast.attr_list(), "error") {
+    for attr in named_attr_specs(Some(ctxt), ast.attr_list(), "error") {
+        let (file, primary_range) = ctxt.source_location(attr.range);
         ctxt.report(ErrorDiagnostic {
             kind: ErrorDiagnosticKind::EventErrorAttrConflict,
             file,
-            primary_range: attr.range,
+            primary_range,
             struct_name: struct_name.clone(),
             field_name: None,
         });
@@ -59,9 +58,9 @@ pub(super) fn lower_error_struct<'db>(
     ast: ast::Struct,
 ) -> Struct<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let error_desugared = ErrorDesugared {
+        expansion: ctxt.generated_origin,
         error_struct: parser::ast::AstPtr::new(&ast),
     };
     let mut builder = HirBuilder::new(ctxt, error_desugared.clone(), ast.syntax());
@@ -74,14 +73,16 @@ pub(super) fn lower_error_struct<'db>(
 
     let vis = super::lower_visibility(&ast);
     let generic_params = GenericParamListId::lower_ast_opt(builder.ctxt(), ast.generic_params());
-    if !generic_params.data(db).is_empty() {
-        let range = ast
-            .generic_params()
-            .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range());
+    let has_generic_params = generic_params.has_declared_params(db);
+    if has_generic_params {
+        let (file, primary_range) = builder.ctxt().source_location(
+            ast.generic_params()
+                .map_or_else(|| ast.syntax().text_range(), |g| g.syntax().text_range()),
+        );
         builder.ctxt().report(ErrorDiagnostic {
             kind: ErrorDiagnosticKind::GenericErrorStruct,
             file,
-            primary_range: range,
+            primary_range,
             struct_name: struct_name.clone(),
             field_name: None,
         });
@@ -109,7 +110,7 @@ pub(super) fn lower_error_struct<'db>(
     if !parsed_fields.is_valid {
         return struct_;
     }
-    if !generic_params.data(db).is_empty() {
+    if has_generic_params {
         return struct_;
     }
 
@@ -181,7 +182,6 @@ fn parse_error_fields<'db>(
     struct_name: Option<&str>,
 ) -> ParsedErrorFields<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let mut hir_fields = Vec::new();
     let mut field_type_paths = Vec::new();
@@ -197,44 +197,58 @@ fn parse_error_fields<'db>(
         };
     };
 
-    for field in fields {
-        super::item::report_unsupported_field_mut(ctxt, &field, "error field");
-        let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
-        let name_tok = field.name();
-        let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
-        let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
-        let vis = super::lower_field_visibility(&field);
+    ctxt.visit_declarations(
+        fields.syntax(),
+        common::generation::FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordFieldDefList,
+        &mut |ctxt, field: ast::RecordFieldDef| {
+            super::item::report_unsupported_member_attrs(
+                ctxt,
+                field.attr_list(),
+                "error field",
+                field.name().map(|name| name.text().to_string()),
+            );
+            super::item::report_unsupported_field_mut(ctxt, &field, "error field");
+            let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
+            let name_ident =
+                super::item::lower_declared_name(ctxt, field.name(), field.name_hole());
+            let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
+            let vis = super::lower_field_visibility(&field);
 
-        hir_fields.push(FieldDef::new(attrs, name_ident, ty_ref, vis, false, false));
+            hir_fields.push(FieldDef::new(attrs, name_ident, ty_ref, vis, false, false));
 
-        let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
-            is_valid = false;
-            continue;
-        };
+            let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
+                is_valid = false;
+                return;
+            };
 
-        let TypeKind::Path(Partial::Present(path)) = ty.data(db) else {
-            ctxt.report(AbiFieldDiagnostic {
-                kind: if matches!(ty.data(db), TypeKind::Array(..)) {
-                    AbiFieldDiagnosticKind::UnsupportedArray
-                } else {
-                    AbiFieldDiagnosticKind::Unsupported
-                },
-                context: AbiFieldContext::Error,
-                ty: ty.pretty_print(db),
-                file,
-                primary_range: field
-                    .ty()
-                    .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
-                struct_name: struct_name.map(|s| s.to_string()),
-                field_name: name_tok.map(|n| n.text().to_string()),
-            });
-            is_valid = false;
-            continue;
-        };
+            let TypeKind::Path(Partial::Present(path)) = ty.data(db) else {
+                let (file, primary_range) = ctxt.source_location(
+                    field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                );
+                ctxt.report(AbiFieldDiagnostic {
+                    kind: if matches!(ty.data(db), TypeKind::Array(..)) {
+                        AbiFieldDiagnosticKind::UnsupportedArray
+                    } else {
+                        AbiFieldDiagnosticKind::Unsupported
+                    },
+                    context: AbiFieldContext::Error,
+                    ty: ty.pretty_print(db),
+                    file,
+                    primary_range,
+                    struct_name: struct_name.map(|s| s.to_string()),
+                    field_name: Some(name_ident.data(db).to_string()),
+                });
+                is_valid = false;
+                return;
+            };
 
-        field_type_paths.push(*path);
-        field_specs.push((name_ident, ty));
-    }
+            field_type_paths.push(*path);
+            field_specs.push((name_ident, ty));
+        },
+    );
 
     ParsedErrorFields {
         hir_fields,
@@ -366,6 +380,7 @@ fn create_selector_const<'db>(
         body_ctxt.f_ctxt.top_mod(),
         body_ctxt.f_ctxt.lazy_func(),
         body_ctxt.source_map,
+        body_ctxt.quote_info,
         origin,
     );
     body_ctxt.f_ctxt.leave_item_scope(body);

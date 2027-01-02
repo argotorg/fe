@@ -103,3 +103,28 @@ fn collect_and_chains() {
     }
     assert!(taken == 5)
 }
+
+fn copy_call_twice<F: Copy + Fn(u256) -> u256>(_ f: own F, _ a: u256, _ b: u256) -> u256
+    uses F::E
+{
+    let f1 = f
+    let f2 = f
+    f1(a) + f2(b)
+}
+
+fn add_offset(_ x: u256) -> u256 {
+    x + 10
+}
+
+fn through_copy<F: Copy + Fn(u256) -> u256>(_ rest: F) -> u256 uses F::E {
+    apply(|x: u256| rest(x), 41)
+}
+
+#[test]
+fn callable_copy_runtime() {
+    let k: u256 = 3
+    let f = |x: u256| x + k
+    assert!(copy_call_twice(f, 1, 2) == 9)
+    assert!(copy_call_twice(add_offset, 1, 2) == 23)
+    assert!(through_copy(|n: u256| n + 1) == 42)
+}

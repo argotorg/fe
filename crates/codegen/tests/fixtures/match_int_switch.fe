@@ -1,0 +1,172 @@
+// Every integer match below is one switch: one `br_table` over the scrutinee.
+const NEG: i8 = -3
+const MINUS1: i8 = -1
+const NEG2: i256 = -2
+const ISIZE_M1: isize = -1
+const I256_MIN: i256 = -57896044618658097711785492504343953926634992332820282019728792003956564819967 - 1
+const I256_MAX: i256 = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+const MAX: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+const HIGH: u256 = 0x8000000000000000000000000000000000000000000000000000000000000000
+
+fn dense(_ x: u256) -> u256 {
+    match x {
+        0 => 1
+        1 => 2
+        2 => 3
+        3 => 4
+        4 => 5
+        5 => 6
+        6 => 7
+        7 => 8
+        _ => 0
+    }
+}
+
+fn sparse(_ x: u256) -> u256 {
+    match x {
+        3 => 1
+        1000 => 2
+        65536 => 3
+        0xffffffff => 4
+        0x10000000000 => 5
+        _ => 0
+    }
+}
+
+fn signed_i8(_ x: i8) -> u256 {
+    match x {
+        NEG => 1
+        MINUS1 => 2
+        0 => 3
+        5 => 4
+        127 => 5
+        _ => 0
+    }
+}
+
+fn signed_i256(_ x: i256) -> u256 {
+    match x {
+        I256_MIN => 1
+        NEG2 => 2
+        0 => 3
+        I256_MAX => 4
+        _ => 0
+    }
+}
+
+fn wide(_ x: u256) -> u256 {
+    match x {
+        0 => 1
+        HIGH => 2
+        MAX => 3
+        _ => 0
+    }
+}
+
+fn bytes(_ x: u8) -> u256 {
+    match x {
+        0 => 1
+        255 => 2
+        _ => 0
+    }
+}
+
+fn either(_ x: u8) -> u256 {
+    match x {
+        1 | 2 | 3 => 7
+        b'a' => 8
+        _ => 0
+    }
+}
+
+fn pair(_ x: u8, _ y: bool) -> u256 {
+    match (x, y) {
+        (1, true) => 1
+        (1, false) => 2
+        (2, _) => 3
+        _ => 0
+    }
+}
+
+fn by_usize(_ x: usize) -> u256 {
+    match x {
+        0 => 1
+        5 => 2
+        100 => 3
+        _ => 0
+    }
+}
+
+fn by_isize(_ x: isize) -> u256 {
+    match x {
+        ISIZE_M1 => 1
+        0 => 2
+        7 => 3
+        _ => 0
+    }
+}
+
+fn single(_ x: u8) -> u256 {
+    match x {
+        7 => 1
+        _ => 0
+    }
+}
+
+fn is_seven(_ x: u8) -> bool {
+    if let 7 = x { true } else { false }
+}
+
+fn route(_ x: u32) -> u256 {
+    match x {
+        0xa9059cbb => 100
+        0x095ea7b3 => 101
+        0x23b872dd => 102
+        0x70a08231 => 103
+        0x18160ddd => 104
+        0xdd62ed3e => 105
+        0x06fdde03 => 106
+        0x95d89b41 => 107
+        0x313ce567 => 108
+        0x40c10f19 => 109
+        0x42966c68 => 110
+        0x79cc6790 => 111
+        0x8da5cb5b => 112
+        0xf2fde38b => 113
+        0x715018a6 => 114
+        0x3659cfe6 => 115
+        0x4f1ef286 => 116
+        0x5c60da1b => 117
+        0x8456cb59 => 118
+        0x3f4ba83a => 119
+        0x5c975abb => 120
+        0xd505accf => 121
+        0x7ecebe00 => 122
+        0x3644e515 => 123
+        0x2e1a7d4d => 124
+        0xd0e30db0 => 125
+        0xb6b55f25 => 126
+        0x1249c58b => 127
+        0x6352211e => 128
+        0xe985e9c5 => 129
+        0xa22cb465 => 130
+        0x42842e0e => 131
+        _ => 0
+    }
+}
+
+pub fn main() {
+    let _ = dense(5)
+    let _ = sparse(1000)
+    let _ = signed_i8(-3)
+    let _ = signed_i256(-2)
+    let _ = wide(0)
+    let _ = bytes(255)
+    let _ = either(97)
+    let _ = pair(1, true)
+    let _ = by_usize(5)
+    let _ = by_isize(-1)
+    let _ = single(7)
+    let _ = is_seven(7)
+    let _ = route(0x70a08231)
+}

@@ -129,17 +129,21 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             return self.normalize_empty_body();
         }
 
-        self.classify_roots()?;
         let cfg = RawCfg::new(self.raw);
+        self.classify_roots(Some(&cfg))?;
         self.phi_locals = cfg.phi_locals(self.raw, &self.root_for_local);
-        self.blocks = (0..self.raw.blocks.len())
-            .map(|_| NBlock {
+        self.blocks = self
+            .raw
+            .blocks
+            .iter()
+            .map(|block| NBlock {
                 params: Box::default(),
                 statements: Vec::new(),
                 terminator: NTerminator {
                     origin: crate::analysis::semantic::SemOrigin::Synthetic,
                     kind: NTerminatorKind::Unreachable,
                 },
+                unroll_hint: block.unroll_hint,
             })
             .collect();
 
@@ -191,7 +195,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
     }
 
     fn normalize_empty_body(mut self) -> Result<NormalizedArtifacts<'db>, NormalizeError<'db>> {
-        self.classify_roots()?;
+        self.classify_roots(None)?;
         self.blocks.push(NBlock {
             params: Box::default(),
             statements: Vec::new(),
@@ -199,6 +203,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                 origin: crate::analysis::semantic::SemOrigin::Body(self.raw.template_owner),
                 kind: NTerminatorKind::Return(None),
             },
+            unroll_hint: None,
         });
         self.allocate_entry_values()?;
         Ok(NormalizedArtifacts {
@@ -219,12 +224,37 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         })
     }
 
-    fn classify_roots(&mut self) -> Result<(), NormalizeError<'db>> {
+    /// `cfg` is the raw body's, which a body without blocks has none of.
+    fn classify_roots(&mut self, cfg: Option<&RawCfg>) -> Result<(), NormalizeError<'db>> {
+        // A binding that a reachable block reads and nothing defines, a `let`
+        // without a value, is read from a slot, as a `var` is, which the
+        // access checker sees uninitialized.
+        let read_undefined: FxHashSet<_> = cfg
+            .map(|cfg| {
+                let defined: FxHashSet<_> = cfg
+                    .defs
+                    .iter()
+                    .flatten()
+                    .chain(&self.raw.entry_locals)
+                    .copied()
+                    .collect();
+                cfg.uses
+                    .iter()
+                    .zip(&cfg.reachable)
+                    .filter(|(_, reachable)| **reachable)
+                    .flat_map(|(uses, _)| uses)
+                    .filter(|local| !defined.contains(local))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut needs_slot = vec![false; self.raw.locals.len()];
         for (index, local) in self.raw.locals.iter().enumerate() {
             let direct_capability = local.ty.as_capability(self.db).is_some();
-            needs_slot[index] =
-                !direct_capability && local.source.is_some_and(|binding| binding.is_mut());
+            needs_slot[index] = !direct_capability
+                && local.source.is_some_and(|binding| {
+                    binding.is_mut() || read_undefined.contains(&SLocalId::new(index))
+                });
         }
         for block in &self.raw.blocks {
             for statement in &block.stmts {
@@ -240,7 +270,9 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             }
                             SExpr::Call { effect_args, .. } => {
                                 for arg in effect_args {
-                                    self.mark_address_root(arg.place.local, &mut needs_slot);
+                                    if self.indirection_prefix_len(&arg.place).is_none() {
+                                        self.mark_address_root(arg.place.local, &mut needs_slot);
+                                    }
                                 }
                             }
                             SExpr::Borrow { .. }
@@ -262,7 +294,9 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             | SExpr::IsEnumVariant { .. }
                             | SExpr::ExtractEnumField { .. }
                             | SExpr::CodeRegionOffset { .. }
-                            | SExpr::CodeRegionLen { .. } => {}
+                            | SExpr::CodeRegionLen { .. }
+                            | SExpr::ConstructType { .. }
+                            | SExpr::ItemQuote { .. } => {}
                         }
                         if let SExpr::ReadPlace { place } = expr
                             && self.normalized_local_ty(*dst).as_view(self.db).is_some()
@@ -354,8 +388,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         });
         let root = NRootId::new(self.roots.len());
         self.roots.push(NRoot {
-            kind: param.map_or_else(
-                || NRootKind::LocalSlot {
+            kind: param.map_or(
+                NRootKind::LocalSlot {
                     binding: local_data.source,
                 },
                 |param| NRootKind::ParamPlace { param },
@@ -830,6 +864,30 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SExpr::Const(value) => {
                 self.normalize_constant(block, origin, dst, dst_ty, value.clone())?
             }
+            SExpr::ConstructType { op, args } => {
+                let normalized_args = args
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::ConstructType {
+                    op: op.clone(),
+                    args: normalized_args,
+                }
+            }
+            SExpr::ItemQuote { expression, holes } => {
+                let normalized_holes = holes
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::ItemQuote {
+                    expression: *expression,
+                    holes: normalized_holes,
+                }
+            }
             SExpr::Unary { op, value } => NExpr::Unary {
                 op: *op,
                 value: self.read_scalar_operand(block, origin, *value, None)?,
@@ -1100,7 +1158,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             }
                             Ok(self.operand(result, origin, ReadMode::Read))
                         } else {
-                            let param_ty = self.call_param_ty(*callee, index);
+                            let param_ty = self.call_param_ty(*callee, index, arg.value);
                             // An extra argument of a variadic call is a C
                             // scalar, which the call copies.
                             let extra = param_ty.is_none()
@@ -1221,7 +1279,11 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SemConstValue::Enum {
                 variant, fields, ..
             } => (Some(*variant), fields),
-            SemConstValue::Scalar { .. } | SemConstValue::Unit | SemConstValue::Description(..) => {
+            SemConstValue::Scalar { .. }
+            | SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
+            | SemConstValue::Description(..) => {
                 return Err(NormalizeError::UnresolvedCapabilityConst(ty));
             }
         };
@@ -1873,6 +1935,21 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     .map(|target| self.successor(block, raw.origin, target))
                     .transpose()?,
             },
+            STerminatorKind::SwitchInt {
+                value,
+                ty,
+                cases,
+                default,
+            } => NTerminatorKind::SwitchInt {
+                value: self.read_scalar_operand(block, raw.origin, *value, Some(ReadMode::Copy))?,
+                ty: self.instance.normalized_ty(self.db, *ty),
+                cases: cases
+                    .iter()
+                    .map(|(key, target)| Ok((*key, self.successor(block, raw.origin, *target)?)))
+                    .collect::<Result<Vec<_>, NormalizeError<'db>>>()?
+                    .into_boxed_slice(),
+                default: self.successor(block, raw.origin, *default)?,
+            },
             STerminatorKind::Fail(reason) => NTerminatorKind::Fail(*reason),
             STerminatorKind::Unreachable => NTerminatorKind::Unreachable,
             STerminatorKind::Return(value) => NTerminatorKind::Return(
@@ -2365,13 +2442,14 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         if self.normalized_local_ty(local).as_view(self.db).is_some() {
             return None;
         }
-        self.call_param_ty(callee, index)?.as_view(self.db)
+        self.call_param_ty(callee, index, local)?.as_view(self.db)
     }
 
     fn call_param_ty(
         &self,
         callee: crate::analysis::semantic::SemanticCalleeRef<'db>,
         index: usize,
+        local: SLocalId,
     ) -> Option<TyId<'db>> {
         let instance = SemanticInstance::new(self.db, callee.key);
         let binding = *instance
@@ -2379,9 +2457,12 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             .typed_body(self.db)
             .input_bindings()
             .get(index)?;
-        Some(copied_scalar_ty(
+        Some(super::ir::call_input_ty(
             self.db,
-            instance.normalized_binding_ty(self.db, binding),
+            callee.key,
+            index,
+            self.normalized_local_ty(local),
+            copied_scalar_ty(self.db, instance.normalized_binding_ty(self.db, binding)),
         ))
     }
 
@@ -2784,6 +2865,10 @@ pub(super) fn structural_types_are_boundary_compatible<'db>(
 struct RawCfg {
     successors: Vec<Vec<usize>>,
     reachable: Vec<bool>,
+    /// The locals each block reads before defining them, and those it
+    /// defines (`block_uses_and_defs`).
+    uses: Vec<FxHashSet<SLocalId>>,
+    defs: Vec<FxHashSet<SLocalId>>,
     dom_children: Vec<Vec<usize>>,
     dominance_frontier: Vec<FxHashSet<usize>>,
 }
@@ -2907,9 +2992,12 @@ impl RawCfg {
                 }
             }
         }
+        let (uses, defs) = block_uses_and_defs(body);
         Self {
             successors,
             reachable,
+            uses,
+            defs,
             dom_children,
             dominance_frontier,
         }
@@ -2932,7 +3020,7 @@ impl RawCfg {
         body: &SemanticBody<'_>,
         root_for_local: &[Option<NRootId>],
     ) -> Vec<Vec<SLocalId>> {
-        let (uses, defs) = block_uses_and_defs(body);
+        let (uses, defs) = (&self.uses, &self.defs);
         let mut live_in = vec![FxHashSet::default(); body.blocks.len()];
         let mut live_out = vec![FxHashSet::default(); body.blocks.len()];
         loop {
@@ -3127,6 +3215,39 @@ mod tests {
             .expect("test body should be admitted");
         normalize_raw_body(db, instance, raw, instance.assumptions(db))
             .unwrap_or_else(|error| panic!("test body should normalize: {error:?}\n{raw:#?}"))
+    }
+
+    #[test]
+    fn reassigning_an_input_does_not_change_its_entry_backing() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "input_backing.fe".into(),
+            r#"
+use core::Option
+
+fn step(_ x: u32) -> Option<u32> {
+    if x == 0 { return Option::None }
+    Option::Some(x - 1)
+}
+
+fn once(var x: own u32) -> Option<u32> {
+    x = step(x)?
+    Option::Some(x)
+}
+
+fn twice(var x: own u32) -> Option<u32> {
+    for _ in 0 .. 2 {
+        x = step(x)?
+    }
+    Option::Some(x)
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["once", "twice"] {
+            let artifacts = normalized_func(&db, top_mod, name);
+            verify_normalized_body(&db, &artifacts.body).expect("entry value must normalize");
+        }
     }
 
     #[test]
@@ -3400,10 +3521,7 @@ fn unary(wide: own Wide, value: u256) -> u256 {
 }
 
 fn compare(flag: bool, value: u256) -> u8 {
-    match value {
-        0 => 0,
-        _ => 1,
-    }
+    if value == 0 { 0 } else { 1 }
 }
 
 fn widen(wide: own Wide, value: u8) -> u256 {
@@ -4192,6 +4310,129 @@ fn mutate(var _ value: own u256) {
             Err(NormalizedLayoutPlanVerifyError::DuplicateStatementSource(
                 first,
             ))
+        );
+    }
+
+    #[test]
+    fn normalized_switch_int_verifier_rejects_malformed_terminators() {
+        use num_bigint::BigInt;
+
+        use crate::analysis::{
+            semantic::{SemConstId, SemConstScalar, SemConstValue, int_const},
+            ty::{ty_def::Kind, unify::UnificationTable},
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "normalized_switch_verify.fe".into(),
+            r#"
+fn switch_u8(_ x: u8) -> u256 {
+    match x {
+        0 => 1
+        1 => 2
+        _ => 0
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let valid = normalized_func(&db, top_mod, "switch_u8").body;
+        verify_normalized_body(&db, &valid).expect("valid SwitchInt body verifies");
+
+        let find_switch_value = |body: &super::NormalizedBody<'_>| {
+            body.blocks
+                .iter()
+                .find_map(|block| match &block.terminator.kind {
+                    NTerminatorKind::SwitchInt { value, .. } => Some(value.value),
+                    _ => None,
+                })
+                .expect("SwitchInt terminator")
+        };
+
+        let mut duplicate_key = valid.clone();
+        for block in &mut duplicate_key.blocks {
+            if let NTerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+                let first = cases[0].clone();
+                cases[1] = first;
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &duplicate_key),
+            Err(NormalizedBodyVerifyError::OperandType)
+        );
+
+        let mut unnormalized_key = valid.clone();
+        let bad_key = SemConstId::new(
+            &db,
+            SemConstValue::Scalar {
+                ty: TyId::u8(&db),
+                value: SemConstScalar::Int {
+                    value: BigInt::from(256u16),
+                },
+            },
+        );
+        for block in &mut unnormalized_key.blocks {
+            if let NTerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+                cases[0].0 = bad_key;
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &unnormalized_key),
+            Err(NormalizedBodyVerifyError::OperandType)
+        );
+
+        let mut empty_cases = valid.clone();
+        for block in &mut empty_cases.blocks {
+            if let NTerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+                *cases = Box::new([]);
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &empty_cases),
+            Err(NormalizedBodyVerifyError::OperandType)
+        );
+
+        let mut mismatched_key_ty = valid.clone();
+        let wrong_ty_key = int_const(&db, TyId::u256(&db), BigInt::from(0u8));
+        for block in &mut mismatched_key_ty.blocks {
+            if let NTerminatorKind::SwitchInt { cases, .. } = &mut block.terminator.kind {
+                cases[0].0 = wrong_ty_key;
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &mismatched_key_ty),
+            Err(NormalizedBodyVerifyError::OperandType)
+        );
+
+        let mut non_integral_ty = valid.clone();
+        let switch_value = find_switch_value(&non_integral_ty);
+        non_integral_ty.values[switch_value.index()].ty = TyId::bool(&db);
+        for block in &mut non_integral_ty.blocks {
+            if let NTerminatorKind::SwitchInt { ty, .. } = &mut block.terminator.kind {
+                *ty = TyId::bool(&db);
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &non_integral_ty),
+            Err(NormalizedBodyVerifyError::OperandType)
+        );
+
+        let mut table = UnificationTable::new(&db);
+        let integral_var = table.new_var(
+            crate::analysis::ty::ty_def::TyVarSort::Integral,
+            &Kind::Star,
+        );
+        let mut tyvar_switch = valid.clone();
+        let switch_value = find_switch_value(&tyvar_switch);
+        tyvar_switch.values[switch_value.index()].ty = integral_var;
+        for block in &mut tyvar_switch.blocks {
+            if let NTerminatorKind::SwitchInt { ty, .. } = &mut block.terminator.kind {
+                *ty = integral_var;
+            }
+        }
+        assert_eq!(
+            verify_normalized_body(&db, &tyvar_switch),
+            Err(NormalizedBodyVerifyError::OperandType)
         );
     }
 }

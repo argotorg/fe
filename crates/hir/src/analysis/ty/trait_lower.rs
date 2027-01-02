@@ -3,14 +3,14 @@
 use crate::hir_def::ModeMarker;
 use crate::{
     core::hir_def::{
-        AssocTypeGenericArg, HirIngot, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait,
-        TraitRefId, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        AssocTypeGenericArg, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait, TraitRefId,
+        TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
         params::{FuncParamMode, GenericArg},
         scope_graph::ScopeId,
     },
     hir_def::Func,
 };
-use common::{indexmap::IndexMap, ingot::Ingot};
+use common::indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -24,13 +24,12 @@ use super::{
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
     trait_resolution::PredicateListId,
     ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyBase, TyId},
-    ty_error::first_invalid_ty_cause,
-    ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
+    ty_lower::{CompleteSubst, lower_generic_arg_list, lower_hir_ty_with_minter},
 };
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        NameResKind, PathRes, PathResError, PathResErrorKind,
+        NameResKind, PathRes, PathResError, PathResErrorKind, resolve_trait_path_definition,
         resolve_trait_path_with_observer_and_minter, resolve_type_path_definition,
     },
     ty::ty_def::{Kind, TyData},
@@ -44,20 +43,10 @@ pub(crate) enum ImplSelfKey<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, SalsaValue)]
 pub(crate) struct TraitImplTable<'db> {
+    pub(crate) pending_trait_impls: Vec<ImplTrait<'db>>,
     pub(crate) by_trait: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
-}
-
-fn raw_impl_trait_def<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_trait: ImplTrait<'db>,
-) -> Option<Trait<'db>> {
-    let path = impl_trait.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
-    match resolve_type_path_definition(db, path, impl_trait.scope())? {
-        NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) => Some(trait_),
-        NameResKind::Scope(_) | NameResKind::Prim(_) => None,
-    }
 }
 
 fn raw_impl_self_key<'db>(
@@ -77,13 +66,15 @@ fn raw_impl_self_key<'db>(
             HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
             HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
             {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
+                NameResKind::Prim(prim) => match TyBase::from_hir_prim_ty(db, prim) {
                     TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
+                    TyBase::TypeVal(_) => None,
                     TyBase::Adt(_)
                     | TyBase::Contract(_)
                     | TyBase::Func(_)
                     | TyBase::Closure(_)
-                    | TyBase::Shape(_) => unreachable!(),
+                    | TyBase::Shape(_)
+                    | TyBase::TraitFamily(_) => unreachable!(),
                 },
                 NameResKind::Scope(
                     scope @ ScopeId::Item(
@@ -94,7 +85,7 @@ fn raw_impl_self_key<'db>(
             },
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never => None,
+            HirTyKind::Never | HirTyKind::TraitFamily(_) | HirTyKind::Expr(..) => None,
         }
     }
 
@@ -117,16 +108,31 @@ fn raw_impl_self_key<'db>(
 #[salsa::tracked]
 pub(crate) fn collect_trait_impls<'db>(
     db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
+    view: crate::hir_def::IngotView<'db>,
 ) -> TraitImplTable<'db> {
     let mut impl_table = TraitImplTable::default();
-    for &impl_ in ingot.all_impl_traits(db).iter() {
-        if let Some(trait_def) = raw_impl_trait_def(db, impl_) {
-            impl_table
-                .by_trait
-                .entry(trait_def)
-                .or_default()
-                .push(impl_);
+    for &impl_ in view.all_impl_traits_at(db).iter() {
+        if let Some(path) = impl_
+            .hir_trait_ref(db)
+            .to_opt()
+            .and_then(|r| r.path(db).to_opt())
+        {
+            use crate::analysis::name_resolution::path_resolver::{
+                PathResErrorKind, early_type_definition,
+            };
+            match early_type_definition(db, path, impl_.scope(), true) {
+                Ok(Some(NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_def))))) => {
+                    impl_table
+                        .by_trait
+                        .entry(trait_def)
+                        .or_default()
+                        .push(impl_);
+                }
+                Err(PathResErrorKind::PendingDependency(_)) => {
+                    impl_table.pending_trait_impls.push(impl_)
+                }
+                _ => {}
+            }
         }
         if let Some(self_key) = raw_impl_self_key(db, impl_) {
             impl_table.by_self.entry(self_key).or_default().push(impl_);
@@ -174,6 +180,23 @@ pub(crate) fn complete_selected_impl<'db>(
     }
 }
 
+pub(crate) fn assoc_ty_mismatch_expected_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+    name: IdentId<'db>,
+    ty: TyId<'db>,
+) -> Option<Kind<'db>> {
+    if ty.has_invalid(db) {
+        return None;
+    }
+    let decl = trait_def.assoc_ty(db, name)?;
+    if decl.is_shape() {
+        return None;
+    }
+    let expected = super::ty_lower::lower_kind_in_bounds(&decl.bounds).unwrap_or(Kind::Star);
+    (!ty.kind(db).does_match(&expected)).then_some(expected)
+}
+
 /// Re-lowers one associated-type binding after candidate enumeration has
 /// finished. This is deliberately narrower than completing the whole impl:
 /// normalizing one projection must not validate unrelated impl headers or
@@ -187,6 +210,9 @@ pub(crate) fn complete_impl_assoc_ty<'db>(
         return implementor.assoc_ty(db, name).map(|_| implementor);
     };
     let ty = lower_checked_impl_assoc_ty(db, impl_trait, name)?;
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return None;
+    }
     Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
@@ -196,6 +222,15 @@ pub(crate) fn lower_checked_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -222,6 +257,9 @@ pub(crate) fn complete_candidate_impl_assoc_ty<'db>(
         return implementor.assoc_ty(db, name).map(|_| implementor);
     };
     let ty = lower_candidate_impl_assoc_ty(db, impl_trait, name)?;
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return None;
+    }
     Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
@@ -256,9 +294,10 @@ fn lower_impl_assoc_ty_cycle_initial<'db>(
 /// Self::A)`, would grow each round, so it is the cycle, which then
 /// converges.
 fn without_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    match first_invalid_ty_cause(db, ty) {
-        Some(InvalidCause::TypeLoweringCycle) => TyId::invalid(db, InvalidCause::TypeLoweringCycle),
-        _ => ty,
+    if ty.has_invalid(db) && super::visitor::has_lowering_cycle(db, ty) {
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle)
+    } else {
+        ty
     }
 }
 
@@ -272,6 +311,15 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_pending_derive(db) {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::PendingDependency(
+                crate::analysis::ty::trait_resolution::PendingReason::Derive,
+                None,
+            ),
+        ));
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -457,6 +505,14 @@ pub(crate) fn lower_trait_ref_with_minter<'db>(
         lowering_cx,
     ) {
         Ok(PathRes::Trait(t)) => {
+            let expected = t.def(db).self_param(db).kind(db);
+            if !expected.does_match(self_ty.kind(db)) {
+                return Err(TraitRefLowerError::SelfKindMismatch {
+                    expected: expected.clone(),
+                    actual: self_ty,
+                });
+            }
+
             // Instantiates the use site's trait `Self` as `owner_self`.
             struct OwnerSelf<'db>(TyId<'db>);
             impl<'db> TyFolder<'db> for OwnerSelf<'db> {
@@ -503,7 +559,20 @@ pub(crate) fn lower_trait_ref_with_minter<'db>(
             ))
         }
         Ok(res) => Err(TraitRefLowerError::InvalidDomain(res)),
-        Err(e) => Err(TraitRefLowerError::PathResError(e)),
+        Err(e) => {
+            if matches!(e.kind, PathResErrorKind::AssocArgKindMismatch { .. })
+                && let Some(trait_def) = resolve_trait_path_definition(db, path, scope)
+            {
+                let expected = trait_def.self_param(db).kind(db);
+                if !expected.does_match(self_ty.kind(db)) {
+                    return Err(TraitRefLowerError::SelfKindMismatch {
+                        expected: expected.clone(),
+                        actual: self_ty,
+                    });
+                }
+            }
+            Err(TraitRefLowerError::PathResError(e))
+        }
     }
 }
 
@@ -519,6 +588,7 @@ fn lower_trait_ref_cycle_initial<'db>(
     Err(TraitRefLowerError::Cycle)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum TraitArgError<'db> {
     ArgNumMismatch {
         expected: usize,
@@ -526,7 +596,11 @@ pub(crate) enum TraitArgError<'db> {
     },
     ArgKindMisMatch {
         // TODO: add index, improve diag display
-        expected: Kind,
+        expected: Kind<'db>,
+        given: TyId<'db>,
+    },
+    AssocArgKindMismatch {
+        expected: Kind<'db>,
         given: TyId<'db>,
     },
     ArgTypeMismatch {
@@ -552,6 +626,9 @@ impl<'db> From<TraitArgError<'db>> for PathResErrorKind<'db> {
             TraitArgError::ArgKindMisMatch { expected, given } => {
                 PathResErrorKind::ArgKindMisMatch { expected, given }
             }
+            TraitArgError::AssocArgKindMismatch { expected, given } => {
+                PathResErrorKind::AssocArgKindMismatch { expected, given }
+            }
             TraitArgError::ArgTypeMismatch { expected, given } => {
                 PathResErrorKind::ArgTypeMismatch { expected, given }
             }
@@ -574,60 +651,248 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     assumptions: PredicateListId<'db>,
     t: Trait<'db>,
     lowering_cx: &LoweringContext<'db>,
+    report_invalid_type_arg: impl FnOnce(usize),
 ) -> Result<TraitInstId<'db>, TraitArgError<'db>> {
+    let parts = lower_trait_ref_parts(db, path, scope, assumptions, t, lowering_cx);
+    // Modes, `_`, and kinds are diagnosed where they are written.
+    if parts.has_non_arguments {
+        return Err(TraitArgError::Ignored);
+    }
+    // This path still names the trait with its formal Self. Qualified uses
+    // and selected trait methods record the defaults with their real subject.
+    let args = lowering_cx.without_recording(|| {
+        complete_trait_args_reporting(
+            db,
+            t,
+            t.self_param(db),
+            &parts.explicit,
+            lowering_cx,
+            report_invalid_type_arg,
+        )
+    })?;
+    if let Some((expected, given)) = parts.assoc_kind_err {
+        return Err(TraitArgError::AssocArgKindMismatch { expected, given });
+    }
+    Ok(TraitInstId::new(
+        db,
+        t,
+        args,
+        parts.bindings,
+        ModeMarker::None,
+    ))
+}
+
+/// A trait path can be unresolved even though its written arguments and
+/// members already rule out a particular trait. This probe supplies no
+/// implementation evidence. Only a settled path can do that.
+fn pending_trait_candidate<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+) -> Option<PathId<'db>> {
+    let path = item.hir_trait_ref(db).to_opt()?.path(db).to_opt()?;
+    let params = def.param_set(db);
+    let count = super::trait_resolution::explicit_trait_path_arg_count(db, path);
+    if !(params.required_explicit_param_count(db)..=params.explicit_param_count(db))
+        .contains(&count)
+    {
+        return None;
+    }
+
+    // A missing declaration without a default or an extra name rules out
+    // this trait. Signature conformance belongs to the resolved impl.
+    fn compatible<'db>(
+        declared: impl Iterator<Item = (Option<IdentId<'db>>, bool)>,
+        supplied: impl Iterator<Item = Option<IdentId<'db>>>,
+    ) -> bool {
+        let mut remaining: rustc_hash::FxHashSet<_> = supplied.flatten().collect();
+        for (name, has_default) in declared {
+            if let Some(name) = name
+                && !remaining.remove(&name)
+                && !has_default
+            {
+                return false;
+            }
+        }
+        remaining.is_empty()
+    }
+    if !compatible(
+        def.methods(db)
+            .map(|m| (m.name(db).to_opt(), m.body(db).is_some())),
+        item.methods(db).map(|m| m.name(db).to_opt()),
+    ) || !compatible(
+        def.assoc_types(db)
+            .map(|a| (a.name(db), a.default_hir(db).is_some())),
+        item.assoc_types(db).map(|a| a.name(db)),
+    ) || !compatible(
+        def.assoc_consts(db)
+            .map(|c| (c.name(db), c.has_default(db))),
+        item.assoc_consts(db).map(|c| c.name(db)),
+    ) {
+        return None;
+    }
+    Some(path)
+}
+
+/// A closed member lookup can only gain a candidate if this impl could
+/// supply a different visible application. Once Self is fixed by the
+/// receiver, compare the remaining arguments, including defaults. A second
+/// impl of the same application would be an overlap, not another choice.
+pub(crate) fn pending_trait_can_compete<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+    receiver: TyId<'db>,
+    proven: Option<TraitInstId<'db>>,
+    matched: &CompleteSubst<'db>,
+) -> bool {
+    if let Some(known) = proven
+        && known.def(db) == def
+        && known.mode(db) == ModeMarker::None
+        && known.self_ty(db) == receiver
+        && known.has_fixed_inputs(db)
+        && let Some(args) = pending_trait_args(db, item, def, Some(matched))
+    {
+        return args[1..] != known.args(db)[1..];
+    }
+    pending_trait_candidate(db, item, def).is_some()
+}
+
+pub(crate) fn pending_trait_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ImplTrait<'db>,
+    def: Trait<'db>,
+    matched: Option<&CompleteSubst<'db>>,
+) -> Option<Vec<TyId<'db>>> {
+    let path = pending_trait_candidate(db, item, def)?;
+    let cx = LoweringContext::deferred();
+    let assumptions =
+        super::trait_resolution::constraint::collect_candidate_constraints(db, item.into())
+            .instantiate_identity();
+    let parts = lower_trait_ref_parts(db, path, item.scope(), assumptions, def, &cx);
+    // Member selection has already matched Self. The solver instead
+    // unifies the entire header in its own table.
+    let mut explicit = parts.explicit;
+    let mut receiver = item.ty(db);
+    if let Some(subst) = matched {
+        explicit = Binder::bind(item.into(), explicit)
+            .instantiate_subst(db, subst)
+            .ok()?;
+        receiver = Binder::bind(item.into(), receiver)
+            .instantiate_subst(db, subst)
+            .ok()?;
+    }
+    match complete_trait_args(db, def, receiver, &explicit, &cx) {
+        Ok(args) => Some(args),
+        Err(TraitArgError::InvalidArg { arg, .. }) if arg.has_pending(db) => {
+            // A default may be pending. The supplied prefix can still
+            // disprove a match.
+            let mut args = vec![receiver];
+            args.extend(explicit);
+            Some(args)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The arguments written on a trait path, lowered, without completing them.
+pub(crate) struct TraitRefParts<'db> {
+    /// The arguments written after the subject.
+    pub explicit: Vec<TyId<'db>>,
+    /// The associated bindings.
+    pub bindings: IndexMap<AssocBinding<'db>, TyId<'db>>,
+    /// First non-shape associated-type binding whose lowered value kind does
+    /// not match the trait's declared kind for that associated type.
+    pub assoc_kind_err: Option<(Kind<'db>, TyId<'db>)>,
+    /// Whether a mode, `_`, or kind was written. These are not
+    /// arguments of a trait and are left out of `explicit`.
+    pub has_non_arguments: bool,
+}
+
+/// The arguments written after the subject of the trait reference `path` and
+/// its associated bindings, lowered; nothing is filled in from the defaults of
+/// the trait.
+pub(crate) fn lower_trait_ref_parts<'db>(
+    db: &'db (dyn HirAnalysisDb + 'static),
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    t: Trait<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TraitRefParts<'db> {
     let generic_args = path.generic_args(db);
-    // Lower provided explicit args (excluding Self) as a type's generic args
-    // are: a path among them is the constant it names, if it names one.
-    let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
-    let mut provided_explicit = Vec::new();
-    let mut assoc_bindings = IndexMap::new();
+    let lowered = lower_generic_arg_list(
+        db,
+        generic_args,
+        Some(t.into()),
+        scope,
+        assumptions,
+        lowering_cx,
+    );
+    let mut parts = TraitRefParts {
+        explicit: Vec::new(),
+        bindings: IndexMap::new(),
+        assoc_kind_err: None,
+        has_non_arguments: false,
+    };
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
-            GenericArg::Type(_) | GenericArg::Const(_) => provided_explicit.push(lowered),
-            // A trait takes no mode or `_`, which is reported where it is
-            // written.
-            GenericArg::Mode(_) | GenericArg::Infer => return Err(TraitArgError::Ignored),
+            GenericArg::Type(_) | GenericArg::Const(_) => parts.explicit.push(lowered),
+            GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
+                parts.has_non_arguments = true;
+                return parts;
+            }
             GenericArg::AssocType(AssocTypeGenericArg { name, mode, ty }) => {
                 if let (Some(name), Some(ty)) = (name.to_opt(), ty.to_opt()) {
+                    let is_shape =
+                        mode.is_some() || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape());
                     // An associated shape is bound to a shape, at a mode.
-                    let ty = if mode.is_some()
-                        || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape())
-                    {
+                    let ty = if is_shape {
                         lower_shape_value(db, ty, scope, assumptions, lowering_cx)
                     } else {
                         lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
                     };
+                    if !is_shape
+                        && parts.assoc_kind_err.is_none()
+                        && let Some(expected) = assoc_ty_mismatch_expected_kind(db, t, name, ty)
+                    {
+                        parts.assoc_kind_err = Some((expected, ty));
+                    }
                     let mode = mode.map(|mode| match mode {
                         TypeMode::Mut => ShapeMode::Mut,
                         _ => ShapeMode::Ref,
                     });
                     // A second binding is reported where it is written.
-                    assoc_bindings
+                    parts
+                        .bindings
                         .entry(AssocBinding { name, mode })
                         .or_insert(ty);
                 }
             }
         }
     }
-
-    let args = complete_trait_args(db, t, t.self_param(db), &provided_explicit, lowering_cx)?;
-    Ok(TraitInstId::new(
-        db,
-        t,
-        args,
-        assoc_bindings,
-        ModeMarker::None,
-    ))
+    parts
 }
 
 /// Completes the arguments of `trait_` implemented by `self_ty` from the
 /// `explicit` ones, filling omitted trailing parameters with their defaults.
-fn complete_trait_args<'db>(
+pub(crate) fn complete_trait_args<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
     self_ty: TyId<'db>,
     explicit: &[TyId<'db>],
     lowering_cx: &LoweringContext<'db>,
+) -> Result<Vec<TyId<'db>>, TraitArgError<'db>> {
+    complete_trait_args_reporting(db, trait_, self_ty, explicit, lowering_cx, |_| {})
+}
+
+fn complete_trait_args_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    self_ty: TyId<'db>,
+    explicit: &[TyId<'db>],
+    lowering_cx: &LoweringContext<'db>,
+    report_invalid_type_arg: impl FnOnce(usize),
 ) -> Result<Vec<TyId<'db>>, TraitArgError<'db>> {
     let trait_params: &[TyId<'db>] = trait_.params(db);
     let application = || match lowering_cx.const_bodies() {
@@ -638,6 +903,10 @@ fn complete_trait_args<'db>(
         trait_
             .param_set(db)
             .complete_args(db, &[self_ty], provided, application())
+            .or_else(|mut error| match error.pending_args.take() {
+                Some(args) => Ok(args.into_vec()),
+                None => Err(error),
+            })
     };
     let non_self_completed = complete(self_ty, explicit).map_err(|error| match error.cause {
         // A surplus argument is one too many whatever it is.
@@ -650,16 +919,22 @@ fn complete_trait_args<'db>(
             .get(error.index)
             .is_some_and(|arg| !arg.is_const_ty(db) && arg.has_invalid(db)) =>
         {
+            report_invalid_type_arg(error.index);
             TraitArgError::Ignored
         }
         // A default that faults for the trait's own parameters faults at
         // its declaration, which reports it; otherwise only applying it
         // to this reference's arguments reveals the fault.
-        cause if cause.const_eval_fault().is_some() => TraitArgError::InvalidArg {
-            arg: TyId::invalid(db, cause),
-            applied_default: error.from_default
-                && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
-        },
+        cause
+            if matches!(cause, InvalidCause::PendingDependency(..))
+                || cause.const_eval_fault().is_some() =>
+        {
+            TraitArgError::InvalidArg {
+                arg: TyId::invalid(db, cause),
+                applied_default: error.from_default
+                    && complete(trait_.self_param(db), &trait_params[1..=explicit.len()]).is_ok(),
+            }
+        }
         InvalidCause::KindMismatch {
             expected: Some(expected),
             given,
@@ -810,10 +1085,20 @@ fn takes_mut_body<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, trait_m: Fun
 pub(crate) enum TraitRefLowerError<'db> {
     PathResError(PathResError<'db>),
     InvalidDomain(PathRes<'db>),
+    SelfKindMismatch {
+        expected: Kind<'db>,
+        actual: TyId<'db>,
+    },
     Cycle,
     UnsafeLocalBoundBlanketImpl,
     /// Error is expected to be reported elsewhere.
     Ignored,
+}
+
+impl TraitRefLowerError<'_> {
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self, Self::PathResError(err) if matches!(err.kind, crate::analysis::name_resolution::path_resolver::PathResErrorKind::PendingDependency(_)))
+    }
 }
 
 #[cfg(test)]
@@ -844,5 +1129,117 @@ mod tests {
         );
 
         assert_eq!(result, Err(TraitRefLowerError::Cycle));
+    }
+
+    #[test]
+    fn ill_kinded_assoc_binding_fails_trait_ref_lowering() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("assoc_binding_kind.fe"),
+            r#"
+trait Fft {
+    type Out: * -> *
+}
+trait Plain {
+    type Out
+}
+fn bad_str<T: Fft<Out = String>>() {}
+fn bad_u8<T: Fft<Out = u8>>() {}
+fn bad_const<const N: usize, T: Plain<Out = N>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["bad_str", "bad_u8", "bad_const"] {
+            let func = crate::test_db::find_func(&db, top_mod, name);
+            let owner = crate::core::hir_def::GenericParamOwner::Func(func);
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(&db, owner);
+            let (param_idx, hir_param) = owner
+                .params(&db)
+                .enumerate()
+                .find_map(|(idx, view)| match view.param {
+                    crate::core::hir_def::GenericParam::Type(tp) => Some((idx, tp)),
+                    _ => None,
+                })
+                .expect("type param");
+            let self_ty = params.param_by_original_idx(&db, param_idx).unwrap();
+            let trait_ref = hir_param
+                .bounds
+                .iter()
+                .find_map(|b| match *b {
+                    crate::core::hir_def::TypeBound::Trait(tr, _) => Some(tr),
+                    _ => None,
+                })
+                .expect("trait bound");
+            let err = lower_trait_ref(
+                &db,
+                self_ty,
+                trait_ref,
+                func.scope(),
+                PredicateListId::empty_list(&db),
+                None,
+            )
+            .expect_err("ill-kinded associated-type binding must fail trait-ref lowering");
+            assert!(
+                matches!(
+                    err,
+                    TraitRefLowerError::PathResError(PathResError {
+                        kind: PathResErrorKind::AssocArgKindMismatch { .. },
+                        ..
+                    })
+                ),
+                "{name} expected AssocArgKindMismatch, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_kind_mismatch_preserved_alongside_assoc_arg_kind_mismatch() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("self_and_assoc_kind_mismatch.fe"),
+            r#"
+trait HktFft where Self: * -> * {
+    type Out: * -> *
+}
+fn non_const_both<T: HktFft<Out = u8>>() {}
+fn const_both<T: HktFft<Out = String>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["non_const_both", "const_both"] {
+            let func = crate::test_db::find_func(&db, top_mod, name);
+            let owner = crate::core::hir_def::GenericParamOwner::Func(func);
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(&db, owner);
+            let (param_idx, hir_param) = owner
+                .params(&db)
+                .enumerate()
+                .find_map(|(idx, view)| match view.param {
+                    crate::core::hir_def::GenericParam::Type(tp) => Some((idx, tp)),
+                    _ => None,
+                })
+                .expect("type param");
+            let self_ty = params.param_by_original_idx(&db, param_idx).unwrap();
+            let trait_ref = hir_param
+                .bounds
+                .iter()
+                .find_map(|b| match *b {
+                    crate::core::hir_def::TypeBound::Trait(tr, _) => Some(tr),
+                    _ => None,
+                })
+                .expect("trait bound");
+            let err = lower_trait_ref(
+                &db,
+                self_ty,
+                trait_ref,
+                func.scope(),
+                PredicateListId::empty_list(&db),
+                None,
+            )
+            .expect_err("expected SelfKindMismatch");
+            assert!(
+                matches!(err, TraitRefLowerError::SelfKindMismatch { .. }),
+                "{name} expected SelfKindMismatch, got {err:?}"
+            );
+        }
     }
 }

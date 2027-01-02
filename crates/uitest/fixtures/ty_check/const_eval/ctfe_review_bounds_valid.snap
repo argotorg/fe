@@ -1,0 +1,6 @@
+---
+source: tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_review_bounds_valid.fe
+---
+

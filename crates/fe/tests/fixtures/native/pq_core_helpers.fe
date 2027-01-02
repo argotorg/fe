@@ -1,0 +1,137 @@
+use core::{AsBytes, Copy, PackedBytes, ScratchBuffer, WordPrefix}
+use core::abi::{ByteSource, BytesView, read_packed}
+use core::num::{div_ceil, max, min, next_multiple_of, splat}
+use core::ptr
+use std::abi::FixedBytes
+
+const FRAME: PackedBytes<20> = (0 as u8, 18 as u8, "leanSPHINCS:160-v1").as_bytes()
+
+struct PtrInput {
+    ptr: *u8,
+    len: usize,
+}
+
+impl Copy for PtrInput {}
+
+impl ByteSource for PtrInput {
+    fn size(self) -> u64 {
+        self.len.downcast_truncate()
+    }
+
+    fn word_at(self, _ byte_offset: u256) -> u256 {
+        let offset: usize = byte_offset.downcast_truncate()
+        var word: u256 = 0
+        for i in 0..32 {
+            word = word << 8
+            if offset + i < self.len {
+                let b = unsafe { *ptr::offset_bytes(self.ptr, offset + i) }
+                word = word | (b as u256)
+            }
+        }
+        word
+    }
+
+    fn byte_at(self, _ byte_offset: u256) -> u8 {
+        let offset: usize = byte_offset.downcast_truncate()
+        if offset >= self.len {
+            return 0
+        }
+        unsafe { *ptr::offset_bytes(self.ptr, offset) }
+    }
+
+    unsafe fn copy_to_memory(self, dest: *u8, src_offset: u256, len: u256) {
+        ptr::copy_raw(
+            dest,
+            src: ptr::offset_bytes(self.ptr, src_offset.downcast_truncate()),
+            len: len.downcast_truncate(),
+        )
+    }
+}
+
+pub fn main() -> i32 {
+    // 1. core::num helpers on 64-bit usize, signed, and unsigned widths.
+    let big_a: usize = 0x100000000
+    let big_b: usize = 0x200000000
+    if min(big_a, big_b) != big_a || max(big_a, big_b) != big_b {
+        return 1
+    }
+    if min(-10 as i64, 5 as i64) != -10 || max(-10 as i64, 5 as i64) != 5 {
+        return 2
+    }
+    if div_ceil(big_a + 1, 32 as usize) != 0x08000001 {
+        return 3
+    }
+    if next_multiple_of(big_a + 1, 32 as usize) != big_a + 32 {
+        return 4
+    }
+    let usize_max: usize = ~0
+    if div_ceil(usize_max, 1 as usize) != usize_max || div_ceil(usize_max, usize_max) != 1 {
+        return 5
+    }
+    if splat<u8>(0xab) != 0xabababababababababababababababababababababababababababababababab
+        || splat<u64>(0x0123456789abcdef) != 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        || splat<usize>(0x01) != 0x0000000000000001000000000000000100000000000000010000000000000001
+    {
+        return 6
+    }
+
+    // 2. PackedBytes + AsBytes + bits + WordPrefix + FixedBytes roundtrips.
+    if FRAME.len() != 20 || FRAME[0] != 0 || FRAME[1] != 18 || FRAME[2] != 0x6c {
+        return 7
+    }
+    var packed = PackedBytes<40>::zeroed()
+    packed.set_word(0, 0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20)
+    packed.set_word(1, 0x2122232425262728ffffffffffffffffffffffffffffffffffffffffffffffff)
+    if packed.word(1) != (0x2122232425262728 << 192) {
+        return 8
+    }
+    if packed.bits(offset: 0, width: 16) != 0x0102 || packed.bits(offset: 248, width: 16) != 0x2021 {
+        return 9
+    }
+    if packed.bits(offset: 312, width: 8) != 0x28 {
+        return 10
+    }
+
+    let p16 = WordPrefix<16>::from_word(0x0102030405060708090a0b0c0d0e0f10deadbeefdeadbeefdeadbeefdeadbeef)
+    if p16.to_word() != (0x0102030405060708090a0b0c0d0e0f10 << 128) {
+        return 11
+    }
+    let fb: FixedBytes<16> = FixedBytes::from_prefix(p16)
+    if fb.to_prefix() != p16 {
+        return 12
+    }
+
+    // 3. Stack-backed ScratchBuffer<CAP> (zero heap allocations) + Cursor + read_packed.
+    var scratch = unsafe { ScratchBuffer<64>::uninit() }
+    scratch.write_prefix(offset: 0, value: p16)
+    scratch.write_word(offset: 16, value: 0xaabbccddeeff00112233445566778899 << 128)
+    scratch.write_word(offset: 32, value: 0x3132333435363738 << 192)
+    scratch.write_byte(offset: 40, value: 0x99)
+    let span = scratch.head(41)
+    let input = PtrInput { ptr: span.ptr(), len: span.len() }
+    let view = BytesView::new(input, start: 0, len: 40)
+    var cur = view.cursor()
+    let got_p = cur.take<16>()
+    if got_p != p16 || cur.pos != 16 {
+        return 13
+    }
+    if cur.read_be<u32>() != 0xaabbccdd || cur.pos != 20 {
+        return 14
+    }
+    let read_back = read_packed<40>(span, 0)
+    if read_back.word(0) != (p16.to_word() | 0xaabbccddeeff00112233445566778899) {
+        return 15
+    }
+    if read_back.word(1) != (0x3132333435363738 << 192) {
+        return 16
+    }
+
+    // Zero-capacity ScratchBuffer must work without heap allocation.
+    var empty = unsafe { ScratchBuffer<0>::uninit() }
+    empty.write_word(offset: 0, value: 0x42 << 248)
+    if empty.head(0).len() != 0 {
+        return 17
+    }
+
+    0
+}

@@ -47,8 +47,8 @@ error[8-0036]: missing effect `Store` required by `slot`
 29 │     slot()
    │     ^^^^^^ `slot` requires effect `Store` to be in scope
    │
-   = require it in this function's signature with `uses (store: Store)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Store = value) { .. }`
+   = require `Store` in the enclosing `uses` clause
+   = or provide `Store` locally in a `with` block
 
 error[8-0036]: missing effect `Store` required by `slot`
    ┌─ maybe_mut_effects.fe:34:5
@@ -56,8 +56,8 @@ error[8-0036]: missing effect `Store` required by `slot`
 34 │     slot() = 1
    │     ^^^^^^ `slot` requires effect `Store` to be in scope
    │
-   = require it in this function's signature with `uses (store: mut Store)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Store = value) { .. }`
+   = require `mut Store` in the enclosing `uses` clause
+   = or provide `mut Store` locally in a `with` block
 
 error[8-0036]: missing effect `Store` required by `slot`
    ┌─ maybe_mut_effects.fe:39:5
@@ -65,8 +65,8 @@ error[8-0036]: missing effect `Store` required by `slot`
 39 │     slot()
    │     ^^^^^^ `slot` requires effect `Store` to be in scope
    │
-   = require it in this function's signature with `uses (store: mut? Store)`, so that its callers provide it
-   = or provide it to a block of this function with `with (Store = value) { .. }`
+   = require `mut? Store` in the enclosing `uses` clause
+   = or provide `mut? Store` locally in a `with` block
 
 error[8-0037]: effect `Store` must be mutable when calling `slot`
    ┌─ maybe_mut_effects.fe:19:5

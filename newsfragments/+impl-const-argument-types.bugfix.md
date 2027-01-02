@@ -1,0 +1,1 @@
+A boolean or other mistyped const generic argument written in an impl receiver, an impl trait argument or a where-bound argument is now refused with error 3-0011, as it already was in a function parameter.

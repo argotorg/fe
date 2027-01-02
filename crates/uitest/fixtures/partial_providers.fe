@@ -1,0 +1,13 @@
+trait Left { const fn left(self) -> u32 }
+trait Right { const fn right(self) -> u32 }
+impl Right for u32 { const fn right(self) -> u32 { self } }
+
+const fn total() -> u32 uses (l: Left, r: Right) {
+    l.left() + r.right()
+}
+
+const fn answer() -> u32 {
+    with (Right = 7 as u32) { total() }
+}
+
+static_assert(answer() == 10)

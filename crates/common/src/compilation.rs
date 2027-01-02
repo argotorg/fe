@@ -1,5 +1,6 @@
 use std::fmt;
 
+use salsa::Durability;
 use smol_str::SmolStr;
 
 use crate::{InputDb, layout::MemoryLayout};
@@ -13,10 +14,12 @@ pub enum Target {
     Native,
     /// WebAssembly: a 32-bit address space with native-style semantics.
     Wasm,
+    /// GPU compute target: a 32-bit address space without default `u64` support.
+    Gpu,
 }
 
 impl Target {
-    pub const ALL: [Target; 3] = [Target::Evm, Target::Native, Target::Wasm];
+    pub const ALL: [Target; 4] = [Target::Evm, Target::Native, Target::Wasm, Target::Gpu];
 
     /// The target `name` names, as in `#[cfg(target = ..)]` and `fe.toml`.
     pub fn parse(name: &str) -> Option<Self> {
@@ -29,6 +32,7 @@ impl Target {
             Target::Evm => "evm",
             Target::Native => "native",
             Target::Wasm => "wasm",
+            Target::Gpu => "gpu",
         }
     }
 
@@ -37,21 +41,21 @@ impl Target {
         match self {
             Target::Evm => 256,
             Target::Native => 64,
-            Target::Wasm => 32,
+            Target::Wasm | Target::Gpu => 32,
         }
     }
 
     /// The memory layout of a scalar of `bits` bits. EVM memory packs a
-    /// scalar into its bytes. On native and WebAssembly targets a scalar takes
-    /// the integer type that holds it, as a Sonatina object field does: 1, 2,
-    /// 4, 8, 16 or 32 bytes, aligned to its size up to 16.
+    /// scalar into its bytes. On native, WebAssembly, and GPU targets a scalar
+    /// takes the integer type that holds it, as a Sonatina object field does:
+    /// 1, 2, 4, 8, 16 or 32 bytes, aligned to its size up to 16.
     pub fn scalar_memory_layout(self, bits: u16) -> MemoryLayout {
         match self {
             Target::Evm => MemoryLayout {
                 size: u64::from(bits.div_ceil(8)),
                 align: 1,
             },
-            Target::Native | Target::Wasm => {
+            Target::Native | Target::Wasm | Target::Gpu => {
                 let size = (u64::from(bits).max(8).next_power_of_two() / 8).min(32);
                 MemoryLayout {
                     size,
@@ -209,6 +213,9 @@ impl fmt::Display for Platform {
     }
 }
 
+/// The settings of a compilation. They rarely change, so they have medium
+/// durability: a query over the builtins that reads them stays verified
+/// without walking its dependencies when the user's files change.
 #[salsa::input]
 #[derive(Debug)]
 pub struct CompilationSettings {
@@ -224,6 +231,8 @@ pub struct CompilationSettings {
 #[salsa::tracked]
 impl CompilationSettings {
     pub fn default(db: &dyn InputDb) -> Self {
-        Self::new(db, SmolStr::new("dev"), Target::Evm, None)
+        Self::builder(SmolStr::new("dev"), Target::Evm, None)
+            .durability(Durability::MEDIUM)
+            .new(db)
     }
 }

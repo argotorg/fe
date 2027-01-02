@@ -1,0 +1,8 @@
+trait Driver {
+    type Item
+}
+struct Family<P: * -> Constraint> {}
+trait Holder {
+    type Driver: Driver
+    fn f(_ x: Family<trait Driver<Item = u8>>)
+}

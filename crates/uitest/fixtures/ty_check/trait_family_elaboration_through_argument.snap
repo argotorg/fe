@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_elaboration_through_argument.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_elaboration_through_argument.fe:23:5
+   │
+19 │ fn call_missing<U: Marker>() -> u256 {
+   │                    ------ required by this bound on `call_missing`
+   ·
+23 │     call_missing<T>()
+   │     ^^^^^^^^^^^^^^^ `T` doesn't implement `Marker`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_elaboration_through_argument.fe:26:5
+   │
+19 │ fn call_missing<U: Marker>() -> u256 {
+   │                    ------ required by this bound on `call_missing`
+   ·
+26 │     call_missing<T>()
+   │     ^^^^^^^^^^^^^^^ `T` doesn't implement `Marker`

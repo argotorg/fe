@@ -1,0 +1,156 @@
+// Non-plain const parameter types that are generic nominals, generic aliases,
+// aliases to generic/non-path/cyclic/unresolved types, contracts, non-path
+// types, type-domain shadows, unresolved paths, or primitive parent segments
+// are uniformly refused with 3-0098 (never 16-0010, panic, or silent bypass).
+trait K {
+    const V: usize
+}
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+
+mod m {
+    pub enum Mode {
+        A,
+        B,
+    }
+}
+
+enum Mode {
+    A,
+    B,
+}
+
+contract SomeContract {}
+
+enum GMode<T> {
+    A,
+    B,
+}
+enum GModeDef<T = u8> {
+    A,
+    B,
+}
+enum GModeConstDef<const M: usize = { <One as K>::V }> {
+    A,
+    B,
+}
+enum GModeCyc<T = <One as TrGModeCyc<1>>::A> {
+    A,
+    B,
+}
+
+struct Wrap<T> {
+    x: T,
+}
+struct WrapDef<T = u8> {}
+struct WrapCyc<T = <One as TrWrapCyc<1>>::A> {}
+
+type AliasGenericEnum = GMode<u8>
+type AliasGenericEnumCyc = GMode<<One as TrAliasEnumCyc<1>>::A>
+type Id<T> = T
+type IdDef<T = u8> = T
+type IdCyc<T = <One as TrIdCyc<1>>::A> = T
+type IdCycChained = IdCyc
+type CycAlias = CycAlias
+type UnresolvedAlias = NoSuchType
+type TupleAlias = (u8, u8)
+type TAlias = u8
+
+const VAL_CONST: usize = 1
+
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+struct Fam<P: * -> Constraint> {}
+
+// Generic primitive, contract, and generic nominal types (with args or defaults).
+trait WithStringArg<const N: String<4>> {}
+trait WithContract<const N: SomeContract> {}
+trait WithGModeArg<const N: GMode<u8>> {}
+trait WithGModeDef<const N: GModeDef = GModeDef::A> {}
+trait WithGModeConstDef<const N: GModeConstDef = GModeConstDef::A> {}
+trait TrGModeCyc<const N: GModeCyc = 1> {
+    type A
+}
+trait WithWrapArg<const N: Wrap<u8>> {}
+trait WithWrapDef<const N: WrapDef> {}
+trait TrWrapCyc<const N: WrapCyc = 1> {
+    type A
+}
+
+// Non-plain type aliases (generic, to generic enum, cyclic, unresolved, tuple).
+trait WithAliasGenEnum<const N: AliasGenericEnum> {}
+trait TrAliasEnumCyc<const N: AliasGenericEnumCyc = 1> {
+    type A
+}
+trait WithIdArg<const N: Id<u8>> {}
+trait WithIdDef<const N: IdDef = 1> {}
+trait TrIdCyc<const N: IdCyc = 1> {
+    type A
+}
+trait TrIdCycChained<const N: IdCycChained = 1> {
+    type A
+}
+trait WithCycAlias<const N: CycAlias> {}
+trait WithUnresolvedAlias<const N: UnresolvedAlias> {}
+trait WithTupleAlias<const N: TupleAlias> {}
+
+// Non-path types.
+trait WithArray<const N: [u8; 4]> {}
+trait WithParamArray<const M: usize, const N: [u8; M]> {}
+trait WithTuple<const N: (u8, u8)> {}
+trait WithUnit<const N: ()> {}
+trait WithNever<const N: !> {}
+trait WithMode<const N: own u8> {}
+trait WithFamilyTy<const N: trait K> {}
+
+// Type-domain shadowing, unresolved paths, value-only name, Self, generic/prim parent segments.
+trait ShadowTypeParam<TAlias, const N: TAlias> {}
+trait ShadowConstParam<const Mode: usize, const N: Mode> {}
+trait ShadowPrimParam<u8, const N: u8> {}
+trait ShadowModByAssoc<const N: m::Mode> {
+    type m
+}
+trait WithUnresolved<const N: NoSuchName> {}
+trait WithValueConst<const N: VAL_CONST> {}
+trait WithSelfTy<const N: Self> {}
+trait WithGenericParent<const N: m<u8>::Mode> {}
+trait WithPrimParent<const N: u8::Mode> {}
+
+fn check_all() {
+    require<Fam<trait WithStringArg<1>>>()
+    require<Fam<trait WithContract<1>>>()
+    require<Fam<trait WithGModeArg<1>>>()
+    require<Fam<trait WithGModeDef>>()
+    require<Fam<trait WithGModeConstDef>>()
+    require<Fam<trait TrGModeCyc<1>>>()
+    require<Fam<trait WithWrapArg<1>>>()
+    require<Fam<trait WithWrapDef<1>>>()
+    require<Fam<trait TrWrapCyc<1>>>()
+    require<Fam<trait WithAliasGenEnum<GMode::A>>>()
+    require<Fam<trait TrAliasEnumCyc<1>>>()
+    require<Fam<trait WithIdArg<1>>>()
+    require<Fam<trait WithIdDef<1>>>()
+    require<Fam<trait TrIdCyc<1>>>()
+    require<Fam<trait TrIdCycChained<1>>>()
+    require<Fam<trait WithCycAlias<1>>>()
+    require<Fam<trait WithUnresolvedAlias<1>>>()
+    require<Fam<trait WithTupleAlias<1>>>()
+    require<Fam<trait WithArray<1>>>()
+    require<Fam<trait WithParamArray<4, 1>>>()
+    require<Fam<trait WithTuple<1>>>()
+    require<Fam<trait WithUnit<1>>>()
+    require<Fam<trait WithNever<1>>>()
+    require<Fam<trait WithMode<1>>>()
+    require<Fam<trait WithFamilyTy<1>>>()
+    require<Fam<trait ShadowTypeParam<u8, 1>>>()
+    require<Fam<trait ShadowConstParam<1, 1>>>()
+    require<Fam<trait ShadowPrimParam<u8, 1>>>()
+    require<Fam<trait ShadowModByAssoc<1>>>()
+    require<Fam<trait WithUnresolved<1>>>()
+    require<Fam<trait WithValueConst<1>>>()
+    require<Fam<trait WithSelfTy<1>>>()
+    require<Fam<trait WithGenericParent<1>>>()
+    require<Fam<trait WithPrimParent<1>>>()
+}

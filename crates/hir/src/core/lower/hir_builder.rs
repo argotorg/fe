@@ -138,18 +138,6 @@ where
         HirOrigin::desugared(self.desugared.clone())
     }
 
-    pub(super) fn with_desugared<O2>(&mut self, desugared: O2) -> HirBuilder<'_, 'db, O2>
-    where
-        O2: Clone + Into<DesugaredOrigin>,
-    {
-        HirBuilder {
-            ctxt: self.ctxt,
-            roots: self.roots,
-            desugared,
-            reserved: self.reserved.clone(),
-        }
-    }
-
     pub(super) fn empty_attrs(&self) -> AttrListId<'db> {
         AttrListId::new(self.db(), vec![])
     }
@@ -159,6 +147,7 @@ where
         AttrListId::new(
             db,
             vec![Attr::Normal(NormalAttr {
+                source_idx: None,
                 path: Partial::Present(PathId::from_ident(db, self.ident("inline"))),
                 value: None,
                 has_value: false,
@@ -168,12 +157,13 @@ where
                     value: None,
                     has_value: false,
                 }],
+                is_unsafe: false,
             })],
         )
     }
 
     pub(super) fn empty_generic_params(&self) -> GenericParamListId<'db> {
-        GenericParamListId::new(self.db(), vec![])
+        GenericParamListId::new(self.db(), vec![], vec![])
     }
 
     pub(super) fn empty_where_clause(&self) -> WhereClauseId<'db> {
@@ -249,6 +239,7 @@ where
                     })
                 })
                 .collect::<Vec<_>>(),
+            vec![],
         );
         (list, idents.map(|(ident, _)| self.ty_ident(ident)))
     }
@@ -356,7 +347,19 @@ where
         vis: Visibility,
         origin: HirOrigin<ast::Mod>,
     ) -> Mod<'db> {
-        let mod_ = Mod::new(self.db(), id, name, attributes, vis, self.top_mod(), origin);
+        let mod_ = Mod::new(
+            self.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            None,
+            None,
+            None,
+            false,
+            self.top_mod(),
+            origin,
+        );
         self.ctxt.leave_item_scope(mod_)
     }
 
@@ -451,7 +454,12 @@ where
             types,
             consts,
             vec![],
-            false,
+            crate::hir_def::ImplTraitFlags {
+                callable_output_conflicts: false,
+                is_unsafe: false,
+                derive_provider: None,
+                is_pending_generated: false,
+            },
             self.top_mod(),
             origin,
         )
@@ -553,7 +561,7 @@ where
                     Partial::Present(spec.params),
                     effects,
                     spec.ret_ty,
-                    spec.modifiers,
+                    (spec.modifiers, None, None),
                     Some(body),
                     this.top_mod(),
                     this.origin(),

@@ -12,8 +12,10 @@ use fe_hir::{
             identity_semantic_instance_key, reify_runtime_const_for_ty,
         },
         ty::{
+            const_ty::ConstTyData,
             diagnostics::{BodyDiag, FuncBodyDiag, TyDiagCollection, TyLowerDiag},
             ty_check::{BodyOwner, check_func_body},
+            ty_def::TyData,
         },
     },
     hir_def::{ItemKind, Partial},
@@ -891,6 +893,10 @@ fn owner_name(db: &HirAnalysisTestDb, owner: BodyOwner<'_>) -> String {
             Partial::Present(name) => name.data(db).to_string(),
             Partial::Absent => "<const>".to_string(),
         },
+        BodyOwner::ModGenerate { mod_, .. } => match mod_.name(db) {
+            Partial::Present(name) => format!("mod {}", name.data(db)),
+            Partial::Absent => "<mod generator>".to_string(),
+        },
         BodyOwner::AnonConstBody { .. } => "<anon const>".to_string(),
         BodyOwner::Closure { .. } => "<closure>".to_string(),
         BodyOwner::ContractInit { contract } => match contract.name(db) {
@@ -906,6 +912,54 @@ fn owner_name(db: &HirAnalysisTestDb, owner: BodyOwner<'_>) -> String {
             Partial::Absent => format!("<contract>::recv[{recv_idx}][{arm_idx}]"),
         },
     }
+}
+
+/// A recv arm returns its message variant's `Return` type as the variant's
+/// impl defines it, checked: a constant argument, such as the capacity of
+/// `String<7>`, is evaluated.
+#[test]
+fn recv_arm_return_type_has_evaluated_constants() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "recv_return_const.fe".into(),
+        r#"
+msg LabelMsg {
+    #[selector = 1]
+    Label -> String<7>,
+}
+
+pub contract LabelBox {
+    recv LabelMsg {
+        Label -> String<7> { "deposit" }
+    }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let arm = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(
+            &db,
+            BodyOwner::ContractRecvArm {
+                contract: top_mod.all_contracts(&db)[0],
+                recv_idx: 0,
+                arm_idx: 0,
+            },
+        ),
+    );
+    let result = arm.normalized_result_ty(&db);
+    let (_, args) = result.decompose_ty_app(&db);
+    let [capacity] = args else {
+        panic!("expected `String<7>`, got `{}`", result.pretty_print(&db));
+    };
+    assert!(
+        matches!(
+            capacity.data(&db),
+            TyData::ConstTy(capacity) if matches!(capacity.data(&db), ConstTyData::Value(_))
+        ),
+        "the capacity of the arm's `{}` is not evaluated",
+        result.pretty_print(&db)
+    );
 }
 
 #[test]
@@ -1160,7 +1214,10 @@ fn signed_mul_no_overflow_i8_neg_neg() {
 
 fn sem_const_has_type_level_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) -> bool {
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => false,
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Scalar { .. } => false,
         SemConstValue::Description(..) => true,
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems
             .iter()
@@ -1175,7 +1232,10 @@ fn sem_const_has_type_level_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) 
 
 fn sem_const_has_abstract_scalar_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) -> bool {
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Description(..) => false,
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Description(..) => false,
         SemConstValue::Scalar { ty, .. } => ty.pretty_print(db) == "{integer}",
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems
             .iter()
@@ -1702,4 +1762,254 @@ const fn answer() -> u32 {
         panic!("expected scalar");
     };
     assert_eq!(value.to_usize(), Some(5));
+}
+
+#[test]
+fn semantic_ctfe_int_match_extracts_symbolic_select_equivalently() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "semantic_ctfe_int_match.fe".into(),
+        r#"
+const fn from_match1<const N: usize>() -> usize {
+    match N {
+        0 => 1,
+        _ => 2,
+    }
+}
+
+const fn from_if1<const N: usize>() -> usize {
+    if N == 0 { 1 } else { 2 }
+}
+
+const fn from_match2<const N: usize>() -> usize {
+    match N {
+        0 => 1,
+        1 => 2,
+        _ => 3,
+    }
+}
+
+const fn from_if2<const N: usize>() -> usize {
+    if N == 0 {
+        1
+    } else if N == 1 {
+        2
+    } else {
+        3
+    }
+}
+
+fn unify1<const N: usize>(x: [u8; from_match1<N>()]) -> [u8; from_if1<N>()] {
+    x
+}
+
+fn unify2<const N: usize>(x: [u8; from_match2<N>()]) -> [u8; from_if2<N>()] {
+    x
+}
+
+const fn check_concrete() -> usize {
+    from_match2<0>() * 100 + from_match2<1>() * 10 + from_match2<9>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+    let func = find_func(&db, top_mod, "check_concrete");
+    let value = match eval_body_owner_const(
+        &db,
+        BodyOwner::Func(func, None),
+        GenericSubst::for_owner(&db, func.into(), Vec::new()),
+    ) {
+        EvalOutcome::Ready(value) => value,
+        outcome => panic!("{outcome:?}"),
+    };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("expected scalar");
+    };
+    assert_eq!(value.to_usize(), Some(123));
+}
+
+#[test]
+fn optional_fold_preserves_unmarked_runtime_call_while_const_context_evaluates_it() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_unmarked.fe".into(),
+        r#"
+fn bump(_ x: u256) -> u256 {
+    x + 1
+}
+
+const CTFE_VAL: u256 = bump(1)
+
+fn runtime_caller() -> u256 {
+    bump(1)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "unmarked runtime call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+
+    let ctfe_const = top_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .find(|c| matches!(c.name(&db), Partial::Present(name) if name.data(&db) == "CTFE_VAL"))
+        .expect("expected CTFE_VAL const");
+    let owner = BodyOwner::Const(ctfe_const);
+    let value =
+        match eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{outcome:?}"),
+        };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("expected scalar");
+    };
+    assert_eq!(value.to_usize(), Some(2));
+}
+
+#[test]
+fn optional_fold_preserves_const_fn_call_with_mut_effect() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_mut_effect.fe".into(),
+        r#"
+struct Counter {
+    value: u256,
+}
+
+const fn inc() uses (c: mut Counter) {
+    c.value += 1
+}
+
+fn runtime_caller() -> u256 {
+    var c = Counter { value: 1 }
+    with (Counter = mut c) {
+        inc()
+    }
+    c.value
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "mutating const fn call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+}
+
+#[test]
+fn const_ref_uses_own_step_budget_and_charges_caller_one_step() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_ref_step_budget.fe".into(),
+        r#"
+fn spin(_ n: u256) -> u256 {
+    var i: u256 = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+const HEAVY: u256 = spin(30000)
+const TWICE: u256 = HEAVY + spin(30000)
+const THRICE: u256 = HEAVY + HEAVY + HEAVY
+const HEAVY_A: u256 = spin(30000)
+const HEAVY_B: u256 = spin(30000)
+const BOTH_HEAVY: u256 = HEAVY_A + HEAVY_B + spin(30000)
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    for (name, expected) in [
+        ("HEAVY", 30_000usize),
+        ("TWICE", 60_000),
+        ("THRICE", 90_000),
+        ("BOTH_HEAVY", 90_000),
+    ] {
+        let const_def = top_mod
+            .all_items(&db)
+            .iter()
+            .copied()
+            .filter_map(|item| match item {
+                ItemKind::Const(const_) => Some(const_),
+                _ => None,
+            })
+            .find(|item| {
+                matches!(
+                    item.name(&db),
+                    Partial::Present(ident) if ident.data(&db) == name
+                )
+            })
+            .expect("const item should exist");
+        let owner = BodyOwner::Const(const_def);
+        let value = match eval_body_owner_const(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, vec![]),
+        ) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{name} failed: {outcome:?}"),
+        };
+        let SemConstValue::Scalar {
+            value: SemConstScalar::Int { value },
+            ..
+        } = value.value(&db)
+        else {
+            panic!("expected scalar for {name}");
+        };
+        assert_eq!(value.to_usize(), Some(expected), "{name} value mismatch");
+    }
 }

@@ -1,0 +1,83 @@
+trait Has {
+    type Item
+}
+
+struct Tag {}
+impl Has for Tag {
+    type Item = Type
+}
+
+struct Cell<T: Has> {
+    item: T::Item,
+}
+
+struct Y {}
+impl Has for Y {
+    type Item = Cell<Tag>
+}
+
+struct Data {
+    direct: Cell<Tag>,
+    nested: Cell<Y>,
+}
+
+struct Generic<T: Has<Item = Type>> {
+    value: Cell<T>,
+}
+
+fn reflect() -> Type { Cell<Tag> }
+fn nested() -> Type { Cell<Y> }
+
+trait Allowed {}
+type Checked<U: Allowed> = (U, bool)
+fn checked(_ t: Type) -> Type { Checked<t> }
+fn bad<T>(_ x: own checked(T)) {}
+
+extern {
+    fn host() -> usize
+}
+
+fn taken<const N: usize>() -> usize {
+    if true { unsafe { host() } } else { N }
+}
+
+fn rejected<const N: usize>(_ x: [u8; taken<N>()]) {}
+
+fn uncertain<const N: usize, const B: bool>() -> usize {
+    if B { unsafe { host() } } else { N }
+}
+
+fn conditional<const N: usize, const B: bool>(_ x: [u8; uncertain<N, B>()]) {}
+
+fn generic<T: Has<Item = Type>>() -> Type { Cell<T> }
+
+struct Wrap<T> {
+    value: T,
+}
+
+struct Recursive<T> {
+    next: Recursive<Wrap<T>>,
+}
+
+struct Next<T> {}
+impl<T: Has> Has for Next<T> {
+    type Item = Cell<T>
+}
+
+type N1 = Next<Tag>
+type Eight<T> = Next<Next<Next<Next<Next<Next<Next<Next<T>>>>>>>>
+type N64 = Eight<Eight<Eight<Eight<Eight<Eight<Eight<Eight<Tag>>>>>>>>
+
+// Exact recursion revisits the same type without exhausting the scan.
+struct List<T> { next: *[List<T>; 0] }
+
+struct Pair<A: Has, B> {
+    first: A::Item,
+    second: B,
+}
+
+fn reflect_partial() -> Type<* -> *> { Pair<Tag> }
+
+// Reflect the tuple as one type so both paths share the same scan.
+type SharedTree = (Cell<N64>, Cell<N1>)
+fn reflect_alias() -> Type { SharedTree }

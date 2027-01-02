@@ -1,0 +1,206 @@
+// An associated type defined by itself, such as `Out = (Out, u8)`, names no
+// type: the definition is reported, and its uses report nothing more.
+trait A {
+    type Out
+}
+
+trait B {
+    type Out
+}
+
+fn weigh<X>(_ x: own X) -> u8 {
+    0
+}
+
+fn by_where_clause<T>(_ v: own <T as A>::Out) -> u8
+where
+    T: A<Out = (<T as A>::Out, u8)>,
+{
+    weigh(v)
+}
+
+fn by_param_bound<T: A<Out = [<T as A>::Out; 2]>>(_ v: own <T as A>::Out) -> u8 {
+    weigh(v)
+}
+
+fn by_two_bounds<T>(_ a: own <T as A>::Out, _ b: own <T as B>::Out) -> u8
+where
+    T: A<Out = (<T as B>::Out, u8)>,
+    T: B<Out = (<T as A>::Out, u8)>,
+{
+    weigh(a) + weigh(b)
+}
+
+struct S {}
+
+impl A for S {
+    type Out = (<S as A>::Out, u8)
+}
+
+fn by_impl(_ v: own <S as A>::Out) -> u8 {
+    weigh(v)
+}
+
+struct W<T> {}
+
+impl<T> B for W<T> {
+    type Out = Option<<W<T> as B>::Out>
+}
+
+fn by_generic_impl<T>(_ v: own <W<T> as B>::Out) -> u8 {
+    by_generic_impl_again<T>(v)
+}
+
+fn by_generic_impl_again<T>(_ v: own <W<T> as B>::Out) -> u8 {
+    0
+}
+
+// Two associated types bound to each other are one type, whatever it is.
+fn equal<T>(_ a: own <T as A>::Out, _ b: own <T as B>::Out) -> u8
+where
+    T: A<Out = <T as B>::Out>,
+    T: B<Out = <T as A>::Out>,
+{
+    weigh(a) + weigh(b)
+}
+
+// An associated type may be bound to a type that names another one.
+fn through_another<T>(_ a: own <T as A>::Out) -> u8
+where
+    T: A<Out = (<T as B>::Out, u8)>,
+    T: B<Out = u8>,
+{
+    weigh(a)
+}
+
+// A use of both of two types that define each other reports nothing more.
+fn pair_of_two<T>(_ a: own <T as A>::Out, _ b: own <T as B>::Out) -> u8
+where
+    T: A<Out = (<T as B>::Out, u8)>,
+    T: B<Out = (<T as A>::Out, u8)>,
+{
+    let pair: (<T as A>::Out, <T as B>::Out) = (a, b)
+    weigh(pair)
+}
+
+trait Defaulted {
+    type Out = (<Self as Defaulted>::Out, u8)
+}
+
+struct TakesDefault {}
+
+impl Defaulted for TakesDefault {}
+
+fn by_default(_ v: own <TakesDefault as Defaulted>::Out) -> u8 {
+    weigh(v)
+}
+
+trait BySuperTrait: A<Out = (<Self as A>::Out, u8)> {}
+
+fn by_super_trait<T: BySuperTrait>(_ v: own <T as A>::Out) -> u8 {
+    weigh(v)
+}
+
+trait ByAssocBound {
+    type Inner: A<Out = (<Self::Inner as A>::Out, u8)>
+}
+
+trait Driver {
+    shape Step
+}
+
+struct Stepped {}
+
+impl Driver for Stepped {
+    shape Step = (own u8, <Stepped as Driver>::Step)
+}
+
+// An impl may name its associated type through a bound that says it equals
+// another type's.
+struct Through<T> {}
+
+impl<T> A for Through<T>
+where
+    T: B<Out = <Through<T> as A>::Out>,
+{
+    type Out = <T as B>::Out
+}
+
+struct Plain {}
+
+impl B for Plain {
+    type Out = u8
+}
+
+fn through(_ v: <Through<Plain> as A>::Out) -> u8 {
+    v
+}
+
+trait Over<X> {
+    type Out
+}
+
+fn take_over<T>(_ p: own (<T as Over<<T as B>::Out>>::Out, <T as B>::Out)) -> u8
+where
+    T: Over<<T as B>::Out>,
+    T: B,
+{
+    0
+}
+
+// One of two types that define each other is an argument of the other.
+fn through_argument<T>(p: own (<T as Over<<T as B>::Out>>::Out, <T as B>::Out)) -> u8
+where
+    T: Over<<T as B>::Out, Out = (<T as B>::Out, u8)>,
+    T: B<Out = (<T as Over<<T as B>::Out>>::Out, u16)>,
+{
+    take_over<T>(p)
+}
+
+struct Ignoring {}
+
+impl<X> Over<X> for Ignoring {
+    type Out = u8
+}
+
+// A type that ignores a self-defined argument is the type it is.
+impl A for Ignoring {
+    type Out = (<Ignoring as A>::Out, <Ignoring as Over<<Ignoring as A>::Out>>::Out)
+}
+
+fn take_ignoring(_ p: own (<Ignoring as A>::Out, u8)) -> u8 {
+    0
+}
+
+fn beside_ignored(
+    p: own (<Ignoring as A>::Out, <Ignoring as Over<<Ignoring as A>::Out>>::Out),
+) -> u8 {
+    take_ignoring(p)
+}
+
+trait Id {
+    type Out
+}
+
+impl<T> Id for T {
+    type Out = T
+}
+
+struct ThroughId<T> {}
+
+// The definition names itself through a type that is the impl's own.
+impl<T> A for ThroughId<T> {
+    type Out = (<ThroughId<<T as Id>::Out> as A>::Out, u8)
+}
+
+fn through_id<T>(_ v: own <ThroughId<T> as A>::Out) -> u8 {
+    weigh(v)
+}
+
+fn through_bound<T>(_ v: own <T as A>::Out) -> u8
+where
+    T: Id<Out = T>,
+    T: A<Out = (<<T as Id>::Out as A>::Out, u8)>,
+{
+    weigh(v)
+}

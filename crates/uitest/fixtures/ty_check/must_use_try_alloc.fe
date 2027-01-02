@@ -1,0 +1,27 @@
+use core::{HashMap, MemBuffer, MemVec}
+
+fn discard_results() {
+    var vec = MemVec<u64>::new()
+    vec.try_reserve(4)
+    vec.try_resize(2)
+
+    var buf = MemBuffer::empty()
+    buf.try_reserve(16)
+    buf.try_resize(8)
+
+    var map = HashMap<u64, u64>::new()
+    map.try_reserve(4)
+}
+
+fn consumed_results() {
+    var vec = MemVec<u64>::new()
+    let _ = vec.try_reserve(4)
+    let _ = vec.try_resize(2)
+
+    var buf = MemBuffer::empty()
+    let _ = buf.try_reserve(16)
+    let _ = buf.try_resize(8)
+
+    var map = HashMap<u64, u64>::new()
+    let _ = map.try_reserve(4)
+}

@@ -1,0 +1,62 @@
+enum Color {
+    Red,
+    Blue,
+}
+
+struct Fixed<const N: usize> {}
+struct BoolBox<const B: bool> {}
+struct ColorBox<const C: Color> {}
+struct Wrap<T> {}
+struct Hk<P: * -> *> {}
+struct Apply<P: * -> *> {
+    x: P<u8>,
+}
+struct ApplyConst<P: * -> *> {
+    x: P<4>,
+}
+struct Higher<H: (* -> *) -> *> {
+    x: H<String>,
+}
+
+type T1 = Hk<String>
+type T2 = Hk<Fixed>
+type T3 = Hk<BoolBox>
+type T4 = Hk<ColorBox>
+
+type BadStr = Apply<String>
+type BadFix = Apply<Fixed>
+
+fn use_str(_ a: own Apply<String>) {}
+fn use_fix(_ a: own Apply<Fixed>) {}
+
+trait Unimplemented {}
+fn require<X: Unimplemented>(_ x: own X) {}
+
+fn make_bad<P: * -> *>() -> Wrap<P<u8>> {
+    Wrap {}
+}
+
+fn call_make_bad() {
+    require(make_bad<String>())
+}
+
+trait HktMethod {
+    fn m<P: * -> *>(_ x: Wrap<P<u8>>)
+}
+
+struct S {}
+impl HktMethod for S {
+    fn m<P: * -> *>(_ x: Wrap<P<u8>>) {}
+}
+
+fn call_method(x: Wrap<String<4>>) {
+    S::m<String>(x)
+}
+
+fn black_hole(a: Apply<String>) -> bool {
+    a.x.totally_nonexistent_method(1, 2, 3)
+}
+
+fn field_bypass(a: Apply<String>) {
+    require(a.x)
+}

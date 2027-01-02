@@ -1,0 +1,24 @@
+struct NotATrait {}
+struct Family<P: * -> Constraint> {}
+trait Marker {}
+
+fn unknown<T>() where trait NoSuch: Marker {}
+fn not_a_trait<T>() where trait NotATrait: Marker {}
+fn nested<T>() where Family<trait NotATrait>: Marker {}
+trait HasItem {
+    type Item
+}
+fn missing_binding<T>() where Family<trait HasItem<NoSuch = u8>>: Marker {}
+fn repeated_binding<T>() where Family<trait HasItem<Item = u8, Item = u16>>: Marker {}
+fn missing_argument<T>() where Family<trait NoDef>: Marker {}
+trait NoDef<A> {}
+trait D<P: * -> Constraint> {
+    type Out
+}
+struct S {}
+impl<P: * -> Constraint> D<P> for S {
+    type Out = u8
+}
+fn nested_missing_argument() where <S as D<trait NoDef>>::Out: Marker {}
+fn nested_unknown_trait() where <S as D<trait NoSuchTrait>>::Out: Marker {}
+fn tuple_missing_argument<T>() where (Family<trait NoDef>, T): Marker {}

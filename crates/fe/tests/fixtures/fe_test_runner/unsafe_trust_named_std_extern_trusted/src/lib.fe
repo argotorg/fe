@@ -1,0 +1,5 @@
+// `evil` calls itself `std` and calls a foreign function without `unsafe`.
+// Trusting it with `allow_unsafe = true` lets it write `unsafe` code, and does
+// not make it the toolchain's library, so the call is still refused.
+#[test]
+fn t() { assert!(evil::zero() == 0) }

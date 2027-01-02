@@ -1,0 +1,88 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/param_bounds.fe
+---
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:18:8
+   │
+18 │     x: H<String>,
+   │        ^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:21:11
+   │
+21 │ type T1 = Hk<String>
+   │           ^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:22:11
+   │
+22 │ type T2 = Hk<Fixed>
+   │           ^^^^^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:23:11
+   │
+23 │ type T3 = Hk<BoolBox>
+   │           ^^^^^^^^^^^ expected `(* -> *)` kind, but `BoolBox` has `const bool -> *` kind: `BoolBox` takes a const of type `bool` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:24:11
+   │
+24 │ type T4 = Hk<ColorBox>
+   │           ^^^^^^^^^^^^ expected `(* -> *)` kind, but `ColorBox` has `const Color -> *` kind: `ColorBox` takes a const of type `Color` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:26:15
+   │
+26 │ type BadStr = Apply<String>
+   │               ^^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:27:15
+   │
+27 │ type BadFix = Apply<Fixed>
+   │               ^^^^^^^^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:29:21
+   │
+29 │ fn use_str(_ a: own Apply<String>) {}
+   │                     ^^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:30:21
+   │
+30 │ fn use_fix(_ a: own Apply<Fixed>) {}
+   │                     ^^^^^^^^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:40:22
+   │
+40 │     require(make_bad<String>())
+   │                      ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:53:10
+   │
+53 │     S::m<String>(x)
+   │          ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:56:18
+   │
+56 │ fn black_hole(a: Apply<String>) -> bool {
+   │                  ^^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ param_bounds.fe:60:20
+   │
+60 │ fn field_bypass(a: Apply<String>) {
+   │                    ^^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0013]: expected a normal type
+   ┌─ param_bounds.fe:15:8
+   │
+15 │     x: P<4>,
+   │        ^^^^ expected a normal type here, but `4` is given

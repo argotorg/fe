@@ -1,0 +1,96 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_fault_arguments_check_types.fe
+---
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:14:43
+   │
+14 │ type Unknown = Fam<trait HasItem<NoSuch = UnknownType>>
+   │                                           ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:15:53
+   │
+15 │ type Repeated = Fam<trait HasItem<Item = u8, Item = UnknownType>>
+   │                                                     ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:16:51
+   │
+16 │ type MaybeMutArgument = Fam<trait TakeShape<(mut? UnknownType,)>>
+   │                                                   ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:17:49
+   │
+17 │ type ModeOnItem = Fam<trait HasItem<Item<ref> = UnknownType>>
+   │                                                 ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:18:52
+   │
+18 │ type ShapeWithoutMode = Fam<trait HasShape<Step = (UnknownType,)>>
+   │                                                    ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:19:61
+   │
+19 │ type MaybeMutBinding = Fam<trait HasShape<Step<ref> = (mut? UnknownType,)>>
+   │                                                             ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0002]: `UnknownType` is not found
+   ┌─ trait_family_fault_arguments_check_types.fe:24:58
+   │
+24 │ type UnknownAtModeName = Fam<trait HasItem<NoSuch<ref> = UnknownType>>
+   │                                                          ^^^^^^^^^^^ `UnknownType` is not found
+
+error[3-0083]: a mode argument names an associated shape's mode
+   ┌─ trait_family_fault_arguments_check_types.fe:17:41
+   │
+17 │ type ModeOnItem = Fam<trait HasItem<Item<ref> = UnknownType>>
+   │                                         ^^^^^ only an associated shape takes `ref` or `mut`, as in `D::Step<ref>`
+
+error[3-0084]: an associated shape needs a mode here
+   ┌─ trait_family_fault_arguments_check_types.fe:18:44
+   │
+18 │ type ShapeWithoutMode = Fam<trait HasShape<Step = (UnknownType,)>>
+   │                                            ^^^^ write `<ref>` or `<mut>` after it, as in `D::Step<ref>`; only a `mut?` item's own signature names one without
+
+error[3-0085]: `mut?` in a shape argument
+   ┌─ trait_family_fault_arguments_check_types.fe:16:46
+   │
+16 │ type MaybeMutArgument = Fam<trait TakeShape<(mut? UnknownType,)>>
+   │                                              ^^^^^^^^^^^^^^^^ a shape's modes are concrete: write `ref` or `mut`
+
+error[3-0085]: `mut?` in a shape argument
+   ┌─ trait_family_fault_arguments_check_types.fe:19:56
+   │
+19 │ type MaybeMutBinding = Fam<trait HasShape<Step<ref> = (mut? UnknownType,)>>
+   │                                                        ^^^^^^^^^^^^^^^^ a shape's modes are concrete: write `ref` or `mut`
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_fault_arguments_check_types.fe:15:46
+   │
+15 │ type Repeated = Fam<trait HasItem<Item = u8, Item = UnknownType>>
+   │                                   ----       ^^^^ `Item` is bound again here
+   │                                   │
+   │                                   `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_fault_arguments_check_types.fe:14:34
+   │
+14 │ type Unknown = Fam<trait HasItem<NoSuch = UnknownType>>
+   │                                  ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[3-0097]: `HasItem` has no associated shape `NoSuch`
+   ┌─ trait_family_fault_arguments_check_types.fe:23:40
+   │
+23 │ type UnknownAtMode = Fam<trait HasItem<NoSuch<ref> = ref u8>>
+   │                                        ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[3-0097]: `HasItem` has no associated shape `NoSuch`
+   ┌─ trait_family_fault_arguments_check_types.fe:24:44
+   │
+24 │ type UnknownAtModeName = Fam<trait HasItem<NoSuch<ref> = UnknownType>>
+   │                                            ^^^^^^ `NoSuch` is not declared by `HasItem`

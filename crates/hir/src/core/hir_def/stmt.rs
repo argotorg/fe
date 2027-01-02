@@ -21,7 +21,7 @@ pub enum Stmt<'db> {
     /// The third `ExprId` is the for-loop body.
     ///
     /// The fourth field is the unroll hint:
-    /// - `None`: no attribute, use auto-unroll heuristics (unroll if < 10 iterations)
+    /// - `None`: no attribute, use Sonatina's default auto-unroll heuristics
     /// - `Some(true)`: #[unroll] attribute forces unrolling
     /// - `Some(false)`: #[unroll(never)] attribute prevents unrolling
     For(PatId, ExprId, ExprId, Option<bool>),

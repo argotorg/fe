@@ -5,7 +5,7 @@ use ingot::Applicative
 use ingot::Monad
 use ingot::Option
 use ingot::panic
-use ingot::panic_with_value
+use ingot::panic_unwrap_err
 
 #[must_use]
 pub enum Result<E, T> {
@@ -46,7 +46,7 @@ impl<E, T> Result<E, T> {
     pub fn unwrap(own self) -> T {
         match self {
             Self::Ok(value) => value
-            Self::Err(e) => panic_with_value(e)
+            Self::Err(e) => panic_unwrap_err(e)
         }
     }
 

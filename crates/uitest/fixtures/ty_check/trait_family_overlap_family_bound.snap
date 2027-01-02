@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_overlap_family_bound.fe
+---
+error[5-0001]: conflicting trait implementations
+   ┌─ trait_family_overlap_family_bound.fe:13:40
+   │
+13 │ impl<P: * -> Constraint, T> Marker for Apply<P, T> where P: MetaFam {
+   │                                        ^^^^^^^^^^^ this trait implementation
+   ·
+17 │ impl Marker for Apply<trait Hash, u8> {
+   │                 --------------------- conflicts with this trait implementation

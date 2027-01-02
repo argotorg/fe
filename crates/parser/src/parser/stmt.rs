@@ -88,6 +88,7 @@ impl super::Parse for LetStmtScope {
                 Some("a read access is bound by `let x = ref p`, with `ref` on the initializer")
             }
             (true, Some(Ident)) | (false, _) => None,
+            (true, Some(Dollar)) if parser.at_quote_hole() => None,
             (true, _) => Some("`var` binds a single name; destructure with `let (var a, b) = …`"),
         };
         if let Some(msg) = misuse {

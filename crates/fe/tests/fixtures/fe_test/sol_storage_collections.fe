@@ -4,7 +4,7 @@
 // (see `solidity_layout_parity`) and reading its storage with `vm.load`.
 use core::keccak
 use std::abi::Bytes32
-use std::abi::sol::{Uint24, Uint120}
+use std::abi::sol::{Int24, Uint24, Uint120}
 use std::abi::DynArray
 use std::evm::{Address, Evm, RawStorage, SolArray, SolEnumerableSet, SolSlot, SolWord}
 
@@ -343,6 +343,59 @@ fn set_get_out_of_bounds_panics() uses (evm: mut Evm) {
         let s = unsafe { mut SolEnumerableSet<Address>::at(0) }
         s.add(addr(1))
         let _ = s.get(1)
+    }
+}
+
+// A full-word view reads and writes the storage format of the original signed sets.
+#[test]
+fn signed_set_preserves_existing_words() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let words = unsafe { mut SolEnumerableSet<u256>::at(20) }
+        assert(words.add(u256::max())) // -1
+        assert(words.add(7))
+        assert(words.add(u256::max() - 127)) // -128
+
+        let set = unsafe { mut SolEnumerableSet<i8>::at(20) }
+        assert(set.get(0) == -1)
+        assert(set.contains(set.get(0)))
+        assert(!set.add(-1))
+        assert(set.remove(-1))
+        assert(set.get(0) == -128)
+        assert(!set.add(-128))
+        assert(set.add(-2))
+
+        let words = unsafe { mut SolEnumerableSet<u256>::at(20) }
+        assert(!words.contains(u256::max()))
+        assert(words.get(0) == u256::max() - 127)
+        assert(words.contains(u256::max() - 1))
+        assert(!words.contains(254))
+
+        let set = unsafe { mut SolEnumerableSet<i8>::at(20) }
+        set.clear()
+        assert(set.len() == 0)
+        assert(set.add(-128))
+        assert(set.add(-2))
+    }
+}
+
+#[test]
+fn custom_width_sets_preserve_signed_and_unsigned_words() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let words = unsafe { mut SolEnumerableSet<u256>::at(20) }
+        assert(words.add(u256::max()))
+        let signed = unsafe { mut SolEnumerableSet<Int24>::at(20) }
+        assert(signed.get(0).val == -1)
+        assert(signed.contains(signed.get(0)))
+        assert(signed.remove(Int24 { val: -1 }))
+        assert(signed.add(Int24 { val: -2 }))
+        let words = unsafe { mut SolEnumerableSet<u256>::at(20) }
+        assert(words.contains(u256::max() - 1))
+
+        let unsigned = unsafe { mut SolEnumerableSet<Uint24>::at(30) }
+        assert(unsigned.add(Uint24 { val: 0xffffff }))
+        let words = unsafe { mut SolEnumerableSet<u256>::at(30) }
+        assert(words.contains(0xffffff))
+        assert(!words.contains(u256::max()))
     }
 }
 

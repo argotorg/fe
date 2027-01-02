@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/packed_struct_u8_array_field.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {[i8; 2], i256};
 

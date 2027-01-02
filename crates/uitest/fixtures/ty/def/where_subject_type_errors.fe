@@ -1,0 +1,469 @@
+mod hidden {
+    struct Priv {}
+    trait PrivTrait {
+        type Out
+    }
+}
+
+trait Marker {}
+trait Hkt
+where
+    Self: * -> *,
+{
+}
+
+struct Box<T> {
+    pub x: T,
+}
+
+struct Pair<A, B> {
+    pub a: A,
+    pub b: B,
+}
+
+struct BoxN<const N: usize> {}
+
+struct NeedM<T: Marker> {
+    pub x: T,
+}
+
+// Private types/traits and unknown names nested inside compound where subjects
+// must be rejected.
+pub fn where_priv_proj_subject<T>()
+where
+    Box<<BoxN<32> as hidden::PrivTrait>::Out>: Marker,
+{
+}
+
+pub fn where_priv_needm_subject<T>()
+where
+    (NeedM<hidden::Priv>, T): Marker,
+{
+}
+
+pub fn tuple_unknown_subject<T>()
+where
+    (NoSuch, T): Marker,
+{
+}
+
+// Invalid string arguments (const type mismatch and oversized string).
+pub fn string_type_arg()
+where
+    String<u8>: Marker,
+{
+}
+
+pub fn string_too_large()
+where
+    String<32>: Marker,
+{
+}
+
+// Nested visibility, name, kind, capacity, const-eval, and mode errors.
+pub fn nested_private<T>()
+where
+    (Box<hidden::Priv>, T): Marker,
+{
+}
+
+pub fn top_private<T>()
+where
+    hidden::Priv: Marker,
+{
+}
+
+pub fn nested_unknown<T>()
+where
+    (Box<Unknown>, T): Marker,
+{
+}
+
+pub fn nested_kind_mismatch<T>()
+where
+    Pair<Pair, T>: Marker,
+{
+}
+
+pub fn nested_string_too_large<T>()
+where
+    (String<33>, T): Marker,
+{
+}
+
+pub fn nested_const_eval_error<T>()
+where
+    ([u8; { 1 / 0 }], T): Marker,
+{
+}
+
+pub fn mode_subject<T>()
+where
+    ref T: Marker,
+{
+}
+
+pub fn qualified_private_trait<T>()
+where
+    <T as hidden::PrivTrait>::Out: Marker,
+{
+}
+
+// Non-function where owners: struct, enum, trait, impl, impl Trait.
+pub struct BadStruct<T>
+where
+    (Box<hidden::Priv>, T): Marker,
+{
+    pub v: T,
+}
+
+pub enum BadEnum<T>
+where
+    (Box<hidden::Priv>, T): Marker,
+{
+    A(T),
+}
+
+pub trait BadTrait<T>
+where
+    (Box<hidden::Priv>, T): Marker,
+{
+}
+
+pub struct Host {}
+
+impl Host
+where
+    String<32>: Marker,
+{
+}
+
+impl Marker for Host
+where
+    String<u8>: Marker,
+{
+}
+
+// Controls that must keep existing diagnostics / acceptance.
+pub fn const_param_subject<const N: usize>()
+where
+    N: Marker,
+{
+}
+
+pub fn concrete_subject<T>()
+where
+    u32: Marker,
+{
+}
+
+pub fn hkt_subject_ok<F: * -> *>()
+where
+    F: Hkt,
+{
+}
+
+// `Self` on public aliases to private types and unqualified associated types
+// whose impl RHS is a private struct follow the shared written-type checker.
+mod vis_m {
+    struct Priv {}
+    pub type PubAlias = Priv
+
+    struct PrivGen<T> {
+        pub x: T,
+    }
+    pub struct Pub {}
+    pub struct PubWrap<T> {
+        pub x: T,
+    }
+    pub trait HasOut {
+        type Out
+    }
+    impl HasOut for Pub {
+        type Out = Priv
+    }
+    impl<T> HasOut for PubWrap<T> {
+        type Out = PrivGen<T>
+    }
+    pub trait VisMarker {}
+    impl VisMarker for Priv {}
+    impl<T> VisMarker for PrivGen<T> {}
+}
+
+trait VisTr {}
+
+impl vis_m::PubAlias
+where
+    Self: Marker,
+{
+    fn take_self(own self) -> Self {
+        self
+    }
+}
+
+impl VisTr for vis_m::PubAlias
+where
+    Self: Marker,
+{
+}
+
+pub fn assoc_priv_generic<T>()
+where
+    vis_m::PubWrap<T>::Out: vis_m::VisMarker,
+{
+}
+
+impl VisTr for vis_m::Pub
+where
+    Self::Out: vis_m::VisMarker,
+{
+}
+
+pub fn assoc_priv_param(_ x: vis_m::Pub::Out) {}
+
+// Where subjects referencing invalid impl headers or invalid const params
+// (header error repeats here as in signatures and fields).
+impl String<32>
+where
+    Self: Marker,
+{
+    fn bad_self_method(own self) -> Self {
+        self
+    }
+}
+
+impl VisTr for String<32>
+where
+    Self: Marker,
+{
+}
+
+impl String<32>
+where
+    Box<Self>: Marker,
+{
+    fn bad_box_self(_ x: Box<Self>) {}
+}
+
+// Distinct sibling error alongside `Self` must still be reported.
+impl String<32>
+where
+    (Self, String<u8>): Marker,
+{
+}
+
+struct NotConstTy {}
+
+pub fn invalid_const_param_in_where<const N: NotConstTy>()
+where
+    [u8; N]: Marker,
+{
+}
+
+pub fn invalid_const_param_bare_where<const N: NotConstTy>()
+where
+    N: Marker,
+{
+}
+
+pub fn invalid_const_param_in_sig<const N: NotConstTy>(_ x: [u8; N]) -> [u8; N] {
+    x
+}
+
+// Additional owners and subject forms: methods, const fn, extern fn, tuple
+// struct, mixed const+type where clause, kind bound, alias arity, normalization
+// limit, and valid projection / partial-app controls.
+trait OwnerTrait {
+    fn trait_method<T>()
+    where
+        String<32>: Marker
+}
+
+impl Host {
+    fn inherent_method<T>()
+    where
+        String<32>: Marker,
+    {
+    }
+}
+
+trait ImplOwner {
+    fn impl_method<T>()
+    where
+        String<32>: Marker
+}
+
+impl ImplOwner for Host {
+    fn impl_method<T>()
+    where
+        String<32>: Marker,
+    {
+    }
+}
+
+const fn bad_const_fn()
+where
+    String<32>: Marker,
+{
+}
+
+extern {
+    fn bad_extern_fn()
+    where
+        String<32>: Marker
+}
+
+pub struct BadTupleStruct<T>(T)
+where
+    String<32>: Marker
+
+pub fn mixed_const_and_type_where<const N: usize>()
+where
+    N > 0,
+    String<32>: Marker,
+{
+}
+
+pub fn bad_kind_bound_subject()
+where
+    String<32>: *,
+{
+}
+
+type Al2<A, B> = Pair<A, B>
+
+pub fn too_few_alias_args<T>()
+where
+    Al2<T>: Marker,
+{
+}
+
+trait Grow {
+    type Out
+}
+
+struct W<T> {
+    pub x: T,
+}
+
+impl<T> Grow for W<T> {
+    type Out = <W<W<T>> as Grow>::Out
+}
+
+pub fn norm_limit_subject()
+where
+    <W<u8> as Grow>::Out: Marker,
+{
+}
+
+// Valid projection and partial-application controls.
+pub fn valid_partial_app<A>()
+where
+    Pair<A>: Hkt,
+{
+}
+
+pub fn free_self_where()
+where
+    Self: Marker,
+{
+}
+
+pub fn valid_assoc_proj<T: vis_m::HasOut>()
+where
+    T::Out: Marker,
+{
+}
+
+// Additional invalid subject forms (non-type domain, too many args, non-star
+// tuple element, const in composite, infer/assoc/mode args).
+fn non_type_val() {}
+
+pub fn invalid_subject_forms<T, const N: usize>()
+where
+    non_type_val: Marker,
+    Box<T, u8>: Marker,
+    (Box, T): Marker,
+    Box<N>: Marker,
+    Box<_>: Marker,
+    Box<Out = T>: Marker,
+{
+}
+
+
+// Function items (bare or inside compound subjects) report only `2-0006`.
+fn fn_item_plain() {}
+fn fn_item_generic<T>() {}
+
+pub fn fn_subject_hkt()
+where
+    fn_item_plain: Hkt,
+{
+}
+pub fn fn_subject_kind()
+where
+    fn_item_plain: * -> *,
+{
+}
+pub fn gen_fn_subject_marker()
+where
+    fn_item_generic: Marker,
+{
+}
+pub fn gen_fn_subject_kind()
+where
+    fn_item_generic: *,
+{
+}
+pub fn tuple_fn_subject_marker()
+where
+    (fn_item_plain, u8): Marker,
+{
+}
+pub fn box_fn_subject_marker()
+where
+    Box<fn_item_plain>: Marker,
+{
+}
+
+// Valid visibility cases in `where` subjects: `Self` on a public alias to a
+// private type and associated types of nameable traits with private RHS.
+mod m_vis_where {
+    struct Priv {}
+    struct PrivGen<T> {
+        pub x: T,
+    }
+    pub type PubAlias = Priv
+    pub struct Pub {}
+    pub struct PubWrap<T> {
+        pub x: T,
+    }
+    pub trait HasOut {
+        type Out
+    }
+    impl HasOut for Pub {
+        type Out = Priv
+    }
+    impl<T> HasOut for PubWrap<T> {
+        type Out = PrivGen<T>
+    }
+    pub trait Marker {}
+    impl Marker for Priv {}
+    impl<T> Marker for PrivGen<T> {}
+}
+
+impl m_vis_where::PubAlias
+where
+    Self: m_vis_where::Marker,
+{
+}
+impl m_vis_where::Pub
+where
+    Self::Out: m_vis_where::Marker,
+{
+}
+pub fn valid_vis_where_assoc<T>()
+where
+    m_vis_where::PubWrap<T>::Out: m_vis_where::Marker,
+{
+}

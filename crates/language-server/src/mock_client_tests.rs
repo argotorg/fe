@@ -607,6 +607,7 @@ async fn mock_lsp_scenarios() {
     scenario_incomplete_attribute_is_reported_and_editing_continues(&mut client, &uri).await;
     scenario_contract_analysis_reports_errors(&mut client, &uri).await;
     scenario_payable_attr_reports_errors(&mut client, &uri).await;
+    scenario_import_attr_reports_errors(&mut client, &uri).await;
     scenario_errors_reported_after_panic_recovery(&mut client, &uri).await;
     scenario_unhandled_notifications_do_not_warn(&mut client).await;
 
@@ -920,6 +921,26 @@ pub contract BadPayable {
         "expected error 12-0002 (invalid #[payable] form) — \
          AttrMisusePass must be registered in initialize_analysis_pass(); \
          got: {:?}",
+        client.diagnostics_for_uri(uri),
+    );
+}
+
+/// Verify `#[import(...)]` misuse diagnostics flow through the LSP.
+async fn scenario_import_attr_reports_errors(client: &mut MockLspClient, uri: &Url) {
+    client.clear_diagnostics();
+    client.did_change(
+        uri,
+        875,
+        r#"#[import(name = "fillRect")]
+extern {
+    pub fn fill_rect(_ ctx: u32)
+}"#,
+    );
+
+    let found = client.wait_for_diagnostic_code(uri, "12-0002").await;
+    assert!(
+        found,
+        "expected error 12-0002 (invalid #[import] form on extern block); got: {:?}",
         client.diagnostics_for_uri(uri),
     );
 }
@@ -2128,4 +2149,62 @@ async fn mock_lsp_answers_requests_about_a_document_without_a_file_name() {
         ),
         "{answer:?}"
     );
+}
+
+#[tokio::test]
+async fn mock_lsp_reloads_declared_binary_assets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = r#"use core::asset::{Assets, len, open}
+pub const N: usize uses (Assets) = len(open("data+v1.bin"))
+static_assert(N == 1)
+"#;
+    let (config, lib) = write_ingot(&root, "tool", "native", source);
+    let path = config.to_file_path().unwrap();
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{manifest}\nassets = [\"data+v1.bin\"]\n")).unwrap();
+    let asset = root.join("data+v1.bin");
+    std::fs::write(&asset, [255]).unwrap();
+    let uri = Url::parse(
+        &Url::from_file_path(&asset)
+            .unwrap()
+            .as_str()
+            .replace('+', "%2B"),
+    )
+    .unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(&lib, source);
+    let clean = |d: &PublishedDiagnostics| d.uri == lib && d.diagnostics.is_empty();
+    let errors = |d: &PublishedDiagnostics| d.uri == lib && !d.diagnostics.is_empty();
+    assert!(
+        client.wait_for_diagnostics(clean).await,
+        "{:?}",
+        client.diagnostics_for_uri(&lib)
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255, 254]).unwrap();
+    client.file_changed(&uri);
+    assert!(
+        client.wait_for_diagnostics(errors).await,
+        "asset edit did not invalidate the assertion"
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255]).unwrap();
+    client.file_changed(&uri);
+    assert!(client.wait_for_diagnostics(clean).await);
+    client.clear_diagnostics();
+    std::fs::remove_file(&asset).unwrap();
+    client.file_event(&uri, FileChangeType::DELETED);
+    assert!(
+        client.wait_for_diagnostics(errors).await,
+        "deletion left stale asset bytes"
+    );
+    client.clear_diagnostics();
+    std::fs::write(&asset, [255]).unwrap();
+    client.file_event(&uri, FileChangeType::CREATED);
+    assert!(client.wait_for_diagnostics(clean).await);
+    client.shutdown().await;
 }

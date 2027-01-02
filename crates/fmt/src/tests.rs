@@ -69,3 +69,90 @@ fn test_with_shorthand_preserves_content() {
         "formatter deleted with-param content! got:\n{result}"
     );
 }
+
+#[test]
+fn test_computed_type_path_roots_idempotent() {
+    let config = crate::Config::default();
+    let cases = [
+        "fn f() -> u32 {\n    rpow(Pair, 3)::fft(5)\n}\n",
+        "fn g() -> Pair<u256> {\n    rpow(Pair, 1)<u256>::make(1, 2)\n}\n",
+        "fn h() -> u32 {\n    (if true { A } else { B })::new()\n}\n",
+        "fn with_comments() -> u32 {\n    (\n        // c\n        if true { A } else { B }\n    )::new()\n}\n",
+    ];
+    for source in cases {
+        let first = crate::format_str(source, &config).unwrap();
+        assert!(
+            !first.contains("\n    ::"),
+            "formatter dropped computed path root! got:\n{first}"
+        );
+        let second = crate::format_str(&first, &config).unwrap();
+        assert_eq!(first, second, "formatter not idempotent on:\n{source}");
+    }
+}
+
+#[test]
+fn test_quote_and_spread_formatting_idempotent() {
+    let source = r#"fn build() {
+    let _ = quote {
+        pub struct ${name} {
+            pub x: u256,
+            ${..fields},
+        }
+    }
+    let _ = quote params { _ a: u8, ${..rest} }
+    let _ = quote stmts {
+        let a = 1
+        ${..more}
+    }
+}
+"#;
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(once, twice, "quote formatting should be idempotent");
+    assert!(once.contains("${..fields}"));
+    assert!(once.contains("quote params"));
+}
+
+#[test]
+fn test_impl_with_provider_formatting_idempotent() {
+    let source = "impl<T> Weigh for Wrap<T> where T: Copy with (WeighDerive)\n";
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(
+        once, twice,
+        "impl with provider formatting should be idempotent"
+    );
+    assert!(once.contains("with (WeighDerive)"));
+}
+
+#[test]
+fn test_mod_with_provider_formatting_idempotent() {
+    let source = "pub mod generated with (dep::MyGen<u256>)\nmod with {\n    pub fn keep() {}\n}\n";
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(
+        once, twice,
+        "mod with provider formatting should be idempotent"
+    );
+    assert!(once.contains("pub mod generated with (dep::MyGen<u256>)"));
+    assert!(once.contains("mod with {"));
+}
+
+#[test]
+fn commented_generation_requests_keep_providers() {
+    for source in [
+        "pub mod // header\n generated with (// provider\n G)\n",
+        "impl // header\n A for B with (// provider\n G)\n",
+    ] {
+        let config = crate::Config::default();
+        let once = crate::format_str(source, &config).unwrap();
+        assert!(
+            once.contains("with") && once.contains("provider") && once.contains('G'),
+            "{once}"
+        );
+        assert_eq!(once, crate::format_str(&once, &config).unwrap());
+    }
+}

@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_type_to_type_tier2a_errors.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ ctfe_type_to_type_tier2a_errors.fe:47:5
+   │
+41 │     tree(T, N): Sum,
+   │                 --- required by this bound on `sum_tree`
+   ·
+47 │     sum_tree<bool, 1>(Node {
+   │     ^^^^^^^^^^^^^^^^^
+   │     │
+   │     `Node<Leaf<bool>, Leaf<bool>>` doesn't implement `Sum`
+   │     trait bound `Leaf<bool>: Sum` is not satisfied
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_to_type_tier2a_errors.fe:54:5
+   │
+54 │     x
+   │     ^ expected `tree(T, const M: usize)`, but `tree(T, const N: usize)` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_to_type_tier2a_errors.fe:64:5
+   │
+64 │     pick_id<true>(1)
+   │     ^^^^^^^^^^^^^^^^ expected `u64`, but `u256` is given

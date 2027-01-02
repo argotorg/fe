@@ -1,0 +1,199 @@
+/// Target-root abilities sealed to the compiler's target root providers.
+///
+/// Traits bounded by `RootOnlySeal` are supplied only by the active target's
+/// root provider and cannot be shadowed by `with` expressions.
+
+use super::evm::effects::Evm
+use super::gpu::Host as GpuHost
+use super::native::Host as NativeHost
+use super::wasm::Host as WasmHost
+
+/// Seals root-only target abilities to the built-in target root providers.
+///
+/// Decoupled from `std::native::HostCapabilitySeal` so non-OS targets such as
+/// GPU and EVM do not inherit `std::io` or OS host capabilities.
+pub(ingot) trait RootOnlySeal {}
+
+impl RootOnlySeal for NativeHost {}
+impl RootOnlySeal for WasmHost {}
+impl RootOnlySeal for GpuHost {}
+impl RootOnlySeal for Evm {}
+
+/// Audited 32-by-32 widening unsigned multiplication returning `(lo, hi)`
+/// such that `hi * 2^32 + lo == a * b`.
+pub trait MulWide32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32)
+}
+
+/// Pure 32-bit limb widening multiplication using only `u32` operations.
+pub struct LimbMul32 {}
+
+impl MulWide32 for LimbMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let a0: u32 = a & 0xffff
+        let a1: u32 = a >> 16
+        let b0: u32 = b & 0xffff
+        let b1: u32 = b >> 16
+
+        let p00: u32 = a0 * b0
+        let p01: u32 = a0 * b1
+        let p10: u32 = a1 * b0
+        let p11: u32 = a1 * b1
+
+        let mid: u32 = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+        let lo: u32 = (p00 & 0xffff) | ((mid & 0xffff) << 16)
+        let hi: u32 = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
+        (lo, hi)
+    }
+}
+
+/// Widening multiplication implemented via 64-bit multiplication.
+///
+/// Unavailable on `Target::Gpu`, which does not provide bare `u64`.
+#[cfg(target = "native")]
+pub struct NativeMul32 {}
+
+#[cfg(target = "wasm")]
+pub struct NativeMul32 {}
+
+#[cfg(target = "evm")]
+pub struct NativeMul32 {}
+
+#[cfg(target = "native")]
+impl MulWide32 for NativeMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let prod: u64 = (a as u64) * (b as u64)
+        let lo: u32 = prod.downcast_truncate()
+        let hi: u32 = (prod >> 32).downcast_truncate()
+        (lo, hi)
+    }
+}
+
+#[cfg(target = "wasm")]
+impl MulWide32 for NativeMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let prod: u64 = (a as u64) * (b as u64)
+        let lo: u32 = prod.downcast_truncate()
+        let hi: u32 = (prod >> 32).downcast_truncate()
+        (lo, hi)
+    }
+}
+
+#[cfg(target = "evm")]
+impl MulWide32 for NativeMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let prod: u64 = (a as u64) * (b as u64)
+        let lo: u32 = prod.downcast_truncate()
+        let hi: u32 = (prod >> 32).downcast_truncate()
+        (lo, hi)
+    }
+}
+
+/// Root-only capability providing audited 32-by-32 widening multiplication.
+pub trait WideningMul: RootOnlySeal {
+    type Provider: MulWide32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32)
+}
+
+#[cfg(target = "native")]
+impl WideningMul for NativeHost {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "wasm")]
+impl WideningMul for NativeHost {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "evm")]
+impl WideningMul for NativeHost {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "gpu")]
+impl WideningMul for NativeHost {
+    type Provider = LimbMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        LimbMul32::mul_wide(a, b)
+    }
+}
+
+impl WideningMul for WasmHost {
+    type Provider = LimbMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        LimbMul32::mul_wide(a, b)
+    }
+}
+
+impl WideningMul for GpuHost {
+    type Provider = LimbMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        LimbMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "native")]
+impl WideningMul for Evm {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "wasm")]
+impl WideningMul for Evm {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "evm")]
+impl WideningMul for Evm {
+    type Provider = NativeMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        NativeMul32::mul_wide(a, b)
+    }
+}
+
+#[cfg(target = "gpu")]
+impl WideningMul for Evm {
+    type Provider = LimbMul32
+
+    fn mul_wide(self, _ a: u32, _ b: u32) -> (u32, u32) {
+        LimbMul32::mul_wide(a, b)
+    }
+}
+
+/// Computes the 64-bit unsigned product `a * b` as `(lo, hi)` using the active
+/// target root's `WideningMul` provider.
+pub fn mul_wide_u32(_ a: u32, _ b: u32) -> (u32, u32) uses (w: WideningMul) {
+    w.mul_wide(a, b)
+}
+
+/// Root-only capability authorizing native `u64` operations on targets that
+/// disable bare `u64` by default (such as `Target::Gpu`).
+pub trait U64: RootOnlySeal {}
+
+impl U64 for NativeHost {}
+impl U64 for WasmHost {}
+impl U64 for Evm {}

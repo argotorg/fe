@@ -80,6 +80,9 @@ pub enum SyntaxKind {
     /// `#`
     #[token("#")]
     Pound,
+    /// Scalar/typed splice introducer in a quotation.
+    #[token("$")]
+    Dollar,
     /// `// Comment`
     #[regex(r"//[^\n\r]*")]
     Comment,
@@ -281,6 +284,27 @@ pub enum SyntaxKind {
     BlockExpr,
     /// `|x: u8| -> u8 { x }`
     ClosureExpr,
+    /// Authored checked item template.
+    QuoteExpr,
+    /// A provider expression embedded in a template.
+    QuoteHoleExpr,
+    /// `${ty}` splice in type position.
+    QuoteHoleType,
+    /// `${arms}` splice in match-arm position.
+    QuoteHoleArm,
+    /// `${pat}` splice in pattern position.
+    QuoteHolePat,
+    /// `${...}` splice for a member, declared name, item, or where predicate.
+    QuoteHole,
+    /// `{ item1\n item2\n .. }` inside a quote.
+    QuoteItemList,
+    /// `{ where T: Trait, .. }` inside a quote.
+    QuoteWhere,
+    /// `{ T, ${t}, ${..ts} }` type list of `quote type { .. }`.
+    QuoteTypeList,
+    QuoteStmtList,
+    /// A pattern-only quotation body.
+    QuotePat,
     /// `x + 1`
     BinExpr,
     /// `!x`
@@ -312,6 +336,8 @@ pub enum SyntaxKind {
     ModeGenericArg,
     /// `_`: a generic argument a call infers, `f<_, u8>(x)`
     InferGenericArg,
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`
+    KindGenericArg,
     /// `FOO::Bar`
     PathExpr,
     /// `Foo { x: 1, y: "String"` }`
@@ -448,6 +474,8 @@ pub enum SyntaxKind {
     TraitItemList,
     /// `impl Trait for Foo { .. }`
     ImplTrait,
+    /// `with (Provider)` generation/derivation request clause on an item header.
+    WithProvider,
     /// `const FOO: i32 = 1`
     Const,
     /// `static_assert(expr)`
@@ -481,6 +509,12 @@ pub enum SyntaxKind {
     ModeType,
     /// `foo::Type<T, U + 2>`
     PathType,
+    /// `Tree(u256, 3)`
+    CallType,
+    /// `if BIG { u256 } else { u64 }`
+    ExprType,
+    /// `trait Decode<Sol>`
+    TraitFamilyType,
     /// `Self`
     SelfType,
     /// `(i32, foo::Bar)`
@@ -532,6 +566,8 @@ pub enum SyntaxKind {
     ConstGenericParam,
     /// `shape A`
     ShapeGenericParam,
+    /// `kind K`
+    KindGenericParam,
     /// `<T: Trait, U, const N: usize>`
     GenericParamList,
 
@@ -651,6 +687,18 @@ impl SyntaxKind {
             SyntaxKind::Byte => "byte literal",
             SyntaxKind::LParen => "`(`",
             SyntaxKind::RParen => "`)`",
+            SyntaxKind::Dollar => "`$`",
+            SyntaxKind::QuoteExpr => "quotation",
+            SyntaxKind::QuoteHoleExpr => "quotation hole",
+            SyntaxKind::QuoteHoleType => "`${...}` type splice",
+            SyntaxKind::QuoteHoleArm => "`${...}` match-arm splice",
+            SyntaxKind::QuoteHolePat => "`${...}` pattern splice",
+            SyntaxKind::QuoteHole => "`${...}` splice",
+            SyntaxKind::QuoteItemList => "quoted items",
+            SyntaxKind::QuoteWhere => "quoted where predicates",
+            SyntaxKind::QuoteTypeList => "quoted types",
+            SyntaxKind::QuoteStmtList => "quoted statements",
+            SyntaxKind::QuotePat => "quoted pattern",
             SyntaxKind::LBrace => "`{`",
             SyntaxKind::RBrace => "`}`",
             SyntaxKind::LBracket => "`[`",
@@ -732,6 +780,7 @@ impl SyntaxKind {
             SyntaxKind::GtEq => "`>=`",
 
             SyntaxKind::PathType => "type",
+            SyntaxKind::TraitFamilyType => "trait family",
             SyntaxKind::TraitRef => "trait name",
             SyntaxKind::PathSegment => "path segment",
             SyntaxKind::PathPat => "pattern",
@@ -766,6 +815,7 @@ impl SyntaxKind {
             SyntaxKind::AssocTypeGenericArg => "associated type argument",
             SyntaxKind::ModeGenericArg => "mode argument",
             SyntaxKind::InferGenericArg => "inferred generic argument",
+            SyntaxKind::KindGenericArg => "kind argument",
             SyntaxKind::PathExpr => "path",
             SyntaxKind::RecordInitExpr => "record initialization expression",
             SyntaxKind::RecordFieldList => "record field list",
@@ -829,6 +879,7 @@ impl SyntaxKind {
             SyntaxKind::TraitUsesItem => "`trait` effect row item",
             SyntaxKind::TraitShapeItem => "`trait` shape item",
             SyntaxKind::ImplTrait => "`impl` trait block",
+            SyntaxKind::WithProvider => "`with (Provider)` request clause",
             SyntaxKind::Const => "const definition",
             SyntaxKind::StaticAssert => "static assertion",
             SyntaxKind::Use => "`use` statement",
@@ -846,6 +897,8 @@ impl SyntaxKind {
             SyntaxKind::TupleType => "tuple type definition",
             SyntaxKind::NeverType => "never type",
             SyntaxKind::ArrayType => "array type definition",
+            SyntaxKind::CallType => "type call expression",
+            SyntaxKind::ExprType => "type expression",
             SyntaxKind::Path => "path",
             SyntaxKind::Attr => "attribute",
             SyntaxKind::AttrArgList => "attribute argument list",
@@ -861,6 +914,7 @@ impl SyntaxKind {
             SyntaxKind::TypeGenericParam => "generic type parameter",
             SyntaxKind::ConstGenericParam => "constant generic parameter",
             SyntaxKind::ShapeGenericParam => "shape generic parameter",
+            SyntaxKind::KindGenericParam => "kind generic parameter",
             SyntaxKind::GenericParamList => "generic parameter list",
             SyntaxKind::FuncSignature => "function signature",
             SyntaxKind::FuncParamList => "function parameter list",
@@ -916,6 +970,7 @@ impl SyntaxKind {
                 | SyntaxKind::Percent
                 | SyntaxKind::Tilde
                 | SyntaxKind::Not
+                | SyntaxKind::Dollar
                 | SyntaxKind::Hat
                 | SyntaxKind::Amp
                 | SyntaxKind::Amp2

@@ -8,12 +8,12 @@
 use driver::DriverDataBase;
 use mir::{TestFunc, build_wasm_test_runtime_package};
 use sonatina_codegen::Compile;
-use sonatina_ir::{Linkage, ir_writer::ModuleWriter};
+use sonatina_ir::{Linkage, ir_writer::ModuleWriter, isa::Isa};
 use sonatina_wasm::WasmBackend;
 
 use super::{
-    LowerError, ensure_module_sonatina_ir_valid, lower_runtime, remove_unreachable_functions,
-    to_sonatina_opt_level,
+    LowerError, ensure_module_sonatina_ir_valid, finalize_module_panic_state, lower_runtime,
+    remove_unreachable_functions, to_sonatina_opt_level,
     wasm::{create_wasm32_isa, lower_wasm_errors},
 };
 use crate::{
@@ -32,10 +32,10 @@ pub struct WasmTestModule {
 }
 
 /// Compiles `tests` to one module. A panic or revert with data calls the test
-/// host's `__fe_revert`, as in a native test. The `balance` attribute has no
-/// meaning outside the EVM and is an error, as is anything else the backend
-/// cannot build: the caller builds fewer tests at once to find the test at
-/// fault.
+/// host's `__fe_revert`, as in a native test. The `balance`, `timestamp` and
+/// `block_number` attributes have no meaning outside the EVM and are an error,
+/// as is anything else the backend cannot build: the caller builds fewer tests
+/// at once to find the test at fault.
 pub fn emit_test_wasm(
     db: &DriverDataBase,
     tests: &[TestFunc<'_>],
@@ -47,9 +47,9 @@ pub fn emit_test_wasm(
     for object in package.root_objects(db) {
         for section in object.sections(db) {
             let metadata = runtime_test_root_metadata(db, section.entry.owner(db))?;
-            if metadata.initial_balance.is_some() {
+            if let Some(arg) = metadata.evm_only_arg() {
                 return Err(LowerError::Unsupported(format!(
-                    "WebAssembly test `{}` cannot use the EVM `balance` attribute",
+                    "WebAssembly test `{}` cannot use the EVM `{arg}` attribute",
                     metadata.name
                 )));
             }
@@ -69,14 +69,14 @@ pub fn emit_test_wasm(
     }
 
     let isa = create_wasm32_isa();
-    let (module, functions) = lower_runtime::compile_runtime_package_sonatina_for_isa(
-        db,
-        &package,
-        &isa,
-        false,
-        &[],
-        lower_runtime::NativePanics::HostRevertOrTrap,
-    )?;
+    let (module, functions, import_overrides) =
+        lower_runtime::compile_wasm_runtime_package_sonatina_for_isa(
+            db,
+            &package,
+            &isa,
+            &[],
+            lower_runtime::NativePanics::HostRevertOrTrap,
+        )?;
     let mut entries = Vec::with_capacity(roots.len());
     for (name, expected_revert, instance) in roots {
         let entry = functions[&instance];
@@ -93,9 +93,13 @@ pub fn emit_test_wasm(
     }
     remove_unreachable_functions(&module);
 
-    let mut compile =
-        Compile::new(module, WasmBackend::new()).with_opt_level(to_sonatina_opt_level(opt_level));
+    let mut compile = Compile::new(
+        module,
+        WasmBackend::new().with_import_overrides(import_overrides),
+    )
+    .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = emit_ir.then(|| ModuleWriter::new(compile.module()).dump_string());
     let wasm = compile.compile().map_err(lower_wasm_errors)?.into_bytes();

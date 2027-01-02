@@ -137,7 +137,7 @@ impl<'db> TyChecker<'db> {
 
         let span = stmt.span(self.env.body()).into_let_stmt();
 
-        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty(), true));
+        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty()));
 
         if let Some(expr) = expr {
             let prop = if let Some(ascription) = ascription {
@@ -192,7 +192,12 @@ impl<'db> TyChecker<'db> {
             } else {
                 prop
             };
-            self.check_pat(*pat, prop.ty);
+            let pat_ty = self.scrutinee_pat_ty(*expr, prop.ty, &[*pat]);
+            if else_.is_some() {
+                self.check_refutable_pat(*pat, pat_ty);
+            } else {
+                self.check_pat(*pat, pat_ty);
+            }
             if let Some((site, idx)) = param {
                 self.check_param_bindings(*pat, site, idx);
             }
@@ -227,14 +232,6 @@ impl<'db> TyChecker<'db> {
             }
         } else {
             let ascription = ascription.unwrap_or_else(|| self.fresh_ty());
-            if let Some(diag) = ascription.emit_wf_diag(
-                self.db,
-                TraitSolveCx::new(self.db, self.env.scope()),
-                self.env.assumptions(),
-                span.ty().into(),
-            ) {
-                self.push_diag(diag);
-            }
             self.check_pat(*pat, ascription);
         }
         self.env.flush_pending_bindings();
@@ -447,7 +444,12 @@ impl<'db> TyChecker<'db> {
         let base = (*base, prop.ty);
         // The pattern chooses the traversal: a read one, unless it binds an
         // access of the step `mut`, which opens the base mutably.
-        let mut plan = self.plan_for_loop(base, false);
+        // The result of a method on an open literal has no type to iterate yet.
+        let mut plan = if self.refuse_waiting_literal(prop.ty, base.0.span(self.body()).into()) {
+            None
+        } else {
+            self.plan_for_loop(stmt, base, false)
+        };
         if let Some(read) = &plan {
             let items: Vec<_> = self
                 .access_pats(*pat, &read.shape)
@@ -468,7 +470,7 @@ impl<'db> TyChecker<'db> {
                 .find_map(|&item| self.first_marked_binding(item, BindingMarker::Mut))
                 && self.open_loop_base(held, mut_pat)
             {
-                plan = self.plan_for_loop(base, true);
+                plan = self.plan_for_loop(stmt, base, true);
             }
         }
         match plan {
@@ -568,20 +570,35 @@ impl<'db> TyChecker<'db> {
     /// driver over it.
     fn plan_for_loop(
         &mut self,
+        stmt: StmtId,
         base: (ExprId, TyId<'db>),
         mutates: bool,
     ) -> Option<ForLoopPlan<'db>> {
-        let (expr, ty) = base;
+        let (expr, mut ty) = base;
+        if ty.contains_type_eval(self.db) {
+            ty = self.normalize_ty(ty);
+            if ty.has_invalid(self.db) {
+                if let Some(diag) = crate::analysis::ty::ty_error::emit_invalid_ty_error(
+                    self.db,
+                    ty,
+                    expr.span(self.body()).into(),
+                ) {
+                    self.push_diag(diag);
+                }
+                return None;
+            }
+        }
         if ty.has_invalid(self.db) {
             return None;
         }
+        let base = (expr, ty);
         if ty.is_never(self.db) || ty.base_ty(self.db).is_ty_var(self.db) {
             self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(self.body()).into()));
             return None;
         }
         let plan = match self.chain_base(expr, ty) {
-            Some(chain_base) => self.plan_protocol(chain_base, Some(base), mutates),
-            None => self.plan_protocol(base, None, mutates),
+            Some(chain_base) => self.plan_protocol(stmt, chain_base, Some(base), mutates),
+            None => self.plan_protocol(stmt, base, None, mutates),
         };
         if plan.is_none() {
             let primary = expr.span(self.body()).into();
@@ -632,12 +649,14 @@ impl<'db> TyChecker<'db> {
                 IndexMap::new(),
                 ModeMarker::None,
             );
-            matches!(
-                is_goal_satisfiable(self.db, solve_cx, inst),
-                GoalSatisfiability::Satisfied(_)
-            )
-            .then(|| inst.project_assoc_ty(self.db, base))
-            .flatten()
+            match is_goal_satisfiable(self.db, solve_cx, inst) {
+                GoalSatisfiability::Satisfied(_) => inst.project_assoc_ty(self.db, base),
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
+                    None
+                }
+                _ => None,
+            }
         })?;
         Some(self.normalize_ty(projection))
     }
@@ -669,10 +688,14 @@ impl<'db> TyChecker<'db> {
                     IndexMap::from_iter([(base, receiver_ty)]),
                     ModeMarker::None,
                 );
-                !matches!(
-                    is_goal_satisfiable(self.db, solve_cx, goal),
-                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                )
+                match is_goal_satisfiable(self.db, solve_cx, goal) {
+                    GoalSatisfiability::PendingDependency(reason) => {
+                        self.env.defer_for(reason);
+                        false
+                    }
+                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => false,
+                    _ => true,
+                }
             });
             if drives {
                 return Some((receiver, receiver_ty));
@@ -687,6 +710,7 @@ impl<'db> TyChecker<'db> {
     /// owned values come before a driver's steps.
     fn plan_protocol(
         &mut self,
+        stmt: StmtId,
         base: (ExprId, TyId<'db>),
         driver: Option<(ExprId, TyId<'db>)>,
         mutates: bool,
@@ -744,7 +768,13 @@ impl<'db> TyChecker<'db> {
             callable.set_checked_input_tys(inputs);
             // `check_for` defers the effects of a call whose rows wait.
             let effect_args = if this.rows_awaiting_inference(&callable).is_empty() {
-                this.resolve_callable_effects(span.clone(), &mut callable, None)
+                this.resolve_callable_effects(
+                    span.clone(),
+                    &mut callable,
+                    PendingEffectsTarget::Loop(stmt),
+                    false,
+                )
+                .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -784,6 +814,15 @@ impl<'db> TyChecker<'db> {
         method: &str,
         base_ty: Option<TyId<'db>>,
     ) -> Option<TraitInstId<'db>> {
+        let receiver_ty = if receiver_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(receiver_ty);
+            if normalized.has_invalid(self.db) {
+                return None;
+            }
+            normalized
+        } else {
+            receiver_ty
+        };
         let canonical = Canonicalized::new(self.db, receiver_ty);
         let (cand, confirm) = match select_method_candidate(
             self.db,
@@ -816,6 +855,10 @@ impl<'db> TyChecker<'db> {
         );
         if base_ty.is_some() {
             match self.trait_effect_goal_satisfiability(goal) {
+                GoalSatisfiability::PendingDependency(reason) => {
+                    self.env.defer_for(reason);
+                    return None;
+                }
                 GoalSatisfiability::Satisfied(solution) => {
                     self.commit_trait_goal_solution(goal, solution);
                 }
@@ -928,11 +971,17 @@ impl<'db> TyChecker<'db> {
             (None, None, TyId::unit(self.db), false)
         };
 
+        // Both sides may contain projections (or bound type variables pointing
+        // to projections), which `equate_ty` already normalizes for the tail
+        // expression.
+        let returned_ty_norm = self.normalize_ty(returned_ty);
+        let expected = self.expected.fold_with(self.db, &mut self.table);
+        let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
-            && !returned_ty.has_invalid(self.db)
-            && self.table.unify(returned_ty, self.expected).is_ok();
+            && !returned_ty_norm.has_invalid(self.db)
+            && self.table.unify(returned_ty_norm, expected).is_ok();
 
-        if !had_child_err && !returned_ty.has_invalid(self.db) && !ret_ty_ok {
+        if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
             let func = self.env.func();
             let span = stmt.span(self.env.body());
             let diag = BodyDiag::ReturnedTypeMismatch {

@@ -26,8 +26,8 @@ use super::sol_array::SolArray
 use super::sol_slot::{SolPacked, field_mask}
 use super::storage_map::StorageMap
 
-// Each element is stored as its `SolPacked` bits in a full word, which is
-// `bytes32(uint256(uint160(a)))` for an address, like OZ.
+// The array and positions mapping use the same full word. For an address
+// this is `bytes32(uint256(uint160(a)))`, like OZ.
 pub struct SolEnumerableSet<T> {
     values: SolArray<u256>,
     positions: StorageMap<u256, u256>,
@@ -84,7 +84,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
 
     /// Whether `value` is in the set.
     pub fn contains(self, _ value: own T) -> bool {
-        self.positions[value.to_packed()] != 0
+        self.positions[value.to_set_word()] != 0
     }
 
     /// The element at `index` in the set's internal order, like OZ's `at`.
@@ -123,7 +123,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
 
     /// Adds `value`; returns false if it was already present.
     pub fn add(mut self, _ value: own T) -> bool {
-        let word = value.to_packed()
+        let word = value.to_set_word()
         if self.positions[word] != 0 {
             return false
         }
@@ -135,7 +135,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
     /// Removes `value` by moving the last element into its place and
     /// popping the array, like OZ; returns false if it was absent.
     pub fn remove(mut self, _ value: own T) -> bool {
-        let word = value.to_packed()
+        let word = value.to_set_word()
         let position = self.positions[word]
         if position == 0 {
             return false

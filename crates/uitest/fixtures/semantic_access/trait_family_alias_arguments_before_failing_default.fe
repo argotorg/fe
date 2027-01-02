@@ -1,0 +1,5 @@
+trait Tr<const A: usize, const D: usize = { A + 1 }, Rhs = Self, const B: usize = { 1 / (A - 1) }> {}
+struct Fam<P: * -> Constraint> {}
+
+type Alias3<const K: usize> = Fam<trait Tr<K, 2>>
+type Sub3 = Alias3<1>

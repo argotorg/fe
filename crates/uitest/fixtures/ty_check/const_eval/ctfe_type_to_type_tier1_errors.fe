@@ -1,0 +1,49 @@
+// Negative control 1: self-referential type alias cycle through CTFE.
+fn cycle_helper() -> Type {
+    CycleAlias
+}
+
+type CycleAlias = cycle_helper()
+
+// Negative control 2: self-referential struct cycle through CTFE.
+fn self_struct() -> Type {
+    BadSelf
+}
+
+struct BadSelf {
+    x: self_struct(),
+}
+
+// Negative control 3: recursion limit exceeded in type position.
+fn inf_rec(_ t: Type, _ n: usize) -> Type {
+    inf_rec(t, n + 1)
+}
+
+type InfTy = inf_rec(u256, 0)
+
+// Negative control 4: disallowed extern call in type position.
+extern {
+    fn host_flag() -> bool
+}
+
+fn host_ty() -> Type {
+    if host_flag() {
+        u256
+    } else {
+        u64
+    }
+}
+
+type HostTy = host_ty()
+
+// Negative control 5: incomplete dynamic type application rejected in CTFE.
+struct Pair2<A, B> {
+    pub a: A,
+    pub b: B,
+}
+
+fn incomplete_pair(_ t: Type) -> Type {
+    Pair2<t>
+}
+
+type BadPair = incomplete_pair(u256)

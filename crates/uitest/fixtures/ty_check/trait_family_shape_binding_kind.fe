@@ -1,0 +1,8 @@
+// A binding of an associated shape whose value has another kind is reported at
+// the value, as a binding of a higher-kinded associated type is.
+trait Eq {}
+trait Driver {
+    shape Step
+}
+struct Fam<P: * -> Constraint> {}
+fn shape_binding(_ x: Fam<trait Driver<Step<ref> = trait Eq>>) {}

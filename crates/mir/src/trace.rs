@@ -391,6 +391,7 @@ fn runtime_expr_display(expr: &RExpr<'_>) -> String {
         RExpr::AggregateMake { layout, fields } => {
             format!("aggregate_make {layout:?}, {fields:?}")
         }
+        RExpr::ZeroAggregate { layout } => format!("zero_aggregate {layout:?}"),
         RExpr::Call { callee, args } => format!("call {callee:?}({args:?})"),
         RExpr::EnumMake {
             layout,
@@ -438,11 +439,12 @@ fn runtime_terminator_display(terminator: &RTerminator<'_>) -> String {
         } => format!("match_enum {tag:?}, {enum_layout:?}, {cases:?}, default {default:?}"),
         RTerminator::TerminalCall { callee, args } => format!("tail_call {callee:?}({args:?})"),
         RTerminator::ReturnData { offset, len } => format!("return_data {offset:?}, {len:?}"),
+        RTerminator::ReturnCode { offset, len } => format!("return_code {offset:?}, {len:?}"),
         RTerminator::Revert { offset, len } => format!("revert {offset:?}, {len:?}"),
         RTerminator::RevertEmpty => "revert_empty".to_string(),
         RTerminator::Panic { code } => format!("panic {code:?}"),
         RTerminator::SelfDestruct { beneficiary } => format!("selfdestruct {beneficiary:?}"),
-        RTerminator::Trap => "trap".to_string(),
+        RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => format!("return {value:?}"),
         RTerminator::Yield { value, resume } => {
             format!("yield {value:?}, resume bb{}", resume.index())
@@ -571,65 +573,14 @@ fn terminator_edges(from: RBlockId, terminator: &RTerminator<'_>) -> Vec<Runtime
         }],
         RTerminator::TerminalCall { .. }
         | RTerminator::ReturnData { .. }
+        | RTerminator::ReturnCode { .. }
         | RTerminator::Revert { .. }
         | RTerminator::RevertEmpty
         | RTerminator::Panic { .. }
         | RTerminator::SelfDestruct { .. }
-        | RTerminator::Trap
+        | RTerminator::Trap(_)
         | RTerminator::Return(_)
         | RTerminator::Stop => Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::RValueId;
-    use hir::analysis::ty::AddressSpace;
-
-    #[test]
-    fn raw_pointer_operations_have_explicit_trace_displays() {
-        let value = RValueId::new(0);
-        assert_eq!(
-            runtime_expr_display(&RExpr::ProviderRefToRaw { value }),
-            format!("provider_ref_to_raw {value:?}")
-        );
-        assert_eq!(
-            runtime_expr_display(&RExpr::WordToRawAddr {
-                value,
-                space: AddressSpace::Memory,
-            }),
-            format!("word_to_raw_addr {value:?}, Memory")
-        );
-    }
-
-    #[test]
-    fn empty_revert_is_visible_and_has_no_cfg_successor() {
-        assert_eq!(
-            runtime_terminator_display(&RTerminator::RevertEmpty),
-            "revert_empty"
-        );
-        assert!(terminator_edges(RBlockId::new(0), &RTerminator::RevertEmpty).is_empty());
-    }
-
-    #[test]
-    fn cfg_hash_uses_the_emitted_backedge_kind() {
-        let edge = RuntimeCfgEdge {
-            from: RBlockId::new(1),
-            to: RBlockId::new(0),
-            kind: CfgEdgeKind::Jump,
-            condition: None,
-        };
-        let analysis = ControlFlowAnalysis::new(0, &[vec![1], vec![0]]);
-        let actual = runtime_cfg_hash(2, &[edge], &analysis);
-
-        let mut expected = blake3::Hasher::new();
-        hash_u32(&mut expected, 2);
-        hash_u32(&mut expected, 1);
-        hash_u32(&mut expected, 0);
-        hash_bytes(&mut expected, b"backedge");
-        hash_bytes(&mut expected, b"none");
-        assert_eq!(actual, format!("blake3:{}", expected.finalize().to_hex()));
     }
 }
 
@@ -1054,5 +1005,57 @@ fn sem_origin_hir_key(
             .expect("HIR stmt origin key must be valid"),
         ),
         SemOrigin::Pat(_) | SemOrigin::Body(_) | SemOrigin::Synthetic => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::RValueId;
+    use hir::analysis::ty::AddressSpace;
+
+    #[test]
+    fn raw_pointer_operations_have_explicit_trace_displays() {
+        let value = RValueId::new(0);
+        assert_eq!(
+            runtime_expr_display(&RExpr::ProviderRefToRaw { value }),
+            format!("provider_ref_to_raw {value:?}")
+        );
+        assert_eq!(
+            runtime_expr_display(&RExpr::WordToRawAddr {
+                value,
+                space: AddressSpace::Memory,
+            }),
+            format!("word_to_raw_addr {value:?}, Memory")
+        );
+    }
+
+    #[test]
+    fn empty_revert_is_visible_and_has_no_cfg_successor() {
+        assert_eq!(
+            runtime_terminator_display(&RTerminator::RevertEmpty),
+            "revert_empty"
+        );
+        assert!(terminator_edges(RBlockId::new(0), &RTerminator::RevertEmpty).is_empty());
+    }
+
+    #[test]
+    fn cfg_hash_uses_the_emitted_backedge_kind() {
+        let edge = RuntimeCfgEdge {
+            from: RBlockId::new(1),
+            to: RBlockId::new(0),
+            kind: CfgEdgeKind::Jump,
+            condition: None,
+        };
+        let analysis = ControlFlowAnalysis::new(0, &[vec![1], vec![0]]);
+        let actual = runtime_cfg_hash(2, &[edge], &analysis);
+
+        let mut expected = blake3::Hasher::new();
+        hash_u32(&mut expected, 2);
+        hash_u32(&mut expected, 1);
+        hash_u32(&mut expected, 0);
+        hash_bytes(&mut expected, b"backedge");
+        hash_bytes(&mut expected, b"none");
+        assert_eq!(actual, format!("blake3:{}", expected.finalize().to_hex()));
     }
 }

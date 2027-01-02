@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU64;
 use tokio::sync::broadcast;
 use url::Url;
 
-use crate::virtual_files::{VirtualFiles, materialize_builtins};
+use crate::virtual_files::VirtualFiles;
 
 /// Failure modes for work dispatched via [`Backend::spawn_on_workers`].
 ///
@@ -45,6 +45,7 @@ pub struct Backend {
     pub(super) workers: tokio::runtime::Runtime,
     pub(super) virtual_files: Option<VirtualFiles>,
     pub(super) readonly_warnings: FxHashSet<Url>,
+    pub(super) relative_watch_patterns: bool,
     pub(super) definition_link_support: bool,
     pub(super) doc_nav_tx: Option<broadcast::Sender<String>>,
     pub(super) doc_reload_tx: Option<broadcast::Sender<String>>,
@@ -65,13 +66,7 @@ impl Backend {
         docs_url: Option<String>,
     ) -> Self {
         let db = DriverDataBase::default();
-        let mut virtual_files = VirtualFiles::new("fe-language-server-").ok();
-        if let Some(vfs) = virtual_files.as_mut()
-            && let Err(e) = materialize_builtins(vfs, &db)
-        {
-            tracing::warn!("failed to materialize builtins: {e}");
-            virtual_files = None;
-        }
+        let virtual_files = VirtualFiles::new(&db);
 
         let workers = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -85,6 +80,7 @@ impl Backend {
             virtual_files,
             readonly_warnings: FxHashSet::default(),
             definition_link_support: false,
+            relative_watch_patterns: false,
             doc_nav_tx,
             doc_reload_tx,
             doc_reload_generation: Arc::new(AtomicU64::new(0)),
@@ -138,8 +134,8 @@ impl Backend {
             .is_some_and(|vfs| vfs.is_virtual_uri(uri))
     }
 
-    pub fn virtual_files_mut(&mut self) -> Option<&mut VirtualFiles> {
-        self.virtual_files.as_mut()
+    pub fn virtual_files(&self) -> Option<&VirtualFiles> {
+        self.virtual_files.as_ref()
     }
 
     pub fn supports_definition_link(&self) -> bool {

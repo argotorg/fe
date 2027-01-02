@@ -1,0 +1,8 @@
+/// Interfaces to the GPU compute target.
+
+/// The GPU root effect. Entries on the GPU target receive its root-only
+/// capabilities by declaring them in `uses`; nothing else can create one.
+/// It does not implement `std::native::HostCapabilitySeal` or `std::root::U64`.
+pub struct Host { unsafe seal: Private }
+
+struct Private {}

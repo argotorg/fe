@@ -1,0 +1,67 @@
+// Refuses every written form of a family for a trait whose const parameter type
+// mentions the trait's own generic parameters or `Self`.
+trait K {
+    const V: usize
+}
+
+struct Arr<const X: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const X: usize> HasA for Arr<X> {
+    type A = u8
+}
+
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+
+trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+
+trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+
+trait DepSelf<const N: <Arr<{ Self::V }> as HasA>::A>: K {}
+trait DepConst<const M: usize, const N: <Arr<{ M + 1 }> as HasA>::A> {}
+trait DepAssoc<const N: A> {
+    type A
+}
+
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, S> = Req<P<S>>
+
+trait Marker {}
+trait Derive<P: * -> Constraint> {}
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+
+// Zero, one, and all written arguments, unapplied and applied.
+type ZeroUnapplied = Fam<trait TrDef>
+type OneUnapplied = Fam<trait TrDef<One>>
+type AllUnapplied = Fam<trait TrDef<One, 1>>
+type ZeroApplied = App<trait TrDef, u8>
+type OneApplied = App<trait TrDef<One>, u8>
+type AllApplied = App<trait TrDef<One, 1>, u8>
+
+// Through defaults, signatures, fields, impls, bounds, where subjects, calls, lets, closures.
+struct DefaultParam<X = Fam<trait TrDef<One>>> {}
+fn in_fn(_ x: Fam<trait TrWhere<One, 1>>) {}
+struct InField { x: Fam<trait TrWhere<One, 1>> }
+impl Marker for Fam<trait TrWhere<One, 1>> {}
+impl Derive<trait TrWhere<One, 1>> for One {}
+struct InWhere<T> where Fam<trait TrWhere<One, 1>>: Marker {}
+fn in_call() {
+    require<Fam<trait TrWhere<One, 1>>>()
+}
+fn in_body() {
+    let _x: Fam<trait TrWhere<One, 1>> = Fam {}
+    let _c = |_y: Fam<trait TrWhere<One, 1>>| {}
+}
+
+// Non-closed via `Self`, another const parameter, or bare associated type.
+type ViaSelf = Fam<trait DepSelf<1>>
+type ViaConst = Fam<trait DepConst<1, 2>>
+type ViaAssoc = Fam<trait DepAssoc<1>>

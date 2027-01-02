@@ -1,0 +1,30 @@
+struct Id<A> {
+    val: A,
+}
+
+struct Comp<F: * -> *, G: * -> *, A> {
+    inner: F<G<A>>,
+}
+
+struct BadField {
+    ctor: Type<* -> *>,
+}
+
+fn bad_return_hk() -> Type {
+    Id
+}
+
+fn bad_comp_arg(_ t: Type, _ h: Type<* -> *>) -> Type<* -> *> {
+    Comp<t, h>
+}
+
+fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Id
+    } else {
+        let prev = rpow(h, n - 1)
+        Comp<prev, h>
+    }
+}
+
+type BadCall = rpow(u256, 0)<u256>

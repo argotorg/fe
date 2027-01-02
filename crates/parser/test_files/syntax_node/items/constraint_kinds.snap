@@ -1,0 +1,183 @@
+---
+source: crates/parser/tests/syntax_node.rs
+expression: node
+input_file: test_files/syntax_node/items/constraint_kinds.fe
+---
+Root@0..258
+  ItemList@0..257
+    Item@0..19
+      Trait@0..19
+        TraitKw@0..5 "trait"
+        WhiteSpace@5..6 " "
+        Ident@6..16 "Constraint"
+        WhiteSpace@16..17 " "
+        TraitItemList@17..19
+          LBrace@17..18 "{"
+          RBrace@18..19 "}"
+    Newline@19..21 "\n\n"
+    Item@21..51
+      Func@21..51
+        FnKw@21..23 "fn"
+        WhiteSpace@23..24 " "
+        FuncSignature@24..48
+          Ident@24..31 "bounded"
+          GenericParamList@31..46
+            Lt@31..32 "<"
+            TypeGenericParam@32..45
+              Ident@32..33 "T"
+              TypeBoundList@33..45
+                Colon@33..34 ":"
+                WhiteSpace@34..35 " "
+                TypeBound@35..45
+                  TraitRef@35..45
+                    Path@35..45
+                      PathSegment@35..45
+                        Ident@35..45 "Constraint"
+            Gt@45..46 ">"
+          FuncParamList@46..48
+            LParen@46..47 "("
+            RParen@47..48 ")"
+        WhiteSpace@48..49 " "
+        BlockExpr@49..51
+          LBrace@49..50 "{"
+          RBrace@50..51 "}"
+    Newline@51..53 "\n\n"
+    Item@53..89
+      Struct@53..89
+        StructKw@53..59 "struct"
+        WhiteSpace@59..60 " "
+        Ident@60..66 "Family"
+        GenericParamList@66..86
+          Lt@66..67 "<"
+          TypeGenericParam@67..85
+            Ident@67..68 "P"
+            TypeBoundList@68..85
+              Colon@68..69 ":"
+              WhiteSpace@69..70 " "
+              TypeBound@70..85
+                KindBoundAbs@70..85
+                  KindBoundMono@70..71
+                    Star@70..71 "*"
+                  WhiteSpace@71..72 " "
+                  Arrow@72..74 "->"
+                  WhiteSpace@74..75 " "
+                  KindBoundMono@75..85
+                    Ident@75..85 "Constraint"
+          Gt@85..86 ">"
+        WhiteSpace@86..87 " "
+        RecordFieldDefList@87..89
+          LBrace@87..88 "{"
+          RBrace@88..89 "}"
+    Newline@89..91 "\n\n"
+    Item@91..122
+      Struct@91..122
+        StructKw@91..97 "struct"
+        WhiteSpace@97..98 " "
+        Ident@98..102 "Goal"
+        GenericParamList@102..119
+          Lt@102..103 "<"
+          TypeGenericParam@103..118
+            Ident@103..104 "G"
+            TypeBoundList@104..118
+              Colon@104..105 ":"
+              WhiteSpace@105..106 " "
+              TypeBound@106..118
+                LParen@106..107 "("
+                KindBoundMono@107..117
+                  Ident@107..117 "Constraint"
+                RParen@117..118 ")"
+          Gt@118..119 ">"
+        WhiteSpace@119..120 " "
+        RecordFieldDefList@120..122
+          LBrace@120..121 "{"
+          RBrace@121..122 "}"
+    Newline@122..124 "\n\n"
+    Item@124..158
+      Struct@124..158
+        StructKw@124..130 "struct"
+        WhiteSpace@130..131 " "
+        Ident@131..135 "Bare"
+        GenericParamList@135..155
+          Lt@135..136 "<"
+          TypeGenericParam@136..154
+            Ident@136..137 "F"
+            TypeBoundList@137..154
+              Colon@137..138 ":"
+              WhiteSpace@138..139 " "
+              TypeBound@139..154
+                KindBoundAbs@139..154
+                  KindBoundMono@139..149
+                    Ident@139..149 "Constraint"
+                  WhiteSpace@149..150 " "
+                  Arrow@150..152 "->"
+                  WhiteSpace@152..153 " "
+                  KindBoundMono@153..154
+                    Star@153..154 "*"
+          Gt@154..155 ">"
+        WhiteSpace@155..156 " "
+        RecordFieldDefList@156..158
+          LBrace@156..157 "{"
+          RBrace@157..158 "}"
+    Newline@158..160 "\n\n"
+    Item@160..205
+      Struct@160..205
+        StructKw@160..166 "struct"
+        WhiteSpace@166..167 " "
+        Ident@167..180 "Parenthesized"
+        GenericParamList@180..202
+          Lt@180..181 "<"
+          TypeGenericParam@181..201
+            Ident@181..182 "F"
+            TypeBoundList@182..201
+              Colon@182..183 ":"
+              WhiteSpace@183..184 " "
+              TypeBound@184..201
+                KindBoundAbs@184..201
+                  LParen@184..185 "("
+                  KindBoundMono@185..195
+                    Ident@185..195 "Constraint"
+                  RParen@195..196 ")"
+                  WhiteSpace@196..197 " "
+                  Arrow@197..199 "->"
+                  WhiteSpace@199..200 " "
+                  KindBoundMono@200..201
+                    Star@200..201 "*"
+          Gt@201..202 ">"
+        WhiteSpace@202..203 " "
+        RecordFieldDefList@203..205
+          LBrace@203..204 "{"
+          RBrace@204..205 "}"
+    Newline@205..207 "\n\n"
+    Item@207..257
+      Struct@207..257
+        StructKw@207..213 "struct"
+        WhiteSpace@213..214 " "
+        Ident@214..220 "Longer"
+        GenericParamList@220..254
+          Lt@220..221 "<"
+          TypeGenericParam@221..253
+            Ident@221..222 "F"
+            TypeBoundList@222..253
+              Colon@222..223 ":"
+              WhiteSpace@223..224 " "
+              TypeBound@224..253
+                KindBoundAbs@224..253
+                  KindBoundMono@224..234
+                    Ident@224..234 "Constraint"
+                  WhiteSpace@234..235 " "
+                  Arrow@235..237 "->"
+                  KindBoundAbs@237..253
+                    WhiteSpace@237..238 " "
+                    KindBoundMono@238..248
+                      Ident@238..248 "Constraint"
+                    WhiteSpace@248..249 " "
+                    Arrow@249..251 "->"
+                    WhiteSpace@251..252 " "
+                    KindBoundMono@252..253
+                      Star@252..253 "*"
+          Gt@253..254 ">"
+        WhiteSpace@254..255 " "
+        RecordFieldDefList@255..257
+          LBrace@255..256 "{"
+          RBrace@256..257 "}"
+  Newline@257..258 "\n"

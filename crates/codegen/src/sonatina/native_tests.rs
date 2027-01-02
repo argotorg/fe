@@ -7,9 +7,11 @@ use sonatina_ir::{Linkage, ir_writer::ModuleWriter};
 
 use super::{
     LowerError, NativePanics, create_native_isa, debug_ensure_module_sonatina_ir_valid,
-    format_cranelift_errors, lower_runtime, remove_unreachable_functions, to_sonatina_opt_level,
+    finalize_module_panic_state, format_cranelift_errors, lower_runtime,
+    remove_unreachable_functions, to_sonatina_opt_level,
 };
 use crate::{ExpectedRevert, OptLevel, test_output::runtime_test_root_metadata};
+use sonatina_ir::isa::Isa;
 
 #[derive(Debug)]
 pub struct NativeTestEntry {
@@ -43,9 +45,9 @@ pub fn emit_test_suite_native(
     for &object in package.root_objects(db) {
         for section in object.sections(db) {
             let metadata = runtime_test_root_metadata(db, section.entry.owner(db))?;
-            if metadata.initial_balance.is_some() {
+            if let Some(arg) = metadata.evm_only_arg() {
                 return Err(LowerError::Unsupported(format!(
-                    "native test `{}` cannot use the EVM `balance` attribute",
+                    "native test `{}` cannot use the EVM `{arg}` attribute",
                     metadata.name
                 )));
             }
@@ -87,6 +89,8 @@ pub fn emit_test_suite_native(
     let mut compile = Compile::new(module, CraneliftObjectBackend::new())
         .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    let isa = create_native_isa()?;
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     debug_ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = emit_ir.then(|| ModuleWriter::new(compile.module()).dump_string());
     let object = compile

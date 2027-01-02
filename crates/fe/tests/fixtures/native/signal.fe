@@ -1,0 +1,239 @@
+use core::MemBuffer
+use std::env::Args
+use std::io::{ErrorKind, Stdin, StdinReader, Stdout}
+use std::net::{Events, Interest, IpAddr, Ipv4Addr, Net, Poller, SocketAddr}
+use std::signal::{Signal, SignalQueue, Signals}
+use std::time::{Clock, Duration}
+
+pub fn main() -> i32
+uses (out: mut Stdout, input: mut Stdin, args: Args, net: mut Net, clock: Clock, sig: mut Signals)
+{
+    let mode = args.get(1)
+    if mode == "poll" {
+        run_poll()
+    } else if mode == "coalesce" {
+        run_coalesce()
+    } else if mode == "discard" {
+        run_discard()
+    } else if mode == "invalid-member" {
+        run_invalid_member()
+    } else if mode == "release-hold" {
+        run_release_hold()
+    } else if mode == "drop" {
+        run_drop()
+    } else if mode == "dup-drop" {
+        run_dup_drop()
+    } else if mode == "multi-drop" {
+        run_multi_drop()
+    } else if mode == "nested-release-drop" {
+        run_nested_release_drop()
+    } else {
+        1
+    }
+}
+
+fn wait_go() uses (input: mut Stdin) {
+    var reader = StdinReader::new()
+    var line = MemBuffer::empty()
+    let _ = reader.read_line(mut line)
+}
+
+// Watches `SignalQueue` and a loopback `TcpListener` in one `Poller<SignalQueue>`.
+fn run_poll() -> i32 uses (out: mut Stdout, net: mut Net, sig: mut Signals) {
+    var signals = sig
+        .queue(
+            [Signal::User1, Signal::User2, Signal::Interrupt, Signal::Terminate],
+        )
+        .unwrap()
+    var listener = net.listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap()
+    listener.set_nonblocking(true).unwrap()
+    let port = listener.local_addr().unwrap().port()
+
+    var poller: Poller<SignalQueue> = Poller::new().unwrap()
+    let sig_tok = poller.add(signals, Interest::READABLE).unwrap()
+    let tcp_tok = unsafe { poller.add_raw(listener.as_raw_fd(), Interest::READABLE) }.unwrap()
+
+    println!("ready ", port)
+
+    var events = Events::with_capacity(4)
+    var saw_tcp = false
+    var saw_usr1 = false
+    var saw_usr2 = false
+    var saw_int = false
+    var saw_term = false
+    while !(saw_tcp && saw_usr1 && saw_usr2 && saw_int && saw_term) {
+        let count = poller.wait(mut events, Option::Some(Duration::from_secs(5))).unwrap()
+        core::assert(count > 0)
+        for i in 0 .. count {
+            let tok = events.get(i).token()
+            if tok == tcp_tok {
+                let (_, _) = listener.accept().unwrap()
+                saw_tcp = true
+            } else if tok == sig_tok {
+                match poller.get(sig_tok) {
+                    Option::Some(mut queue) => {
+                        while true {
+                            match queue.next().unwrap() {
+                                Option::Some(s) => {
+                                    println!("sig ", s)
+                                    if s == Signal::User1 {
+                                        saw_usr1 = true
+                                    } else if s == Signal::User2 {
+                                        saw_usr2 = true
+                                    } else if s == Signal::Interrupt {
+                                        saw_int = true
+                                    } else if s == Signal::Terminate {
+                                        saw_term = true
+                                    }
+                                },
+                                Option::None => {
+                                    break
+                                },
+                            }
+                        }
+                    },
+                    Option::None => core::assert(false),
+                }
+            }
+        }
+    }
+    match poller.get(sig_tok) {
+        Option::Some(mut queue) => core::assert(queue.next().unwrap().is_none()),
+        Option::None => core::assert(false),
+    }
+    core::assert(poller.remove_raw(tcp_tok))
+    println!("ok")
+    0
+}
+
+// Verifies repeated deliveries of the same signal coalesce to a single `next()`.
+fn run_coalesce() -> i32
+uses (out: mut Stdout, input: mut Stdin, sig: mut Signals)
+{
+    var signals = sig.queue([Signal::User1]).unwrap()
+    println!("ready")
+    wait_go()
+    let first = signals.next().unwrap()
+    let second = signals.next().unwrap()
+    core::assert(first.is_some() && first.unwrap() == Signal::User1)
+    core::assert(second.is_none())
+    println!("ok")
+    0
+}
+
+// Verifies `discard(Signal::User2)` removes pending `User2` while keeping `User1`.
+fn run_discard() -> i32
+uses (out: mut Stdout, input: mut Stdin, sig: mut Signals)
+{
+    var signals = sig.queue([Signal::User1, Signal::User2]).unwrap()
+    println!("ready")
+    wait_go()
+    signals.discard(Signal::User2).unwrap()
+    let first = signals.next().unwrap()
+    let second = signals.next().unwrap()
+    core::assert(first.is_some() && first.unwrap() == Signal::User1)
+    core::assert(second.is_none())
+    println!("ok")
+    0
+}
+
+// Verifies `release`, `hold`, and `discard` return `InvalidInput` for unwatched signals.
+fn run_invalid_member() -> i32 uses (out: mut Stdout, sig: mut Signals) {
+    var signals = sig.queue([Signal::User1]).unwrap()
+    core::assert(is_invalid_input(signals.release(Signal::User2)))
+    core::assert(is_invalid_input(signals.hold(Signal::User2)))
+    core::assert(is_invalid_input(signals.discard(Signal::User2)))
+    println!("ok")
+    0
+}
+
+fn is_invalid_input(_ result: Result<std::io::Error, ()>) -> bool {
+    match result {
+        Result::Err(e) => match e.kind() {
+            ErrorKind::InvalidInput => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+// Verifies `release` -> `hold` -> `release` restores default termination on `SIGUSR1`.
+fn run_release_hold() -> i32
+uses (out: mut Stdout, input: mut Stdin, clock: Clock, sig: mut Signals)
+{
+    var signals = sig.queue([Signal::User1]).unwrap()
+    println!("ready")
+    wait_go()
+    core::assert(signals.next().unwrap().unwrap() == Signal::User1)
+    signals.release(Signal::User1).unwrap()
+    signals.hold(Signal::User1).unwrap()
+    println!("held")
+    wait_go()
+    core::assert(signals.next().unwrap().unwrap() == Signal::User1)
+    signals.release(Signal::User1).unwrap()
+    println!("released")
+    clock.sleep(Duration::from_secs(5))
+    0
+}
+
+// Verifies `Drop` drains pending signals and restores default termination.
+fn run_drop() -> i32
+uses (out: mut Stdout, input: mut Stdin, clock: Clock, sig: mut Signals)
+{
+    // Also exercise `queue_slice`.
+    var watched: core::MemVec<Signal> = core::MemVec::new()
+    watched.push(Signal::Interrupt)
+    let signals = sig.queue_slice(watched.as_slice()).unwrap()
+    println!("ready")
+    wait_go()
+    core::mem::drop(signals)
+    println!("dropped")
+    clock.sleep(Duration::from_secs(5))
+    0
+}
+
+// Verifies duplicate signals in `queue([Interrupt, Interrupt])` still restore on `Drop`.
+fn run_dup_drop() -> i32
+uses (out: mut Stdout, input: mut Stdin, clock: Clock, sig: mut Signals)
+{
+    let signals = sig.queue([Signal::Interrupt, Signal::Interrupt]).unwrap()
+    println!("ready")
+    wait_go()
+    core::mem::drop(signals)
+    println!("dropped")
+    clock.sleep(Duration::from_secs(5))
+    0
+}
+
+// Verifies dropping one `SignalQueue` keeps another live queue's mask intact.
+fn run_multi_drop() -> i32 uses (out: mut Stdout, input: mut Stdin, sig: mut Signals) {
+    let first = sig.queue([Signal::User1]).unwrap()
+    var second = sig.queue([Signal::User2]).unwrap()
+    core::mem::drop(first)
+    println!("ready")
+    wait_go()
+    let got = second.next().unwrap()
+    core::assert(got.is_some() && got.unwrap() == Signal::User2)
+    println!("ok")
+    0
+}
+
+// Verifies releasing a signal on an inner queue then dropping it restores
+// protection for an outer queue watching the same signal, and that `release`
+// followed by `hold` does not leave stale reblock state behind.
+fn run_nested_release_drop() -> i32 uses (out: mut Stdout, input: mut Stdin, sig: mut Signals) {
+    var outer = sig.queue([Signal::User1]).unwrap()
+    var inner_hold = sig.queue([Signal::User1]).unwrap()
+    inner_hold.release(Signal::User1).unwrap()
+    inner_hold.hold(Signal::User1).unwrap()
+    core::mem::drop(inner_hold)
+    var inner = sig.queue([Signal::User1]).unwrap()
+    inner.release(Signal::User1).unwrap()
+    core::mem::drop(inner)
+    println!("ready")
+    wait_go()
+    let got = outer.next().unwrap()
+    core::assert(got.is_some() && got.unwrap() == Signal::User1)
+    println!("ok")
+    0
+}

@@ -47,6 +47,11 @@ pub trait SolPacked {
     const BITS: u256
     fn to_packed(own self) -> u256
     fn from_packed(_ bits: u256) -> Self
+
+    /// The full word stored and indexed by `SolEnumerableSet`. Its low
+    /// `BITS` bits must decode to this value. Keep this word stable across
+    /// upgrades. Signed integers sign-extend it to match existing entries.
+    fn to_set_word(own self) -> u256 { self.to_packed() }
 }
 
 /// Marker for the std Solidity value types whose `SolPacked` encoding is
@@ -329,32 +334,52 @@ impl SolPacked for u256 {
 
 impl SolPacked for i8 {
     const BITS: u256 = 8
-    fn to_packed(own self) -> u256 { self.downcast_unchecked() }
+    fn to_packed(own self) -> u256 {
+        let bits: u8 = self.downcast_unchecked()
+        bits as u256
+    }
     fn from_packed(_ bits: u256) -> Self { sign_extended(bits, width: 8).downcast_truncate() }
+    fn to_set_word(own self) -> u256 { self.downcast_unchecked() }
 }
 
 impl SolPacked for i16 {
     const BITS: u256 = 16
-    fn to_packed(own self) -> u256 { self.downcast_unchecked() }
+    fn to_packed(own self) -> u256 {
+        let bits: u16 = self.downcast_unchecked()
+        bits as u256
+    }
     fn from_packed(_ bits: u256) -> Self { sign_extended(bits, width: 16).downcast_truncate() }
+    fn to_set_word(own self) -> u256 { self.downcast_unchecked() }
 }
 
 impl SolPacked for i32 {
     const BITS: u256 = 32
-    fn to_packed(own self) -> u256 { self.downcast_unchecked() }
+    fn to_packed(own self) -> u256 {
+        let bits: u32 = self.downcast_unchecked()
+        bits as u256
+    }
     fn from_packed(_ bits: u256) -> Self { sign_extended(bits, width: 32).downcast_truncate() }
+    fn to_set_word(own self) -> u256 { self.downcast_unchecked() }
 }
 
 impl SolPacked for i64 {
     const BITS: u256 = 64
-    fn to_packed(own self) -> u256 { self.downcast_unchecked() }
+    fn to_packed(own self) -> u256 {
+        let bits: u64 = self.downcast_unchecked()
+        bits as u256
+    }
     fn from_packed(_ bits: u256) -> Self { sign_extended(bits, width: 64).downcast_truncate() }
+    fn to_set_word(own self) -> u256 { self.downcast_unchecked() }
 }
 
 impl SolPacked for i128 {
     const BITS: u256 = 128
-    fn to_packed(own self) -> u256 { self.downcast_unchecked() }
+    fn to_packed(own self) -> u256 {
+        let bits: u128 = self.downcast_unchecked()
+        bits as u256
+    }
     fn from_packed(_ bits: u256) -> Self { sign_extended(bits, width: 128).downcast_truncate() }
+    fn to_set_word(own self) -> u256 { self.downcast_unchecked() }
 }
 
 impl SolPacked for i256 {

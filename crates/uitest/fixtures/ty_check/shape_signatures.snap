@@ -4,10 +4,10 @@ expression: diags
 input_file: fixtures/ty_check/shape_signatures.fe
 ---
 error[3-0000]: expected `*` kind in this context
-   ┌─ shape_signatures.fe:53:39
+   ┌─ shape_signatures.fe:53:43
    │
 53 │ fn moded_result<D: Driver>(_ d: D) -> ref D::Step<ref> {
-   │                                       ^^^^^^^^^^^^^^^^ expected `*` kind here
+   │                                           ^^^^^^^^^^^^ expected `*` kind here
 
 error[3-0084]: an associated shape needs a mode here
   ┌─ shape_signatures.fe:9:22

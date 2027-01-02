@@ -1,0 +1,37 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_dependent_const_param_order_sub_before.fe
+---
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_order_sub_before.fe:30:19
+   │
+19 │ trait Tr<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                            ---------------------- type of const parameter `N` is declared here
+   ·
+30 │ fn in_fn(_ x: Fam<trait Tr<One, 1>>) {}
+   │                   ^^^^^^^^^^^^^^^^ `Tr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_order_sub_before.fe:31:24
+   │
+19 │ trait Tr<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                            ---------------------- type of const parameter `N` is declared here
+   ·
+31 │ fn in_app_one(_ x: App<trait Tr<One>, u8>) {}
+   │                        ^^^^^^^^^^^^^ `Tr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_order_sub_before.fe:32:25
+   │
+19 │ trait Tr<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                            ---------------------- type of const parameter `N` is declared here
+   ·
+32 │ fn in_app_zero(_ x: App<trait Tr, u8>) {}
+   │                         ^^^^^^^^ `Tr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)

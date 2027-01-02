@@ -268,17 +268,27 @@ impl<'db> AttrArgValue<'db> {
 impl<'db> GenericParamListId<'db> {
     /// Pretty-prints generic parameter list like `<T, U: Trait>`.
     pub fn pretty_print_params(self, db: &'db dyn HirDb) -> String {
-        let params = self.data(db);
+        use itertools::Itertools;
+
+        let ordinary = self
+            .iter_with_ast_indices(db)
+            .map(|(i, param)| (i, param.pretty_print(db)));
+        let kinds = self
+            .kind_params(db)
+            .iter()
+            .enumerate()
+            .map(|(ord, binder)| {
+                let name = unwrap_partial(binder.name, "KindGenericParam::name");
+                (binder.ast_idx(ord), format!("kind {}", name.data(db)))
+            });
+        let params = ordinary
+            .merge_by(kinds, |a, b| a.0 < b.0)
+            .map(|(_, text)| text)
+            .join(", ");
         if params.is_empty() {
             return String::new();
         }
-
-        let params_str = params
-            .iter()
-            .map(|p| p.pretty_print(db))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("<{params_str}>")
+        format!("<{params}>")
     }
 }
 
@@ -340,7 +350,13 @@ impl<'db> TypeBound<'db> {
             }
             TypeBound::Kind(kind) => {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
-                kind.pretty_print()
+                match kind {
+                    // A bare Constraint in a bound names a trait.
+                    KindBound::Constraint | KindBound::Param(_) | KindBound::Shape => {
+                        format!("({})", kind.pretty_print())
+                    }
+                    _ => kind.pretty_print(),
+                }
             }
         }
     }
@@ -351,11 +367,18 @@ impl KindBound {
     pub fn pretty_print(&self) -> String {
         match self {
             KindBound::Mono => "*".to_string(),
+            KindBound::Constraint => "Constraint".to_string(),
             KindBound::Shape => "shape".to_string(),
+            KindBound::Param(name) => name.to_string(),
             KindBound::Abs(lhs, rhs) => {
-                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs").pretty_print();
+                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs");
                 let rhs = unwrap_partial_ref(rhs, "KindBound::Abs rhs").pretty_print();
-                format!("{lhs} -> {rhs}")
+                let lhs_str = lhs.pretty_print();
+                if matches!(lhs.as_ref(), KindBound::Abs(..)) {
+                    format!("({lhs_str}) -> {rhs}")
+                } else {
+                    format!("{lhs_str} -> {rhs}")
+                }
             }
         }
     }
@@ -907,6 +930,18 @@ impl<'db> Expr<'db> {
                     format!("{{ {} }}", expr_ref.pretty_print(db, body, indent))
                 };
                 format!("with ({bindings_str}) {body_str}")
+            }
+
+            Expr::ItemQuote { holes, .. } => {
+                let holes_str = holes
+                    .iter()
+                    .map(|(h, _)| {
+                        unwrap_partial_ref(h.data(db, body), "ItemQuote::hole")
+                            .pretty_print(db, body, indent)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("quote {{ /* holes: {holes_str} */ }}")
             }
         }
     }
@@ -1857,7 +1892,12 @@ impl<'db> Mod<'db> {
         let name = unwrap_partial(self.name(db), "Mod::name");
         result.push_str(name.data(db));
 
-        // Body
+        // Body or generator expression
+        if let Some(body) = self.generate_body_item(db) {
+            result.push_str(" = ");
+            result.push_str(&body.pretty_print(db));
+            return result;
+        }
         result.push_str(" {\n");
 
         let items: Vec<_> = self.children_non_nested(db).collect();
@@ -1878,11 +1918,32 @@ impl<'db> TopLevelMod<'db> {
     }
 }
 
+/// Returns the block-level `#[import(module = "...")]` module inherited by
+/// `func`, if it came from an attributed `extern` block rather than specifying
+/// `module = ...` directly on its own `#[import(...)]` attribute.
+fn inherited_extern_import_module<'db>(
+    db: &'db dyn HirDb,
+    func: Func<'db>,
+) -> Option<StringId<'db>> {
+    let module = func.extern_import(db)?.module?;
+    let has_own_module = func
+        .attributes(db)
+        .get_attr(db, "import")
+        .is_some_and(|attr| {
+            attr.args
+                .iter()
+                .any(|arg| arg.key_str(db) == Some("module"))
+        });
+    (!has_own_module).then_some(module)
+}
+
 /// Prints a list of items, grouping extern functions into extern blocks.
 ///
 /// Extern functions are functions without bodies at module level.
-/// They are grouped together and printed inside `extern { ... }` blocks.
-/// Consecutive `use` statements are printed without blank lines between them.
+/// They are grouped together and printed inside `extern { ... }` blocks,
+/// splitting whenever the inherited `#[import(module = "...")]` block module
+/// changes. Consecutive `use` statements are printed without blank lines
+/// between them.
 fn print_items_with_extern_blocks<'db>(
     result: &mut String,
     db: &'db dyn HirDb,
@@ -1891,10 +1952,12 @@ fn print_items_with_extern_blocks<'db>(
 ) {
     let mut first = true;
     let mut prev_was_use = false;
+    let mut extern_block_module: Option<StringId<'db>> = None;
     let mut extern_funcs: Vec<Func<'db>> = Vec::new();
 
     // Helper to flush accumulated extern functions
     let flush_extern_funcs = |result: &mut String,
+                              extern_block_module: &mut Option<StringId<'db>>,
                               extern_funcs: &mut Vec<Func<'db>>,
                               first: &mut bool,
                               indent_level: usize| {
@@ -1907,6 +1970,11 @@ fn print_items_with_extern_blocks<'db>(
         }
         *first = false;
 
+        if let Some(module) = extern_block_module.take() {
+            let escaped = LitKind::String(module).pretty_print(db);
+            result.push_str(&indent_str(indent_level));
+            result.push_str(&format!("#[import(module = {escaped})]\n"));
+        }
         result.push_str(&indent_str(indent_level));
         result.push_str("extern {\n");
         for func in extern_funcs.drain(..) {
@@ -1917,17 +1985,39 @@ fn print_items_with_extern_blocks<'db>(
     };
 
     for item in items {
+        // Anonymous body nodes (such as `mod name = <expr>` generator bodies)
+        // are not standalone printable declarations.
+        if matches!(item, ItemKind::Body(_)) {
+            continue;
+        }
         // Check if this is an extern function (function declared within an `extern { ... }` block)
         if let ItemKind::Func(func) = item
             && func.is_extern(db)
             && func.body(db).is_none()
         {
+            let block_module = inherited_extern_import_module(db, *func);
+            if !extern_funcs.is_empty() && extern_block_module != block_module {
+                flush_extern_funcs(
+                    result,
+                    &mut extern_block_module,
+                    &mut extern_funcs,
+                    &mut first,
+                    indent_level,
+                );
+            }
+            extern_block_module = block_module;
             extern_funcs.push(*func);
             continue;
         }
 
         // Flush any accumulated extern functions before printing a regular item
-        flush_extern_funcs(result, &mut extern_funcs, &mut first, indent_level);
+        flush_extern_funcs(
+            result,
+            &mut extern_block_module,
+            &mut extern_funcs,
+            &mut first,
+            indent_level,
+        );
 
         let is_use = matches!(item, ItemKind::Use(_));
 
@@ -1947,5 +2037,11 @@ fn print_items_with_extern_blocks<'db>(
     }
 
     // Flush any remaining extern functions at the end
-    flush_extern_funcs(result, &mut extern_funcs, &mut first, indent_level);
+    flush_extern_funcs(
+        result,
+        &mut extern_block_module,
+        &mut extern_funcs,
+        &mut first,
+        indent_level,
+    );
 }

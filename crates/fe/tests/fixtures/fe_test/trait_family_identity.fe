@@ -1,0 +1,32 @@
+trait Eq {}
+trait Fixed<const N: usize = 4> {}
+trait Tagged<const N: usize = { 2 + 2 }> {}
+struct Family<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type ForField<P: * -> Constraint, T> = Req<P<T>>
+
+trait Marker {
+    const fn id() -> u256
+}
+impl<P: * -> Constraint, T> Marker for Req<P<T>> {
+    const fn id() -> u256 { 5 }
+}
+
+// A family is the trait reference as written: a written constant evaluates, an
+// omitted argument is not filled in.
+fn same_spelling(_ x: own Family<trait Fixed>) -> Family<trait Fixed> { x }
+fn to_written(_ x: own Family<trait Tagged<{ 2 + 2 }>>) -> Family<trait Tagged<4>> { x }
+fn take<P: * -> Constraint, T>(_ r: Req<P<T>>) -> u256 { Req<P<T>>::id() }
+const fn via_generic<P: * -> Constraint, T>() -> u256 { Req<P<T>>::id() }
+
+#[test]
+fn trait_family_identity() {
+    let f: Family<trait Fixed> = Family {}
+    let _g = same_spelling(f)
+    let t: Family<trait Tagged<{ 2 + 2 }>> = Family {}
+    let _u = to_written(t)
+    assert(ForField<trait Eq, u8>::id() == 5)
+    assert(via_generic<trait Eq, u8>() == 5)
+    let r: ForField<trait Eq, u8> = Req {}
+    assert(take(r) == 5)
+}

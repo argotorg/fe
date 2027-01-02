@@ -91,6 +91,10 @@ impl<'db> GenericArgListId<'db> {
                         }
                         GenericArg::Mode(mode) => mode.keyword().to_string(),
                         GenericArg::Infer => "_".to_string(),
+                        GenericArg::Kind(kind) => match kind {
+                            Partial::Present(k) => k.pretty_print(),
+                            Partial::Absent => "<missing>".into(),
+                        },
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -99,15 +103,55 @@ impl<'db> GenericArgListId<'db> {
     }
 }
 
+/// A universal kind binder declared in a generic parameter list (`kind K`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct KindGenericParam<'db> {
+    pub name: Partial<IdentId<'db>>,
+    /// Number of ordinary parameters before this binder. Zero for a valid header.
+    pub ordinary_before: usize,
+}
+
+impl KindGenericParam<'_> {
+    pub fn ast_idx(&self, ordinal: usize) -> usize {
+        self.ordinary_before + ordinal
+    }
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct GenericParamListId<'db> {
     pub data: Vec<GenericParam<'db>>,
+    pub kind_params: Vec<KindGenericParam<'db>>,
 }
 
-impl GenericParamListId<'_> {
+impl<'db> GenericParamListId<'db> {
     pub fn len(&self, db: &dyn HirDb) -> usize {
         self.data(db).len()
+    }
+
+    /// Whether the source header declares any ordinary or kind parameter.
+    pub fn has_declared_params(self, db: &dyn HirDb) -> bool {
+        !self.data(db).is_empty() || !self.kind_params(db).is_empty()
+    }
+
+    /// Pairs each ordinary parameter with its index in the source AST list.
+    pub fn iter_with_ast_indices(
+        self,
+        db: &'db dyn HirDb,
+    ) -> impl Iterator<Item = (usize, &'db GenericParam<'db>)> + 'db {
+        let kind_params = self.kind_params(db);
+        // A leading group shifts every ordinary index by the same amount.
+        // Even during error recovery, looking up one parameter with nth()
+        // need not walk the binder prefix again.
+        let interleaved = kind_params.last().is_some_and(|k| k.ordinary_before != 0);
+        self.data(db).iter().enumerate().map(move |(i, param)| {
+            let preceding = if interleaved {
+                kind_params.partition_point(|k| k.ordinary_before <= i)
+            } else {
+                kind_params.len()
+            };
+            (i + preceding, param)
+        })
     }
 }
 
@@ -198,6 +242,7 @@ pub struct GenericParamView<'db> {
     pub param: &'db GenericParam<'db>,
     pub owner: GenericParamOwner<'db>,
     pub idx: usize,
+    pub ast_idx: usize,
 }
 
 impl<'db> GenericParamView<'db> {
@@ -233,6 +278,8 @@ pub enum GenericArg<'db> {
     Mode(TypeMode),
     /// `_`: an argument a call infers, `f<_, u8>(x)`.
     Infer,
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`.
+    Kind(Partial<KindBound>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -284,6 +331,15 @@ pub struct FuncParam<'db> {
 }
 
 impl<'db> FuncParam<'db> {
+    pub(crate) fn label_or_name(&self) -> Option<FuncParamName<'db>> {
+        // A spread's parameters have no labels.
+        if self.is_label_suppressed || self.is_spread() {
+            Some(FuncParamName::Underscore)
+        } else {
+            self.name.to_opt()
+        }
+    }
+
     pub fn label_eagerly(&self) -> Option<IdentId<'db>> {
         (!self.is_label_suppressed)
             .then(|| self.name.to_opt())
@@ -457,8 +513,12 @@ impl<'db> TraitRefId<'db> {
 pub enum KindBound {
     /// `*`
     Mono,
+    /// The kind of a trait obligation.
+    Constraint,
     /// A `shape A` parameter's kind: a callable's parameter list.
     Shape,
+    /// A named kind variable `K` bound by an enclosing `kind K` binder.
+    Param(String),
     /// `* -> *`
     Abs(Partial<Box<KindBound>>, Partial<Box<KindBound>>),
 }

@@ -4,8 +4,7 @@ use hir::analysis::semantic::SemOrigin;
 use hir::analysis::ty::AddressSpace;
 use hir::{
     analysis::ty::{
-        corelib::{resolve_core_trait, resolve_lib_type_path},
-        trait_def::TraitInstId,
+        corelib::resolve_lib_type_path,
         trait_resolution::PredicateListId,
         ty_check::LocalBinding,
         ty_def::{InvalidCause, TyId},
@@ -16,6 +15,7 @@ use hir::{
     },
 };
 
+use crate::runtime::package::guard_value_at_dispatch;
 use crate::{
     db::MirDb,
     instance::{
@@ -29,12 +29,13 @@ use crate::{
         RuntimeExitBehavior, RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLocalRoot,
         RuntimeMemoryLayout, RuntimeParam, RuntimeParamPlan, RuntimePlace, RuntimeReturnPlan,
         RuntimeSyntheticSpec, ScalarClass, ScalarRepr, ScalarRole, TargetRootProviderBinding,
-        TargetRootProviderMaterialization,
+        TargetRootProviderMaterialization, TrapKind,
         lower::{
             abi::runtime_declaration_signature,
             boundary::{RuntimeValueAddress, RuntimeValueSource},
             classify::semantic_return_ty,
             conversion::{RuntimeConversionEmitter, emit_runtime_coercion},
+            inline::inline_projections,
             interface::runtime_visible_binding_plans,
             realize::{
                 RuntimeValueArgSelectionCx, RuntimeValueArgSelector, RuntimeValueUseEmitter,
@@ -48,7 +49,6 @@ use crate::{
                 top_level_class_for_ty_in_env,
             },
         },
-        package::resolve_trait_runtime_instance,
     },
 };
 
@@ -113,6 +113,8 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             "contract code needs the Evm compilation target, not {target:?}"
         )));
     }
+    let projects = matches!(&spec, RuntimeSyntheticSpec::ContractRecvAbi { plan }
+        if plan.input.projects_fields());
     let mut builder = SyntheticBodyBuilder::new(db, instance);
     match spec {
         RuntimeSyntheticSpec::MainRoot { callee, entry_args }
@@ -134,13 +136,19 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             ..
         } => builder.build_contract_init_root(contract, init_abi, runtime_region),
         RuntimeSyntheticSpec::ContractRuntimeRoot {
-            dispatch, default, ..
-        } => builder.build_dispatch_root(&dispatch, default),
+            contract,
+            dispatch,
+            default,
+        } => builder.build_dispatch_root(&dispatch, default, guard_value_at_dispatch(db, contract)),
         RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => {
-            builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty)
+            builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty, false)
         }
     }
-    Ok(builder.finish())
+    let mut body = builder.finish();
+    if projects {
+        inline_projections(db, &mut body)?;
+    }
+    Ok(body)
 }
 
 struct SyntheticBodyBuilder<'db> {
@@ -306,6 +314,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
             blocks: vec![RBlock {
                 stmts: Vec::new(),
                 terminator: RTerminator::Stop,
+                unroll_hint: None,
             }],
         }
     }
@@ -491,21 +500,10 @@ impl<'db> SyntheticBodyBuilder<'db> {
             self.blocks[revert_bb.index()].terminator = RTerminator::RevertEmpty;
             cont_bb = decode_bb;
             let tail_len = self.push_binary_word(decode_bb, ArithBinOp::Sub, code_size, self_len);
-            let tail_ptr = self.push_malloc_bytes(decode_bb, tail_len);
-            self.push_side_effect_builtin(
-                decode_bb,
-                RuntimeBuiltin::CodeCopy {
-                    dst: tail_ptr,
-                    offset: self_len,
-                    len: tail_len,
-                },
-            );
-            let input =
-                self.push_memory_span_value(decode_bb, plan.contract.scope(), tail_ptr, tail_len);
-            let decoder_new =
-                resolve_sol_decoder_new(self.db, plan.contract.scope()).expect("decoder_new");
-            let decoder = self.push_call_result(decode_bb, decoder_new, vec![]);
-            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![decoder, input]) {
+            // The arguments are decoded from the code where they lie.
+            let input = self.push_code_args_value(decode_bb, plan.contract.scope(), self_len);
+            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![input, zero, tail_len])
+            {
                 call_args.extend(self.extract_selected_tuple_fields(
                     decode_bb,
                     decoded,
@@ -529,7 +527,17 @@ impl<'db> SyntheticBodyBuilder<'db> {
                     .checked_mul(32)
                     .expect("code-space byte extent was validated by contract layout"),
             );
-            Some(self.push_malloc_bytes(cont_bb, immut_len))
+            let immut_ptr = self.push_malloc_bytes(cont_bb, immut_len);
+            // Zero the entire immutable buffer so unwritten padding or narrow-field
+            // tail bytes never expose dirty heap memory in deployed bytecode.
+            self.push_side_effect_builtin(
+                cont_bb,
+                RuntimeBuiltin::ZeroMem {
+                    dst: immut_ptr,
+                    len: immut_len,
+                },
+            );
+            Some(immut_ptr)
         };
 
         if let Some(user_init) = plan.user_init {
@@ -568,14 +576,16 @@ impl<'db> SyntheticBodyBuilder<'db> {
         plan: ContractRecvAbiPlan<'db>,
     ) -> Result<(), LowerError> {
         let zero = self.push_const_word(RBlockId::from_u32(0), 0);
-        let cont_bb = if plan.payable {
+        let cont_bb = if plan.payable || guard_value_at_dispatch(self.db, plan.contract) {
             RBlockId::from_u32(0)
         } else {
             self.emit_nonpayable_guard(zero)
         };
 
         let mut call_args = Vec::new();
+        let mut sessions = Vec::new();
         if let RuntimeInputPlan::DecodeHostPayload {
+            fields,
             msg_ty,
             host,
             decode_args_fn,
@@ -584,13 +594,43 @@ impl<'db> SyntheticBodyBuilder<'db> {
         {
             let host = self.emit_target_root_provider(cont_bb, &host)?;
             if let Some(decoded) = self.push_call(cont_bb, decode_args_fn, vec![host]) {
-                call_args.extend(self.extract_selected_tuple_fields(
-                    cont_bb,
-                    decoded,
-                    msg_ty,
-                    plan.contract.scope(),
-                    &projected_fields,
-                ));
+                if fields.is_empty() {
+                    call_args.extend(self.extract_selected_tuple_fields(
+                        cont_bb,
+                        decoded,
+                        msg_ty,
+                        plan.contract.scope(),
+                        &projected_fields,
+                    ));
+                } else {
+                    // The checked input is shared by all fields. A projection stays
+                    // open through the handler, even when later fields are owned.
+                    let mut offset = zero;
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        let value = self.push_call(cont_bb, field.decode, vec![decoded, offset]);
+                        if field
+                            .decode
+                            .key(self.db)
+                            .semantic(self.db)
+                            .is_some_and(|f| f.is_projection(self.db))
+                            && let Some(session) = value
+                        {
+                            sessions.push(session);
+                        }
+                        values.push(value);
+                        if let Some(advance) = field.advance {
+                            offset = self
+                                .push_call(cont_bb, advance, vec![offset])
+                                .expect("field offset");
+                        }
+                    }
+                    call_args.extend(
+                        projected_fields
+                            .iter()
+                            .map(|&index| values[index as usize].expect("visible recv field")),
+                    );
+                }
             }
         }
         call_args.extend(self.owner_call_args(
@@ -601,6 +641,9 @@ impl<'db> SyntheticBodyBuilder<'db> {
         )?);
 
         let ret = self.push_call(cont_bb, plan.user_recv, call_args);
+        for session in sessions.into_iter().rev() {
+            self.push_stmt(cont_bb, RStmt::End { session });
+        }
         match plan.ret {
             RuntimeReturnPlan::Unit => {
                 self.blocks[cont_bb.index()].terminator = RTerminator::ReturnData {
@@ -672,16 +715,8 @@ impl<'db> SyntheticBodyBuilder<'db> {
 
         let immut_slots = self.contract_code_address_space_slots(contract);
         if immut_slots == 0 {
-            self.push_side_effect_builtin(
-                entry,
-                RuntimeBuiltin::CodeCopy {
-                    dst: zero,
-                    offset: runtime_offset,
-                    len: runtime_len,
-                },
-            );
-            self.blocks[entry.index()].terminator = RTerminator::ReturnData {
-                offset: zero,
+            self.blocks[entry.index()].terminator = RTerminator::ReturnCode {
+                offset: runtime_offset,
                 len: runtime_len,
             };
             return;
@@ -818,18 +853,36 @@ impl<'db> SyntheticBodyBuilder<'db> {
         &mut self,
         dispatch: &[crate::runtime::DispatchArm<'db>],
         default: DispatchDefault<'db>,
+        guard_value: bool,
     ) {
-        let four = self.push_const_word(RBlockId::from_u32(0), 4);
-        let calldata_size = self.push_builtin_value(
-            RBlockId::from_u32(0),
-            TyId::u256(self.db),
-            RuntimeClass::Scalar(word_scalar_class()),
-            RuntimeBuiltin::CallDataSize,
-        );
-        let short_calldata =
-            self.push_bool_binary(RBlockId::from_u32(0), CompBinOp::Lt, calldata_size, four);
-        let selector_bb = self.new_block();
+        let entry = RBlockId::from_u32(0);
+        let entry = if guard_value {
+            let zero = self.push_const_word(entry, 0);
+            self.emit_nonpayable_guard(zero)
+        } else {
+            entry
+        };
+        // CALLDATALOAD right-pads short inputs with zeros. A prefix shorter
+        // than four bytes can only match a selector whose final byte is zero.
+        // Otherwise the switch itself sends every short call to the default.
+        let check_len = dispatch.iter().any(|arm| arm.selector & 0xff == 0);
+        let selector_bb = if check_len { self.new_block() } else { entry };
         let default_bb = self.new_block();
+        if check_len {
+            let four = self.push_const_word(entry, 4);
+            let calldata_size = self.push_builtin_value(
+                entry,
+                TyId::u256(self.db),
+                RuntimeClass::Scalar(word_scalar_class()),
+                RuntimeBuiltin::CallDataSize,
+            );
+            let short = self.push_bool_binary(entry, CompBinOp::Lt, calldata_size, four);
+            self.blocks[entry.index()].terminator = RTerminator::Branch {
+                cond: short,
+                then_bb: default_bb,
+                else_bb: selector_bb,
+            };
+        }
         let selector = self.push_builtin_value(
             selector_bb,
             TyId::u256(self.db),
@@ -851,11 +904,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 callee: wrapper,
                 args: Box::default(),
             },
-        };
-        self.blocks[0].terminator = RTerminator::Branch {
-            cond: short_calldata,
-            then_bb: default_bb,
-            else_bb: selector_bb,
         };
         self.blocks[selector_bb.index()].terminator = RTerminator::SwitchScalar {
             discr: selector,
@@ -916,10 +964,10 @@ impl<'db> SyntheticBodyBuilder<'db> {
     ) -> Result<RLocalId, LowerError> {
         let root = match binding.materialization {
             TargetRootProviderMaterialization::MemoryObject { layout } => {
-                self.push_zeroed_memory_object_ref(bb, binding.declared_ty, layout)
+                self.push_zero_sized_object_ref(bb, binding.declared_ty, layout)?
             }
             TargetRootProviderMaterialization::MemoryRawAddr { layout } => {
-                self.push_zeroed_memory_raw_root(bb, binding.declared_ty, layout)?
+                self.push_zero_sized_raw_root(bb, binding.declared_ty, layout)?
             }
         };
         Ok(
@@ -992,32 +1040,22 @@ impl<'db> SyntheticBodyBuilder<'db> {
         args: Vec<RLocalId>,
     ) -> Option<RLocalId> {
         let (callee, sig, args) = self.prepare_call(bb, callee, args);
+        // Even an erased projection has a session local. Its End runs
+        // the decoder's cleanup after the receiver finishes.
+        let semantic = callee.key(self.db).semantic(self.db);
+        let returns = sig.ret.is_some() || semantic.is_some_and(|f| f.is_projection(self.db));
         let dst = if let Some(class) = sig.ret {
-            let semantic_ty = callee
-                .key(self.db)
-                .semantic(self.db)
+            let semantic_ty = semantic
                 .map(|semantic| semantic_return_ty(self.db, semantic))
                 .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
-            Some(self.push_local(
+            self.push_local(
                 semantic_ty,
                 RuntimeCarrier::Value(class),
                 RuntimeLocalRoot::None,
-            ))
+            )
         } else {
-            let dst = self.push_erased_local(TyId::unit(self.db));
-            self.push_stmt(
-                bb,
-                RStmt::Assign {
-                    dst,
-                    expr: RExpr::Call {
-                        callee,
-                        args: args.into_boxed_slice(),
-                    },
-                },
-            );
-            return None;
+            self.push_erased_local(TyId::unit(self.db))
         };
-        let dst = dst.expect("value-returning call should allocate a destination");
         self.push_stmt(
             bb,
             RStmt::Assign {
@@ -1028,7 +1066,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 },
             },
         );
-        Some(dst)
+        returns.then_some(dst)
     }
 
     fn push_ignored_call(
@@ -1075,16 +1113,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
         self.assert_selected_args_match_params(callee, &selected, &signature.params);
         let args = self.lower_selected_call_args(bb, &selected);
         (callee, signature, args)
-    }
-
-    fn push_call_result(
-        &mut self,
-        bb: RBlockId,
-        callee: RuntimeInstance<'db>,
-        args: Vec<RLocalId>,
-    ) -> RLocalId {
-        self.push_call(bb, callee, args)
-            .expect("synthetic helper call should produce a value")
     }
 
     fn select_call_args(
@@ -1406,21 +1434,21 @@ impl<'db> SyntheticBodyBuilder<'db> {
         dst
     }
 
-    fn push_memory_span_value(
+    /// A `std::evm::CodeArgs` of the running code's bytes from `base` on.
+    fn push_code_args_value(
         &mut self,
         bb: RBlockId,
         scope: hir::hir_def::scope_graph::ScopeId<'db>,
-        ptr: RLocalId,
-        len: RLocalId,
+        base: RLocalId,
     ) -> RLocalId {
-        let ty = memory_span_ty(self.db, scope).expect("MemSpan");
+        let ty = code_args_ty(self.db, scope).expect("CodeArgs");
         let class = top_level_class_for_ty_in_env(
             self.db,
             self.runtime_type_env(scope),
             ty,
             AddressSpace::Memory,
         )
-        .expect("memory bytes runtime class");
+        .expect("code args runtime class");
         let root = match &class {
             RuntimeClass::Ref { .. } => RuntimeLocalRoot::Ref(class.clone()),
             _ => RuntimeLocalRoot::Slot(class.clone()),
@@ -1432,45 +1460,47 @@ impl<'db> SyntheticBodyBuilder<'db> {
             | RuntimeClass::RawAddr { .. }
             | RuntimeClass::AggregateValue { .. } => PlaceRoot::Slot(local),
         };
-        let layout = class.aggregate_layout().expect("MemSpan aggregate layout");
+        let layout = class.aggregate_layout().expect("CodeArgs aggregate layout");
         let crate::runtime::Layout::Struct(layout) = layout.data(self.db) else {
-            panic!("MemSpan should lower as a struct layout");
+            panic!("CodeArgs should lower as a struct layout");
         };
-        let field_tys = ty.field_types(self.db);
-        let ptr = self.coerce_runtime_value(bb, ptr, &layout.fields[0], field_tys[0]);
-        let len = self.coerce_runtime_value(bb, len, &layout.fields[1], field_tys[1]);
+        assert_eq!(
+            layout.fields.len(),
+            1,
+            "CodeArgs should have a single base field"
+        );
+        let base =
+            self.coerce_runtime_value(bb, base, &layout.fields[0], ty.field_types(self.db)[0]);
         self.push_stmt(
             bb,
             RStmt::Store {
                 dst: RuntimePlace {
-                    root: root.clone(),
+                    root,
                     path: vec![PlaceElem::Field(hir::analysis::semantic::FieldIndex(0))]
                         .into_boxed_slice(),
                 },
-                src: ptr,
-            },
-        );
-        self.push_stmt(
-            bb,
-            RStmt::Store {
-                dst: RuntimePlace {
-                    root: root.clone(),
-                    path: vec![PlaceElem::Field(hir::analysis::semantic::FieldIndex(1))]
-                        .into_boxed_slice(),
-                },
-                src: len,
+                src: base,
             },
         );
         local
     }
 
-    fn push_zeroed_memory_raw_root(
+    /// The root of a zero-sized memory `TargetRootProvider` as a raw
+    /// address. Every root provider is zero-sized, so no byte of it needs
+    /// initializing.
+    fn push_zero_sized_raw_root(
         &mut self,
         bb: RBlockId,
         semantic_ty: TyId<'db>,
         layout: crate::LayoutId<'db>,
     ) -> Result<RLocalId, LowerError> {
         let size = RuntimeMemoryLayout::raw(self.db).layout_size(layout)?;
+        if size != 0 {
+            return Err(LowerError::Unsupported(format!(
+                "target root provider `{}` is not zero-sized",
+                semantic_ty.pretty_print(self.db)
+            )));
+        }
         let size_local = self.push_local(
             TyId::usize(self.db),
             RuntimeCarrier::Value(RuntimeClass::Scalar(address_int_class(
@@ -1495,12 +1525,20 @@ impl<'db> SyntheticBodyBuilder<'db> {
         Ok(self.coerce_runtime_value(bb, addr, &raw_class, semantic_ty))
     }
 
-    fn push_zeroed_memory_object_ref(
+    /// The root of a zero-sized memory `TargetRootProvider` as an object
+    /// reference; see `push_zero_sized_raw_root`.
+    fn push_zero_sized_object_ref(
         &mut self,
         bb: RBlockId,
         semantic_ty: TyId<'db>,
         layout: crate::LayoutId<'db>,
-    ) -> RLocalId {
+    ) -> Result<RLocalId, LowerError> {
+        if !(RuntimeClass::AggregateValue { layout }).is_runtime_zst(self.db) {
+            return Err(LowerError::Unsupported(format!(
+                "target root provider `{}` is not zero-sized",
+                semantic_ty.pretty_print(self.db)
+            )));
+        }
         let dst = self.push_local(
             semantic_ty,
             RuntimeCarrier::Value(RuntimeClass::object_ref(layout)),
@@ -1513,7 +1551,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 expr: RExpr::AllocObject { layout },
             },
         );
-        dst
+        Ok(dst)
     }
 
     fn push_binary_word(
@@ -1595,7 +1633,8 @@ impl<'db> SyntheticBodyBuilder<'db> {
         let id = RBlockId::from_u32(self.blocks.len() as u32);
         self.blocks.push(RBlock {
             stmts: Vec::new(),
-            terminator: RTerminator::Trap,
+            terminator: RTerminator::Trap(TrapKind::Unreachable),
+            unroll_hint: None,
         });
         id
     }
@@ -1640,28 +1679,11 @@ pub(crate) fn uint_scalar(bits: u16, value: u64) -> ConstScalar {
     }
 }
 
-fn resolve_sol_decoder_new<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<RuntimeInstance<'db>> {
-    let abi_ty = sol_abi_ty(db, scope)?;
-    let abi_trait = resolve_core_trait(db, scope, &["abi", "Abi"])?;
-    let inst = TraitInstId::new_simple(db, abi_trait, vec![abi_ty]);
-    resolve_trait_runtime_instance(db, scope, inst, "decoder_new", vec![]).ok()
-}
-
-fn sol_abi_ty<'db>(
+fn code_args_ty<'db>(
     db: &'db dyn MirDb,
     scope: hir::hir_def::scope_graph::ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    resolve_lib_type_path(db, scope, "std::abi::Sol")
-}
-
-fn memory_span_ty<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<TyId<'db>> {
-    resolve_lib_type_path(db, scope, "core::ptr::MemSpan")
+    resolve_lib_type_path(db, scope, "std::evm::CodeArgs")
 }
 
 #[cfg(test)]
@@ -1838,6 +1860,130 @@ fn test_raw_storage_root() uses (storage: mut RawStorage) {
                 }
             )),
             "synthetic test root should not seed aggregate memory effect params with a null raw pointer: {body:#?}"
+        );
+    }
+
+    #[test]
+    fn contract_init_abi_zeroes_immutable_buffer() {
+        let mut db = DriverDataBase::default();
+        let file_url = Url::parse("file:///contract_init_abi_zeroes_immutable_buffer.fe").unwrap();
+        let file = db.workspace().touch(
+            &mut db,
+            file_url,
+            Some(
+                r#"
+msg Query {
+    #[selector = 1]
+    Read -> u8,
+}
+
+pub contract NarrowImmutable {
+    val: u8,
+
+    init(v: u8) uses (mut val) {
+        val = v
+    }
+
+    recv Query {
+        Read -> u8 uses (val) { val }
+    }
+}
+"#
+                .to_string(),
+            ),
+        );
+        let top_mod = db.top_mod(file);
+        let package = build_runtime_package(&db, top_mod).expect("runtime package should build");
+        let init_abi = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::ContractInitAbi { .. })
+                )
+            })
+            .expect("missing contract init abi wrapper");
+        let body = init_abi.instance(&db).body(&db);
+        let mut malloc_dst = None;
+        let mut zeroed_immut = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    RStmt::Assign {
+                        dst,
+                        expr: RExpr::Builtin(RuntimeBuiltin::Malloc { .. }),
+                    } => {
+                        malloc_dst = Some(*dst);
+                    }
+                    RStmt::Assign {
+                        expr: RExpr::Builtin(RuntimeBuiltin::ZeroMem { dst, .. }),
+                        ..
+                    } if Some(*dst) == malloc_dst => {
+                        zeroed_immut = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            zeroed_immut,
+            "contract init ABI must zero-initialize the immutable buffer right after malloc: {body:#?}"
+        );
+    }
+
+    #[test]
+    fn contract_init_abi_reads_arguments_from_code() {
+        let mut db = DriverDataBase::default();
+        let file_url =
+            Url::parse("file:///contract_init_abi_reads_arguments_from_code.fe").unwrap();
+        let file = db.workspace().touch(
+            &mut db,
+            file_url,
+            Some(
+                r#"
+pub contract Store {
+    mut stored: u256
+
+    init(initial: u256) uses (mut stored) {
+        stored = initial
+    }
+}
+"#
+                .to_string(),
+            ),
+        );
+        let top_mod = db.top_mod(file);
+        let package = build_runtime_package(&db, top_mod).expect("runtime package should build");
+        let init_abi = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::ContractInitAbi { .. })
+                )
+            })
+            .expect("missing contract init abi wrapper");
+        let body = init_abi.instance(&db).body(&db);
+        let copies = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| {
+                matches!(
+                    stmt,
+                    RStmt::Assign {
+                        expr: RExpr::Builtin(
+                            RuntimeBuiltin::Malloc { .. } | RuntimeBuiltin::CodeCopy { .. }
+                        ),
+                        ..
+                    }
+                )
+            });
+        assert!(
+            !copies,
+            "the constructor arguments should be decoded from the code, not a copy: {body:#?}"
         );
     }
 }

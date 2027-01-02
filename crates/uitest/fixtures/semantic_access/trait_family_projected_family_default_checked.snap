@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/trait_family_projected_family_default_checked.fe
+---
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_projected_family_default_checked.fe:18:29
+   │
+ 4 │ trait DivZ<const M: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+18 │ type ProjectedApplication = App<<S2 as P>::Fam, Z>
+   │                             ^^^^^^^^^^^^^^^^^^^^^^ in a default this reference applies

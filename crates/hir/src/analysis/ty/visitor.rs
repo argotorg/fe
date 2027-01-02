@@ -5,7 +5,10 @@ use super::{
     const_expr::ConstExpr,
     const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
-    trait_resolution::{PredicateListId, TraitGoalSolution, TraitSolverQuery},
+    trait_resolution::{
+        EitherNormalizeAnswer, NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep,
+        SolverGoal, TraitGoalSolution, TraitSolverQuery,
+    },
     ty_check::{
         ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding, ResolvedEffectArg,
     },
@@ -97,6 +100,26 @@ where
         TyData::TyApp(abs, arg) => visitor.visit_app(*abs, *arg),
         TyData::TyBase(ty_con) => visitor.visit_ty_base(ty_con),
         TyData::ConstTy(const_ty) => visitor.visit_const_ty(const_ty),
+        TyData::TypeEval(eval) => match eval.data(visitor.db()) {
+            crate::analysis::ty::ty_def::TypeEvalData::Call {
+                generic_args, args, ..
+            } => {
+                for &ty in generic_args {
+                    visitor.visit_ty(ty);
+                }
+                for arg in args {
+                    match arg {
+                        crate::analysis::ty::ty_def::TypeEvalArg::Type(ty) => visitor.visit_ty(*ty),
+                        crate::analysis::ty::ty_def::TypeEvalArg::Const(c) => {
+                            visitor.visit_const_ty(c)
+                        }
+                    }
+                }
+            }
+            crate::analysis::ty::ty_def::TypeEvalData::Expr { capture, .. } => {
+                capture.visit_with(visitor);
+            }
+        },
         TyData::Never => {}
         TyData::Invalid(cause) => visitor.visit_invalid(cause),
     }
@@ -112,7 +135,7 @@ where
         TyBase::Contract(c) => visitor.visit_contract(*c),
         TyBase::Func(func) => visitor.visit_func(*func),
         TyBase::Closure(closure) => visitor.visit_closure(*closure),
-        TyBase::Shape(_) => {}
+        TyBase::Shape(_) | TyBase::TraitFamily(_) | TyBase::TypeVal(_) => {}
     }
 }
 
@@ -225,6 +248,8 @@ where
                 walk_sem_const(visitor, child);
             }
         }
+        SemConstValue::Type(ty) => visitor.visit_ty(ty.represented),
+        SemConstValue::Meta { ty, .. } => visitor.visit_ty(*ty),
         SemConstValue::Unit | SemConstValue::Scalar { .. } => {}
     }
 }
@@ -347,6 +372,63 @@ impl<'db> TyVisitable<'db> for TraitSolverQuery<'db> {
     {
         self.goal.visit_with(visitor);
         self.assumptions.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for NormalizeQuery<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.trait_ref.visit_with(visitor);
+        self.assumptions.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for SolverGoal<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::Trait(query) => query.visit_with(visitor),
+            Self::NormalizesTo(query) => query.visit_with(visitor),
+            Self::NormalizeEither(left, right) => {
+                left.visit_with(visitor);
+                right.visit_with(visitor);
+            }
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for EitherNormalizeAnswer<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.answer.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for NormalizeAnswer<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        if let Self::Resolved { ty, .. } = self {
+            ty.visit_with(visitor);
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for ProjectionStep<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        if let Self::Resolved { ty, .. } = self {
+            ty.visit_with(visitor);
+        }
     }
 }
 
@@ -514,4 +596,96 @@ pub fn collect_flags<'db, V: TyVisitable<'db>>(db: &'db dyn HirAnalysisDb, v: V)
     v.visit_with(&mut collector);
 
     collector.flags
+}
+
+pub(crate) fn has_lowering_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    has_invalid_cause_matching(db, ty, |cause| {
+        matches!(cause, InvalidCause::TypeLoweringCycle)
+    })
+}
+
+pub(crate) fn has_only_pending_errors<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    ty.has_pending(db)
+        && !has_invalid_cause_matching(db, ty, |cause| {
+            !matches!(cause, InvalidCause::PendingDependency(..))
+        })
+}
+
+fn has_invalid_cause_matching<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    matches: fn(&InvalidCause<'db>) -> bool,
+) -> bool {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: rustc_hash::FxHashSet<TyId<'db>>,
+        found: bool,
+        matches: fn(&InvalidCause<'db>) -> bool,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !self.found && ty.has_invalid(self.db) && self.seen.insert(ty) {
+                walk_ty(self, ty);
+            }
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            self.found |= (self.matches)(cause);
+        }
+    }
+    let mut finder = Finder {
+        db,
+        seen: Default::default(),
+        found: false,
+        matches,
+    };
+    finder.visit_ty(ty);
+    finder.found
+}
+
+/// A normalized projection can carry a more specific reason than the
+/// surrounding application. Only descend into branches flagged as pending.
+pub(crate) fn pending_reason<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: impl TyVisitable<'db>,
+) -> Option<super::trait_resolution::PendingReason> {
+    use super::trait_resolution::PendingReason;
+    struct Collector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        reason: Option<PendingReason>,
+        seen: rustc_hash::FxHashSet<TyId<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Collector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if ty.has_pending(self.db)
+                && self.reason != Some(PendingReason::Derive)
+                && self.seen.insert(ty)
+            {
+                if let TyData::TyBase(TyBase::Adt(_)) = ty.data(self.db)
+                    && let Some(super::ty_def::KindUnifyError::Pending(reason)) =
+                        ty.kind(self.db).domain_error()
+                {
+                    reason.record(&mut self.reason);
+                }
+                walk_ty(self, ty);
+            }
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            if let InvalidCause::PendingDependency(reason, _) = cause {
+                reason.record(&mut self.reason);
+            }
+        }
+    }
+    let mut collector = Collector {
+        db,
+        reason: None,
+        seen: Default::default(),
+    };
+    value.visit_with(&mut collector);
+    collector.reason
 }

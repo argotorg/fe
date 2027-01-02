@@ -1,0 +1,102 @@
+// `Self` inside an impl of a public alias to a private struct, and associated
+// types whose declaring trait can be named by a plain path, must not report
+// false `2-0003` errors across signatures, fields, type aliases, impls, and
+// body `let` bindings. Unexported or private declaring traits with a private
+// impl RHS must keep reporting `2-0003`.
+
+mod m {
+    struct Priv {}
+    pub type PubAlias = Priv
+
+    pub struct Pub {}
+    pub trait HasOut {
+        type Out
+    }
+    impl HasOut for Pub {
+        type Out = Priv
+    }
+
+    mod inner {
+        struct InnerPriv {}
+        pub struct InnerPub {}
+        pub trait ReexpTr {
+            type Out
+        }
+        impl ReexpTr for InnerPub {
+            type Out = InnerPriv
+        }
+
+        pub trait HiddenPubTr {
+            type Out
+        }
+        pub struct HiddenHolder {}
+        impl HiddenPubTr for HiddenHolder {
+            type Out = InnerPriv
+        }
+    }
+    pub use inner::ReexpTr
+    pub use inner::InnerPub
+    pub use inner::HiddenHolder
+
+    // Order independence when both a private trait and a public trait provide
+    // the same associated type name with the same normalized RHS.
+    trait PrivSame {
+        type Out
+    }
+    pub trait PubSame {
+        type Out
+    }
+    pub struct Both {}
+    impl PrivSame for Both {
+        type Out = Priv
+    }
+    impl PubSame for Both {
+        type Out = Priv
+    }
+
+    // Sealed supertrait whose declaring trait is private and impl RHS is private.
+    trait PrivBase {
+        type Out
+    }
+    pub trait PubSub: PrivBase {}
+    pub struct Sealed {}
+    impl PrivBase for Sealed {
+        type Out = Priv
+    }
+    impl PubSub for Sealed {}
+}
+
+trait Marker {}
+
+// Valid: `Self` on an impl targeting a public alias to a private struct.
+impl m::PubAlias {
+    fn id(own self) -> Self {
+        let _x: Self = self
+        _x
+    }
+}
+
+impl Marker for m::PubAlias {}
+
+// Valid: associated type of a directly visible or re-exported trait.
+type GoodAlias = m::Pub::Out
+type GoodReexpAlias = m::InnerPub::Out
+type GoodBothAlias = m::Both::Out
+
+struct GoodHolder {
+    a: m::Pub::Out,
+    b: m::InnerPub::Out,
+    c: m::Both::Out,
+}
+
+fn good_sig(_ a: m::Pub::Out, _ b: m::InnerPub::Out) -> m::Both::Out {
+    let _x: m::Pub::Out = a
+    todo()
+}
+
+// Invalid (must keep reporting `2-0003`): unexported `pub trait` and sealed
+// private supertrait whose impl RHS is a private struct.
+fn bad_unexported(_ x: m::HiddenHolder::Out) {}
+fn bad_sealed(_ x: m::Sealed::Out) {}
+type BadUnexportedAlias = m::HiddenHolder::Out
+type BadSealedAlias = m::Sealed::Out

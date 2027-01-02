@@ -1,0 +1,62 @@
+use core::ops::Drop
+
+struct Token { id: u256 }
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+struct Plain { v: u256 }
+
+trait HasOut {
+    type Out
+}
+
+struct Shift {}
+impl HasOut for Shift {
+    type Out = u256
+}
+
+struct Wrapper<F: HasOut> {
+    out: F::Out,
+}
+
+struct Pair<T: Copy> {
+    x: T,
+    y: Plain,
+}
+
+struct Split {
+    token: Token,
+    meta: Plain,
+}
+
+// Accepted: non-Copy trivially destructible struct.
+const fn drop_plain(_ p: own Plain) {}
+
+// Accepted: normalized associated-type field in generic wrapper.
+const fn drop_wrapper_shift(_ w: own Wrapper<Shift>) {}
+
+// Accepted: zero-length array of `Drop` elements.
+const fn drop_empty_token_array(_ a: own [Token; 0]) {}
+
+// Accepted: non-Copy struct mixing `T: Copy` and non-Copy trivial field.
+const fn drop_pair<T: Copy>(_ p: own Pair<T>) {}
+
+// Accepted: partial move of `Drop` field leaves only trivial field to destroy.
+const fn partial_move_split(_ s: own Split) -> Token {
+    s.token
+}
+
+// Rejected: non-zero array of `Drop` elements.
+const fn drop_one_token_array(_ a: own [Token; 1]) {}
+
+// Rejected: unknown-length array of `Drop` elements.
+const fn drop_generic_token_array<const N: usize>(_ a: own [Token; N]) {}
+
+// Rejected: uninstantiated associated-type field may require `Drop`.
+const fn drop_generic_wrapper<F: HasOut>(_ w: own Wrapper<F>) {}
+
+// Accepted: whole-type `Copy` bounds on arrays and tuples of unresolved elements.
+const fn drop_copy_array<T>(_ a: own [T; 1]) where [T; 1]: Copy {}
+const fn drop_copy_generic_array<T, const N: usize>(_ a: own [T; N]) where [T; N]: Copy {}
+const fn drop_copy_tuple<T>(_ t: own (T, u256)) where (T, u256): Copy {}

@@ -20,18 +20,17 @@ pub(super) fn lower_contract_entry_attrs_opt<'db>(
         ctxt,
         attrs.clone(),
         target.clone(),
-        &["payable"],
+        &["payable", "import"],
         "`#[payable]`",
     );
     validate_attr_rules(
         ctxt,
         attrs.clone(),
         target,
-        &[AttrRule::supported(
-            "payable",
-            AttrForm::Bare,
-            "`#[payable]`",
-        )],
+        &[
+            AttrRule::supported("payable", AttrForm::Bare, "`#[payable]`"),
+            AttrRule::unsupported("import", super::item::IMPORT_TARGETS),
+        ],
     );
     AttrListId::lower_ast_opt(ctxt, attrs)
 }

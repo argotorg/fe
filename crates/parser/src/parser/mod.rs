@@ -86,10 +86,18 @@ pub(crate) enum ProbeKind {
     LShiftOpensGenericArgs,
     /// A path followed by `(`, i.e. a call in const generic argument position.
     ConstCall,
+    /// A parenthesized computed type path root (`(type_expr)::...`).
+    ParenTypePath,
+    /// A call-shaped computed type path root (`f(...)::...`).
+    CallTypePath,
+    CallTypeSuffix,
     /// A generic argument list, as opposed to a comparison. `expr_path`
     /// marks a segment of an expression's path (see
     /// `path::PathSegmentScope`).
-    GenericArgList { is_expr: bool, expr_path: bool },
+    GenericArgList {
+        is_expr: bool,
+        expr_path: bool,
+    },
 }
 
 impl<S: TokenStream> Parser<S> {
@@ -199,6 +207,40 @@ impl<S: TokenStream> Parser<S> {
     /// Changes the node kind of the current scope.
     pub(super) fn set_scope_kind(&mut self, kind: SyntaxKind) {
         self.parents.last_mut().unwrap().kind = kind;
+    }
+
+    pub(super) fn quote_scope_depth(&self) -> usize {
+        self.parents
+            .iter()
+            .filter(|entry| entry.kind == SyntaxKind::QuoteExpr)
+            .count()
+    }
+
+    /// Whether a `$` here starts a splice in a slot that only quotes have.
+    pub(super) fn at_quote_hole(&mut self) -> bool {
+        self.current_kind() == Some(SyntaxKind::Dollar) && self.quote_scope_depth() > 0
+    }
+
+    /// Parses a quotation splice in a syntactic name slot.
+    pub(super) fn parse_name_hole(&mut self) -> Result<bool, Recovery<ErrProof>> {
+        if !self.at_quote_hole() {
+            return Ok(false);
+        }
+        self.parse(expr_atom::QuoteHoleScope::default())?;
+        Ok(true)
+    }
+
+    pub(super) fn find_and_pop_name(
+        &mut self,
+        owner: SyntaxKind,
+    ) -> Result<(), Recovery<ErrProof>> {
+        if self.at_quote_hole() {
+            self.pop_recovery_stack();
+            self.parse_name_hole()?;
+        } else if self.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(owner))? {
+            self.bump();
+        }
+        Ok(())
     }
 
     pub fn expect_and_pop_recovery_stack(&mut self) -> Result<(), Recovery<ErrProof>> {

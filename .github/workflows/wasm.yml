@@ -11,6 +11,7 @@ on:
     branches: [master]
   pull_request:
     paths:
+      - .github/actions/generate-tree-sitter/action.yml
       - .github/workflows/wasm.yml
       - Cargo.toml
       - Cargo.lock
@@ -23,6 +24,7 @@ on:
       - crates/codegen/**
       - crates/mir/**
       - crates/fe/**
+      - crates/tree-sitter-fe/package-lock.json
   workflow_dispatch:
 
 permissions:
@@ -48,16 +50,8 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
       - name: Generate tree-sitter parser
-        working-directory: crates/tree-sitter-fe
-        run: |
-          npm ci --ignore-scripts
-          npm rebuild tree-sitter-cli
-          npx tree-sitter generate --abi=14
+        uses: ./.github/actions/generate-tree-sitter
       - name: Install wasm-tools
         uses: taiki-e/install-action@badb8c3638e0b773c6c17a6025c2306a8f1c4303 # nextest
         with:

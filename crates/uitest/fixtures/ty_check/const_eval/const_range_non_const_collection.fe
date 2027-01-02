@@ -1,0 +1,56 @@
+use core::iter::Collection
+use core::marker::Copy
+use core::ops::Drop
+use core::range::{Bound, Range}
+
+struct Bag {
+    len: usize,
+}
+
+impl Collection for Bag {
+    type Cursor = usize
+    type Item = usize
+
+    fn start(self) -> usize {
+        0
+    }
+
+    fn has(self, _ c: usize) -> bool {
+        c < self.len
+    }
+
+    fn next(self, _ c: usize) -> usize {
+        c + 1
+    }
+
+    fn at(self, _ c: usize) -> ref usize {
+        ref c
+    }
+}
+
+struct Token {
+    id: u256,
+}
+
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+struct DropBound {}
+impl Bound for DropBound {
+    type Repr = Token
+}
+
+const fn non_const_collection_loop(_ b: Bag) -> usize {
+    var total: usize = 0
+    for i in b {
+        total += i
+    }
+    total
+}
+
+fn require_copy<T: Copy>(_ x: T) {}
+
+fn non_copy_range_rejected(_ r: Range<DropBound, DropBound>) {
+    require_copy(r)
+}

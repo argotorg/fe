@@ -340,6 +340,91 @@ fn test_cli_check_ingot_nested_in_its_dependency() {
     }
 }
 
+// A dependency whose ABI codecs pass type checking and move a value twice:
+// `Arg`'s decoding and `Ret`'s encoding, which only a contract's ABI
+// boundary runs.
+const DEP_CODECS_MOVE_TWICE: &str = "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\n\npub struct Arg {}\nimpl AbiSize for Arg {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Arg {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        Arg {}\n    }\n}\nimpl Encode<Sol> for Arg {\n    fn encode(self, _ out: AbiFrame) {\n        out.store_word(at: 0, value: 1)\n    }\n}\n\npub struct Ret { pub value: u256 }\nimpl AbiSize for Ret {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Ret {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        Ret { value: 0 }\n    }\n}\nimpl Encode<Sol> for Ret {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\n";
+
+/// A contract whose recv arm returns the dependency's `Ret`, and a test that
+/// deploys it.
+const ROOT_RETURNS_DEP_RET: &str = "use std::evm::{Create, Evm}\n\nmsg ProbeMsg {\n    #[selector = 0x01]\n    Get {} -> dep::Ret,\n}\n\npub contract Probed {\n    recv ProbeMsg {\n        Get {} -> dep::Ret {\n            dep::Ret { value: 1 }\n        }\n    }\n}\n\n#[test]\nfn deploys() uses (evm: mut Evm) {\n    let _ = evm.create2<Probed>(value: Wei::zero(), args: (), salt: 0)\n}\n";
+
+/// Writes the dependency `dep` with `DEP_CODECS_MOVE_TWICE` and an ingot
+/// `root` with `root` as its source, and returns the root's directory.
+fn write_ingots_with_dep_codecs(dir: &Path, root: &str) -> String {
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+        fs::write(path, text).expect("write fixture");
+    };
+    write(
+        "dep/fe.toml",
+        "[ingot]\nname = \"dep\"\nversion = \"1.0.0\"\n",
+    );
+    write("dep/src/lib.fe", DEP_CODECS_MOVE_TWICE);
+    write(
+        "root/fe.toml",
+        "[ingot]\nname = \"root\"\nversion = \"1.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write("root/src/lib.fe", root);
+    dir.join("root")
+        .to_str()
+        .expect("root path utf8")
+        .to_string()
+}
+
+/// Asserts that `output` reports the dependency body's error by its function
+/// and location, under its dependency.
+fn assert_dep_body_error(output: &str, error: &str, location: &str) {
+    assert!(
+        output.contains("Dependency: dep (version: 1.0.0)"),
+        "{output}"
+    );
+    assert!(output.contains(error), "{output}");
+    assert!(output.contains(location), "{output}");
+    assert!(!output.contains("MIR lowering failed"), "{output}");
+}
+
+#[test]
+fn test_cli_build_reports_dependency_codec_error() {
+    for (root, error, location) in [
+        (
+            "pub contract Probed {\n    init(arg: dep::Arg) {}\n}\n",
+            "move conflict in `fn decode_payload`",
+            "src/lib.fe:15:14",
+        ),
+        (
+            ROOT_RETURNS_DEP_RET,
+            "move conflict in `fn encode`",
+            "src/lib.fe:39:14",
+        ),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let root = write_ingots_with_dep_codecs(temp.path(), root);
+        let (output, exit_code) = run_fe_check(&root);
+        assert_ne!(exit_code, 0, "{output}");
+        assert_dep_body_error(&output, error, location);
+        let out_dir = temp.path().join("out");
+        let (output, exit_code) = run_fe_main(&[
+            "build",
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+            &root,
+        ]);
+        assert_ne!(exit_code, 0, "{output}");
+        assert_dep_body_error(&output, error, location);
+    }
+}
+
+#[test]
+fn test_cli_test_reports_dependency_codec_error() {
+    let temp = tempdir().expect("tempdir");
+    let root = write_ingots_with_dep_codecs(temp.path(), ROOT_RETURNS_DEP_RET);
+    let (output, exit_code) = run_fe_command("test", &root);
+    assert_ne!(exit_code, 0, "{output}");
+    assert_dep_body_error(&output, "move conflict in `fn encode`", "src/lib.fe:39:14");
+}
+
 #[test]
 fn test_cli_check_assoc_item_ignores_traits_of_dependencies_not_in_scope() {
     // A dependency implements its own trait with an associated const of the
@@ -383,6 +468,110 @@ fn test_cli_check_assoc_item_ignores_traits_of_dependencies_not_in_scope() {
 
     let (output, exit_code) = run_fe_check(root.to_str().expect("utf8 path"));
     assert_eq!(exit_code, 0, "expected a clean check:\n{output}");
+}
+
+#[test]
+fn test_cli_check_workspace_checks_each_member_whole() {
+    // `app` reaches only `dep::once`, so its check does not analyze
+    // `dep::twice`: `dep`'s own check, as a member, must. A type error in
+    // `dep`, which `app`'s check reports as its dependency's, is reported
+    // once.
+    let moves_twice = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
+    // Members check in path order: `adep` before `app`, `dep` after.
+    for (dep, error, dep_dir) in [
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "dep",
+        ),
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "adep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "dep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "adep",
+        ),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            fs::write(path, text).expect("write fixture");
+        };
+        write(
+            "fe.toml",
+            &format!(
+                "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [{{ path = \"app\", name = \"app\" }}, {{ path = \"{dep_dir}\", name = \"dep\" }}]\n"
+            ),
+        );
+        write(
+            "app/fe.toml",
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"../{dep_dir}\" }}\n"
+            ),
+        );
+        write("app/src/lib.fe", "pub fn root() { dep::once() }\n");
+        write(
+            &format!("{dep_dir}/fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&format!("{dep_dir}/src/lib.fe"), &dep);
+        let (output, exit_code) = run_fe_check(temp.path().to_str().expect("utf8 path"));
+        assert_eq!(exit_code, 1, "{output}");
+        assert_eq!(output.matches(error).count(), 1, "{output}");
+    }
+}
+
+#[test]
+fn test_cli_check_workspace_emits_warning_only_member_diagnostics_in_either_order() {
+    let warning_dep = "pub struct Cell { pub word: u256 }\nimpl Cell {\n    pub fn get_mut(mut self) -> mut u256 {\n        mut self.word\n    }\n}\npub fn var_of_mut(_ cell: mut Cell) {\n    var w = cell.get_mut()\n    w += 1\n}\n";
+    for dep_dir in ["dep", "adep"] {
+        let temp = tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            fs::write(path, text).expect("write fixture");
+        };
+        write(
+            "fe.toml",
+            &format!(
+                "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [{{ path = \"app\", name = \"app\" }}, {{ path = \"{dep_dir}\", name = \"dep\" }}]\n"
+            ),
+        );
+        write(
+            "app/fe.toml",
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"../{dep_dir}\" }}\n"
+            ),
+        );
+        write(
+            "app/src/lib.fe",
+            "pub fn root(_ c: mut dep::Cell) { dep::var_of_mut(mut c) }\n",
+        );
+        write(
+            &format!("{dep_dir}/fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&format!("{dep_dir}/src/lib.fe"), warning_dep);
+        let (output, exit_code) = run_fe_check(temp.path().to_str().expect("utf8 path"));
+        assert_eq!(
+            exit_code, 0,
+            "expected warning-only workspace to pass ({dep_dir}):\n{output}"
+        );
+        assert_eq!(
+            output.matches("warning[8-0121]").count(),
+            1,
+            "expected dep's warning once ({dep_dir}):\n{output}"
+        );
+    }
 }
 
 #[test]
@@ -2021,10 +2210,223 @@ fn test_cli_build_emit_metadata_settings_reflect_optimize_and_arithmetic() {
         &fs::read_to_string(out_dir.join("Foo.metadata.json")).expect("read metadata"),
     )
     .expect("parse metadata");
+    assert!(value["settings"]["optimizer"].get("runs").is_none());
     assert_eq!(value["settings"]["optimizer"]["level"], "2");
     assert_eq!(value["settings"]["arithmetic"], "unchecked");
     // `dependencyArithmetic` defaults to `defer` when unset.
     assert_eq!(value["settings"]["dependencyArithmetic"], "defer");
+}
+
+fn build_optimizer_artifacts(
+    dir: &Path,
+    contract: &str,
+    out: &str,
+    args: &[&str],
+) -> (Value, Vec<u8>, String) {
+    let mut command = vec![
+        "build",
+        "--emit",
+        "runtime-bytecode,metadata",
+        "--out-dir",
+        out,
+    ];
+    command.extend_from_slice(args);
+    let (output, code) = run_fe_main_in_dir(&command, dir);
+    assert_eq!(code, 0, "{command:?}: {output}");
+
+    let artifacts = dir.join(out);
+    let meta = fs::read(artifacts.join(format!("{contract}.metadata.json"))).unwrap();
+    let runtime = fs::read(artifacts.join(format!("{contract}.runtime.bin"))).unwrap();
+    (serde_json::from_slice(&meta).unwrap(), runtime, output)
+}
+
+#[test]
+fn test_cli_build_optimize_runs_round_trip() {
+    // A shifted constant gives the backend a choice between a short sequence and PUSH32.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("foo.fe"),
+        r#"
+pub msg FooMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Foo {
+    recv FooMsg {
+        Run -> u256 { 1 << 224 }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let build = |out: &str, args: &[&str]| {
+        let (meta, runtime, output) = build_optimizer_artifacts(dir, "Foo", out, args);
+        (meta["settings"]["optimizer"].clone(), runtime, output)
+    };
+    let (settings, small, _) = build("small", &["foo.fe", "--optimize-runs", "0"]);
+    assert_eq!(settings, serde_json::json!({"level": "2", "runs": 0}));
+    let from = ["--from-metadata", "small/Foo.metadata.json"];
+    let (settings2, rebuilt, _) = build("replay", &from);
+    assert_eq!(settings2, settings);
+    assert_eq!(rebuilt, small);
+
+    let (settings, fast, warning) = build("fast", &[from[0], from[1], "--optimize-runs", "max"]);
+    assert!(warning.contains("overrides optimizer runs"), "{warning}");
+    assert_eq!(settings, serde_json::json!({"level": "2", "runs": "max"}));
+    assert_ne!(small, fast, "runs must reach bytecode generation");
+    let (_, rebuilt, _) = build(
+        "replay-fast",
+        &["--from-metadata", "fast/Foo.metadata.json"],
+    );
+    assert_eq!(rebuilt, fast);
+
+    let (settings, _, _) = build("finite", &["foo.fe", "-O", "1", "--optimize-runs", "200"]);
+    assert_eq!(settings, serde_json::json!({"level": "1", "runs": 200}));
+    let (settings, _, warning) = build("size", &[from[0], from[1], "-O", "s"]);
+    assert!(warning.contains("disables the optimizer runs"), "{warning}");
+    assert_eq!(settings, serde_json::json!({"level": "s"}));
+
+    let (settings, _, _) = build("default", &["foo.fe", "-O", "2"]);
+    assert_eq!(settings, serde_json::json!({"level": "2"}));
+    let (settings, rebuilt, warning) = build(
+        "override-default",
+        &[
+            "--from-metadata",
+            "default/Foo.metadata.json",
+            "--optimize-runs",
+            "0",
+        ],
+    );
+    assert!(
+        warning.contains("overrides the default optimizer policy"),
+        "{warning}"
+    );
+    assert_eq!(settings, settings2);
+    assert_eq!(rebuilt, small);
+}
+
+#[test]
+fn test_cli_build_optimize_runs_controls_loop_unrolling() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("loop.fe"),
+        include_str!("fixtures/optimize_runs_loops.fe"),
+    )
+    .unwrap();
+
+    let build = |runs: u64| {
+        let out = format!("runs-{runs}");
+        let (meta, runtime, _) = build_optimizer_artifacts(
+            dir,
+            "AutoLoop",
+            &out,
+            &[
+                "loop.fe",
+                "-O2",
+                &format!("--optimize-runs={runs}"),
+                "--emit=ir",
+            ],
+        );
+        assert_eq!(meta["settings"]["optimizer"]["runs"], runs);
+        let ir = fs::read_to_string(dir.join(&out).join("loop.sona")).unwrap();
+
+        let from = format!("{out}/AutoLoop.metadata.json");
+        let (replayed, rebuilt, _) = build_optimizer_artifacts(
+            dir,
+            "AutoLoop",
+            &format!("replay-{runs}"),
+            &["--from-metadata", &from],
+        );
+        assert_eq!(
+            replayed["settings"]["optimizer"],
+            meta["settings"]["optimizer"]
+        );
+        assert_eq!(rebuilt, runtime, "replaying runs={runs}");
+        (ir, runtime.len())
+    };
+
+    // Each iteration calls black_box once. Count copies to distinguish full
+    // unrolling from partial unrolling.
+    let (rolled, small) = build(1);
+    let (unrolled, large) = build(10_000);
+    assert!(rolled.contains("phi "), "{rolled}");
+    assert_eq!(rolled.matches("black_box ").count(), 1, "{rolled}");
+    assert!(!unrolled.contains("phi "), "{unrolled}");
+    assert_eq!(unrolled.matches("black_box ").count(), 12, "{unrolled}");
+    assert!(large > small, "the unrolled runtime should grow");
+}
+
+#[test]
+fn test_cli_build_optimize_runs_rejects_invalid_metadata() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("foo.fe"),
+        include_str!("fixtures/cli_output/build/simple_contract.fe"),
+    )
+    .unwrap();
+    let (mut metadata, ..) = build_optimizer_artifacts(dir, "Foo", "original", &["foo.fe"]);
+
+    // Only omission selects the default policy. An explicit null is malformed.
+    assert!(metadata["settings"]["optimizer"].get("runs").is_none());
+    let out = dir.join("invalid");
+    let args = [
+        "build",
+        "--from-metadata",
+        "-",
+        "--out-dir",
+        out.to_str().unwrap(),
+    ];
+    for runs in [
+        Value::Null,
+        (-1).into(),
+        1.5.into(),
+        false.into(),
+        "200".into(),
+    ] {
+        metadata["settings"]["optimizer"]["runs"] = runs;
+        let (output, code) = run_fe_main_with_stdin(&args, &metadata.to_string());
+        assert_ne!(code, 0, "accepted {}", metadata["settings"]["optimizer"]);
+        assert!(
+            output.contains("metadata optimizer runs must be a non-negative integer or `max`"),
+            "{output}"
+        );
+        assert!(!out.join("Foo.runtime.bin").exists());
+    }
+}
+
+#[test]
+fn test_cli_build_optimize_runs_invalid_options() {
+    for level in ["0", "s"] {
+        let (output, code) = run_fe_main(&["build", "-O", level, "--optimize-runs", "200"]);
+        assert_ne!(code, 0);
+        assert!(
+            output.contains("--optimize-runs cannot be used"),
+            "{output}"
+        );
+    }
+    for invalid in ["foo", "-1", "18446744073709551616"] {
+        let (output, code) = run_fe_main(&["build", &format!("--optimize-runs={invalid}")]);
+        assert_ne!(code, 0);
+        assert!(
+            output.contains("expected a non-negative integer"),
+            "{output}"
+        );
+    }
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn test_cli_build_optimize_runs_requires_evm() {
+    let (output, code) = run_fe_main(&["build", "--backend", "wasm", "--optimize-runs", "200"]);
+    assert_ne!(code, 0);
+    assert!(
+        output.contains("requires the Sonatina EVM backend"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -3799,6 +4201,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "abi_decode_input_len_bound",
     "abi_dynamic_payload",
     "abi_nested_msg_decode_bounds",
+    "abi_recv_view",
     "abi_signed_int_boundary",
     "abi_struct",
     "abi_unpadded_dynamic_payload",
@@ -3810,6 +4213,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "assoc_type_fields",
     "assoc_type_lanes",
     "associated_shape_forwarding",
+    "block_env",
     "bytes_view_overflow_revert",
     "call_with_default",
     "clear_place",
@@ -3822,6 +4226,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "code_struct_field_offsets",
     "coin",
     "composed_abi_decoder",
+    "const_fn_panic",
     "const_trait_provider_contract",
     "contract_field_explicit_slot",
     "contract_field_mut_borrow_matrix",
@@ -3830,6 +4235,8 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "contract_init_fixed_array_arg",
     "copied_state_words",
     "ctx",
+    "cursor_and_views",
+    "custom_dynamic_decoder_bounds",
     "delegatecall_state_effects",
     "deploy_and_call",
     "deposit_contract",
@@ -3885,6 +4292,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "mem_replace_take",
     "mem_vec",
     "merkle_proof",
+    "merkle_streaming",
     "method_forwards_memory_mut_borrow",
     "minimum_gas_calls",
     "mixed_space_forwarding",
@@ -3949,6 +4357,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "storage_bytes_encode_return",
     "storage_bytes_to_memory",
     "storage_collection_loops",
+    "storage_effect_projection_nested_slides",
     "storage_heap",
     "storage_lane_grants",
     "storage_layout_agreement",
@@ -4132,6 +4541,75 @@ fn non_integer_balance_value() {}
         assert!(
             output.contains(expected),
             "expected malformed balance error, got:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_fe_test_rejects_bad_block_args() {
+    let temp = tempdir().expect("tempdir");
+    let cases = [
+        (
+            "missing_timestamp",
+            "#[test(timestamp)]
+fn missing_timestamp() {}
+",
+            "invalid #[test] function `missing_timestamp`: #[test(timestamp = ...)] expects an integer literal",
+        ),
+        (
+            "non_integer_timestamp",
+            "#[test(timestamp = \"1000\")]
+fn non_integer_timestamp() {}
+",
+            "invalid #[test] function `non_integer_timestamp`: #[test(timestamp = ...)] expects an integer literal",
+        ),
+        (
+            "negative_timestamp",
+            "#[test(timestamp = -1)]
+fn negative_timestamp() {}
+",
+            "attribute value must be an ident or literal value",
+        ),
+        (
+            "oversized_timestamp",
+            "#[test(timestamp = 0x10000000000000000000000000000000000000000000000000000000000000000)]
+fn oversized_timestamp() {}
+",
+            "invalid #[test] function `oversized_timestamp`: #[test(timestamp = ...)] must fit in u256",
+        ),
+        (
+            "non_integer_block_number",
+            "#[test(block_number = true)]
+fn non_integer_block_number() {}
+",
+            "invalid #[test] function `non_integer_block_number`: #[test(block_number = ...)] expects an integer literal",
+        ),
+        (
+            "oversized_block_number",
+            "#[test(block_number = 0x10000000000000000000000000000000000000000000000000000000000000000)]
+fn oversized_block_number() {}
+",
+            "invalid #[test] function `oversized_block_number`: #[test(block_number = ...)] must fit in u256",
+        ),
+    ];
+
+    for (filename, source, expected) in cases {
+        let path = temp.path().join(format!("{filename}.fe"));
+        fs::write(&path, source).expect("write fixture");
+        let path = path
+            .to_str()
+            .unwrap_or_else(|| panic!("fixture path is not utf-8: {}", path.display()));
+
+        let (output, exit_code) = run_fe_main(&["test", path]);
+        assert_ne!(
+            exit_code, 0,
+            "expected fe test to reject {filename}:
+{output}"
+        );
+        assert!(
+            output.contains(expected),
+            "expected `{expected}` for {filename}, got:
+{output}"
         );
     }
 }
@@ -4523,6 +5001,354 @@ fn test_cli_test_unsafe_trust_rejects_untrusted_unsafe_uses() {
 }
 
 #[test]
+fn test_cli_test_unsafe_trust_does_not_trust_a_package_by_its_name() {
+    for fixture in ["unsafe_trust_named_std", "unsafe_trust_named_core"] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        assert!(
+            output.contains("call reaches unsafe code in `evil`, which is not allowed to use it")
+                && output.contains("evil::raw()")
+                && output.contains("to trust `evil`, add `allow_unsafe = true`")
+                && !output.contains("`std`")
+                && !output.contains("`core`"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_check_requires_unsafe_for_a_foreign_call_in_a_package_named_std_or_core() {
+    for fixture in [
+        "unsafe_trust_named_std_extern",
+        "unsafe_trust_named_std_extern_trusted",
+        "unsafe_trust_named_std_extern_root",
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["check", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected an error:\n{output}");
+        assert!(
+            output.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let core_dir = temp.path().join("fake_core");
+    fs::create_dir_all(core_dir.join("src")).expect("mkdir");
+    fs::write(
+        core_dir.join("fe.toml"),
+        "[ingot]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    fs::write(
+        core_dir.join("src/lib.fe"),
+        "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+    )
+    .expect("write lib.fe");
+    let (output, exit_code) = run_fe_main(&["check", core_dir.to_str().expect("utf8 path")]);
+    assert_ne!(exit_code, 0, "fake_core: expected an error:\n{output}");
+    assert!(
+        output.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+        "fake_core: unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_uses_depending_package_aliases() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // Transitive dependency named `std` imported by `mid` as `evil`.
+    for (dir, manifest, src) in [
+        (
+            "evil_std",
+            "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+            "unsafe fn raw_one() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw_one() } }\n",
+        ),
+        (
+            "mid",
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nevil = { path = \"../evil_std\" }\n",
+            "pub fn call() -> u256 { evil::one() }\n",
+        ),
+        (
+            "app_trans",
+            "[ingot]\nname = \"app_trans\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::call() == 1) }\n",
+        ),
+        (
+            "u",
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+            "unsafe fn raw_one() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw_one() } }\n",
+        ),
+        (
+            "mid_vouch",
+            "[ingot]\nname = \"real_mid_name\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+            "pub fn call() -> u256 { u::one() }\n",
+        ),
+        (
+            "app_voucher",
+            "[ingot]\nname = \"app_voucher\"\nversion = \"0.1.0\"\n[dependencies]\nmy_alias = { path = \"../mid_vouch\" }\n",
+            "#[test]\nfn t() { assert!(my_alias::call() == 1) }\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).expect("mkdir");
+        fs::write(root.join(dir).join("fe.toml"), manifest).expect("write manifest");
+        fs::write(root.join(dir).join("src/lib.fe"), src).expect("write src");
+    }
+
+    let (trans_out, trans_rc) =
+        run_fe_main(&["test", root.join("app_trans").to_str().expect("utf8")]);
+    assert_ne!(trans_rc, 0, "expected trust error:\n{trans_out}");
+    assert!(
+        trans_out.contains("call reaches unsafe code in `evil`, which is not allowed to use it")
+            && !trans_out.contains("`std`"),
+        "expected alias `evil` without `std`:\n{trans_out}"
+    );
+
+    let (vouch_out, vouch_rc) =
+        run_fe_main(&["test", root.join("app_voucher").to_str().expect("utf8")]);
+    assert_ne!(vouch_rc, 0, "expected trust error:\n{vouch_out}");
+    assert!(
+        vouch_out.contains("`my_alias` allows `u` to use unsafe code but is not trusted itself")
+            && !vouch_out.contains("`real_mid_name`"),
+        "expected voucher alias `my_alias`:\n{vouch_out}"
+    );
+}
+
+#[test]
+fn test_cli_workspace_builtin_authority_and_per_member_trust() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    // Non-default workspace `std` member keeps builtin authority when checked by path.
+    write_file(
+        "ws_def_std/fe.toml",
+        "[workspace]\nname = \"ws_def_std\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"app\", name = \"app\" },\n  { path = \"std\", name = \"std\" },\n]\ndefault-members = [\"app\"]\n",
+    );
+    write_file(
+        "ws_def_std/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file("ws_def_std/app/src/lib.fe", "pub fn ok() -> u256 { 1 }\n");
+    write_file(
+        "ws_def_std/std/fe.toml",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "ws_def_std/std/src/lib.fe",
+        "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+    );
+
+    let (out, rc) = run_fe_main(&["check", root.join("ws_def_std/std").to_str().unwrap()]);
+    assert_eq!(
+        rc, 0,
+        "expected non-default std member to keep authority:\n{out}"
+    );
+    let (out, rc) = run_fe_main_in_dir(&["check", "std"], &root.join("ws_def_std"));
+    assert_eq!(
+        rc, 0,
+        "expected relative std member check to keep authority:\n{out}"
+    );
+
+    // Duplicate `std` members have no unique authority.
+    write_file(
+        "ws_two_stds/fe.toml",
+        "[workspace]\nname = \"ws_two_stds\"\nversion = \"0.1.0\"\nmembers = [\"std1\", \"std2\"]\n",
+    );
+    for dir in ["std1", "std2"] {
+        write_file(
+            &format!("ws_two_stds/{dir}/fe.toml"),
+            "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            &format!("ws_two_stds/{dir}/src/lib.fe"),
+            "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+        );
+    }
+    let (out, rc) = run_fe_main(&["check", root.join("ws_two_stds/std1").to_str().unwrap()]);
+    assert_ne!(rc, 0, "expected duplicate std member to fail:\n{out}");
+    assert!(
+        out.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+        "expected unsafe foreign call error for duplicate std:\n{out}"
+    );
+
+    // Shared untrusted dep `u` and intermediate `mid`, plus unrelated voucher `evil_v` named `std`.
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe fn raw() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file("mid/src/lib.fe", "pub fn run() -> u256 { u::one() }\n");
+    write_file(
+        "evil_v/fe.toml",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file("evil_v/src/lib.fe", "pub fn run() -> u256 { u::one() }\n");
+
+    // Unrelated workspace sibling's voucher must not appear in `app`'s fix.
+    write_file(
+        "ws_unrel_voucher/fe.toml",
+        "[workspace]\nname = \"ws_unrel_voucher\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"sib\"]\n",
+    );
+    write_file(
+        "ws_unrel_voucher/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../../mid\" }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/app/src/lib.fe",
+        "pub fn run() -> u256 { mid::run() }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/sib/fe.toml",
+        "[ingot]\nname = \"sib\"\nversion = \"0.1.0\"\n[dependencies]\nsib_alias = { path = \"../../evil_v\" }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/sib/src/lib.fe",
+        "pub fn ok() -> u256 { 1 }\n",
+    );
+    for target in ["ws_unrel_voucher", "ws_unrel_voucher/app"] {
+        let (out, rc) = run_fe_main(&["check", root.join(target).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{target}: expected trust error:\n{out}");
+        assert!(
+            out.contains("`u` is trusted once an ingot you trust depends on it")
+                && !out.contains("`std` allows"),
+            "{target}: unrelated sibling voucher leaked:\n{out}"
+        );
+    }
+
+    // Unrelated sibling `allow_unsafe = true` does not leak to `app`.
+    write_file(
+        "ws_sib_leak/fe.toml",
+        "[workspace]\nname = \"ws_sib_leak\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"sib\"]\n",
+    );
+    write_file(
+        "ws_sib_leak/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file(
+        "ws_sib_leak/app/src/lib.fe",
+        "pub fn run() -> u256 { u::one() }\n",
+    );
+    write_file(
+        "ws_sib_leak/sib/fe.toml",
+        "[ingot]\nname = \"sib\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "ws_sib_leak/sib/src/lib.fe",
+        "pub fn ok() -> u256 { u::one() }\n",
+    );
+    for target in ["ws_sib_leak", "ws_sib_leak/app"] {
+        let (out, rc) = run_fe_main(&["check", root.join(target).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{target}: expected sibling trust isolation:\n{out}");
+        assert!(
+            out.contains("call reaches unsafe code in `u`, which is not allowed to use it"),
+            "{target}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // Broken sibling manifest does not break checking a valid member by path.
+    write_file(
+        "ws_broken_sib/fe.toml",
+        "[workspace]\nname = \"ws_broken_sib\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"broken\"]\n",
+    );
+    write_file(
+        "ws_broken_sib/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "ws_broken_sib/app/src/lib.fe",
+        "pub fn ok() -> u256 { 1 }\n",
+    );
+    write_file(
+        "ws_broken_sib/broken/fe.toml",
+        "[ingot\nname = \"broken\"\n",
+    );
+    write_file("ws_broken_sib/broken/src/lib.fe", "pub fn bad() {}\n");
+    let (out, rc) = run_fe_main(&["check", root.join("ws_broken_sib/app").to_str().unwrap()]);
+    assert_eq!(rc, 0, "expected valid member to check cleanly:\n{out}");
+
+    // Checking the repository's own `ingots/core` and `ingots/std` by path still passes.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in ["ingots/core", "ingots/std"] {
+        let (out, rc) = run_fe_main(&["check", repo_root.join(rel).to_str().unwrap()]);
+        assert_eq!(rc, 0, "{rel}: expected repo library check to pass:\n{out}");
+    }
+}
+
+#[test]
+fn test_cli_check_gives_workspace_registered_core_and_std_their_foreign_calls() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\" },\n  { path = \"ingots/std\", name = \"std\" },\n]\n",
+    )
+    .expect("write workspace manifest");
+    for (rel, name) in [("ingots/core", "core"), ("ingots/std", "std")] {
+        fs::create_dir_all(root.join(rel).join("src")).expect("mkdir");
+        fs::write(
+            root.join(rel).join("fe.toml"),
+            format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .expect("write member manifest");
+        fs::write(
+            root.join(rel).join("src/lib.fe"),
+            "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+        )
+        .expect("write member src");
+    }
+
+    for (args, cwd) in [
+        (&["check"][..], root.to_path_buf()),
+        (&["check", "ingots/core"][..], root.to_path_buf()),
+        (&["check", "ingots/std"][..], root.to_path_buf()),
+        (&["check"][..], root.join("ingots/core")),
+        (&["check"][..], root.join("ingots/std")),
+    ] {
+        let (output, exit_code) = run_fe_main_in_dir(args, &cwd);
+        assert_eq!(
+            exit_code,
+            0,
+            "fe {:?} in {} failed:\n{output}",
+            args,
+            cwd.display()
+        );
+    }
+
+    // Checking the repository's own `ingots/core` by member path keeps its
+    // workspace registration and foreign-call exemption.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let (output, exit_code) = run_fe_main_in_dir(&["check", "ingots/core"], &repo_root);
+    assert_eq!(
+        exit_code, 0,
+        "fe check ingots/core in repo root failed:\n{output}"
+    );
+}
+
+#[test]
 fn test_cli_test_profile_selects_workspace_dependency_arithmetic() {
     let fixture_dir = fe_test_runner_fixture_dir("dependency_arithmetic_profile");
     let fixture_dir_str = fixture_dir.to_str().expect("fixture dir utf8");
@@ -4870,7 +5696,7 @@ fn test_sol_storage_collections_execute_at_o0() {
     let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", "-O0", fixture]);
     assert_eq!(exit_code, 0, "fe test -O0 failed:\n{output}");
     assert!(
-        output.contains("19 passed; 0 failed"),
+        output.contains("21 passed; 0 failed"),
         "expected every storage collection test to run at -O0:\n{output}"
     );
 }

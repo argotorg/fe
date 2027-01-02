@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/arg_bindings.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func private %arg_bindings(v0.i64, v1.i64) -> i64 {
     block0:

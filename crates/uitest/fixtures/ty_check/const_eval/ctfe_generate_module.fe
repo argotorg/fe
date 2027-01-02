@@ -1,0 +1,26 @@
+use core::meta::{Code, Generate, Ident, Item, ident_of}
+use core::reflect::Reflect
+
+pub struct PairGen {}
+
+impl Generate for PairGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let sname: Ident = ident_of([80, 97, 105, 114]) // "Pair"
+        quote {
+            pub struct ${sname} {
+                pub a: u256,
+                pub b: u256,
+            }
+
+            impl ${sname} {
+                pub fn sum(self) -> u256 {
+                    self.a + self.b
+                }
+            }
+        }
+    }
+}
+
+pub mod generated with (PairGen)
+
+static_assert(generated::Pair { a: 19, b: 23 }.sum() == 42)

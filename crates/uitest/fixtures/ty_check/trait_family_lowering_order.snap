@@ -1,0 +1,84 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_lowering_order.fe
+---
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_lowering_order.fe:40:42
+   │
+40 │ type Repeated = Fam<trait Sub<Item = u8, Item = u16>>
+   │                               ----       ^^^^ `Item` is bound again here
+   │                               │
+   │                               `Item` is first bound here
+
+error[3-0097]: `Sub` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:37:37
+   │
+37 │ type UnknownInAlias = Fam<trait Sub<NoSuch = u8>>
+   │                                     ^^^^^^ `NoSuch` is not declared by `Sub`
+
+error[3-0097]: `Sub` has no associated type `Item`
+   ┌─ trait_family_lowering_order.fe:38:38
+   │
+38 │ type DeclaredBySuper = Fam<trait Sub<Item = u8>>
+   │                                      ^^^^ `Item` is not declared by `Sub`
+   │
+   = `Item` is declared by `TSelfConst`; bind it on that trait
+
+error[3-0097]: `Sub2` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:39:33
+   │
+39 │ type TwoSupers = Fam<trait Sub2<NoSuch = u8>>
+   │                                 ^^^^^^ `NoSuch` is not declared by `Sub2`
+
+error[3-0097]: `Sub` has no associated type `Item`
+   ┌─ trait_family_lowering_order.fe:40:31
+   │
+40 │ type Repeated = Fam<trait Sub<Item = u8, Item = u16>>
+   │                               ^^^^ `Item` is not declared by `Sub`
+   │
+   = `Item` is declared by `TSelfConst`; bind it on that trait
+
+error[3-0097]: `Sub` has no associated type `Item`
+   ┌─ trait_family_lowering_order.fe:40:42
+   │
+40 │ type Repeated = Fam<trait Sub<Item = u8, Item = u16>>
+   │                                          ^^^^ `Item` is not declared by `Sub`
+   │
+   = `Item` is declared by `TSelfConst`; bind it on that trait
+
+error[3-0097]: `Sub` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:41:35
+   │
+41 │ type UnknownInApp = App<trait Sub<NoSuch = u8>, One>
+   │                                   ^^^^^^ `NoSuch` is not declared by `Sub`
+
+error[3-0097]: `Sub` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:43:22
+   │
+43 │     x: Fam<trait Sub<NoSuch = u8>>,
+   │                      ^^^^^^ `NoSuch` is not declared by `Sub`
+
+error[3-0097]: `Sub` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:46:21
+   │
+46 │     V(Fam<trait Sub<NoSuch = u8>>),
+   │                     ^^^^^^ `NoSuch` is not declared by `Sub`
+
+error[3-0097]: `Sub` has no associated type `NoSuch`
+   ┌─ trait_family_lowering_order.fe:48:43
+   │
+48 │ struct UnknownInDefault<P = Fam<trait Sub<NoSuch = u8>>> {}
+   │                                           ^^^^^^ `NoSuch` is not declared by `Sub`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_lowering_order.fe:28:16
+   │
+28 │ type Applied = App<trait TSelfConst<99>, One>
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Arr<100>` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_lowering_order.fe:35:12
+   │
+35 │ trait Sub: TSelfConst<99> {}
+   │            ^^^^^^^^^^^^^^ `Arr<(Self::V + 99)>` doesn't implement `Bar`

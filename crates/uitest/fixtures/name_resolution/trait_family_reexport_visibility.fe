@@ -1,0 +1,31 @@
+// Trait family path visibility matches ordinary trait bounds on private modules
+// and traits re-exported via `pub use`.
+mod a {
+    mod priv_m {
+        pub trait Tr {}
+    }
+    pub use priv_m as pub_m
+    trait PrivTr {}
+    pub use PrivTr as PubTr
+}
+
+mod ok {
+    pub mod pub_m {
+        pub trait Tr {}
+    }
+    pub use pub_m as re_m
+    pub trait PubTr {}
+    pub use PubTr as ReTr
+}
+
+struct Fam<P: * -> Constraint> {}
+
+fn bad_reexported_mod(_ x: Fam<trait a::pub_m::Tr>) {}
+fn bad_reexported_trait(_ x: Fam<trait a::PubTr>) {}
+fn ok_reexported_mod(_ x: Fam<trait ok::re_m::Tr>) {}
+fn ok_reexported_trait(_ x: Fam<trait ok::ReTr>) {}
+
+mod b {
+    use super::a::PubTr
+    fn bad_local_use(_ x: super::Fam<trait PubTr>) {}
+}

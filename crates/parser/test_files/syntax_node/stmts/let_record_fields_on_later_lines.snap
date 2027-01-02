@@ -1,0 +1,79 @@
+---
+source: crates/parser/tests/syntax_node.rs
+expression: node
+input_file: test_files/syntax_node/stmts/let_record_fields_on_later_lines.fe
+---
+Root@0..73
+  LetStmt@0..37
+    LetKw@0..3 "let"
+    WhiteSpace@3..4 " "
+    PathPat@4..5
+      Path@4..5
+        PathSegment@4..5
+          Ident@4..5 "p"
+    WhiteSpace@5..6 " "
+    Eq@6..7 "="
+    WhiteSpace@7..8 " "
+    RecordInitExpr@8..37
+      Path@8..13
+        PathSegment@8..13
+          Ident@8..13 "Point"
+      WhiteSpace@13..14 " "
+      RecordFieldList@14..37
+        LBrace@14..15 "{"
+        Newline@15..16 "\n"
+        WhiteSpace@16..20 "    "
+        RecordField@20..24
+          Ident@20..21 "x"
+          Colon@21..22 ":"
+          WhiteSpace@22..23 " "
+          LitExpr@23..24
+            Lit@23..24
+              Int@23..24 "1"
+        Comma@24..25 ","
+        Newline@25..26 "\n"
+        WhiteSpace@26..30 "    "
+        RecordField@30..34
+          Ident@30..31 "y"
+          Colon@31..32 ":"
+          WhiteSpace@32..33 " "
+          LitExpr@33..34
+            Lit@33..34
+              Int@33..34 "2"
+        Comma@34..35 ","
+        Newline@35..36 "\n"
+        RBrace@36..37 "}"
+  Newline@37..38 "\n"
+  LetStmt@38..72
+    LetKw@38..41 "let"
+    WhiteSpace@41..42 " "
+    PathPat@42..43
+      Path@42..43
+        PathSegment@42..43
+          Ident@42..43 "q"
+    WhiteSpace@43..44 " "
+    Eq@44..45 "="
+    WhiteSpace@45..46 " "
+    RecordInitExpr@46..72
+      Path@46..58
+        PathSegment@46..51
+          Ident@46..51 "other"
+        Colon2@51..53 "::"
+        PathSegment@53..58
+          Ident@53..58 "Point"
+      WhiteSpace@58..59 " "
+      RecordFieldList@59..72
+        LBrace@59..60 "{"
+        Newline@60..61 "\n"
+        WhiteSpace@61..65 "    "
+        RecordField@65..69
+          Ident@65..66 "x"
+          Colon@66..67 ":"
+          WhiteSpace@67..68 " "
+          LitExpr@68..69
+            Lit@68..69
+              Int@68..69 "3"
+        Comma@69..70 ","
+        Newline@70..71 "\n"
+        RBrace@71..72 "}"
+  Newline@72..73 "\n"

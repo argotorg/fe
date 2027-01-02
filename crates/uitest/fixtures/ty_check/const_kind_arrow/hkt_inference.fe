@@ -1,0 +1,52 @@
+struct Fixed<const N: usize, U> {}
+struct Wrap<T> {}
+struct Wrapper<P: * -> *, A> {
+    v: P<A>,
+}
+
+trait Unimplemented {}
+fn require<X: Unimplemented>(_ x: own X) {}
+
+fn extract1<P: * -> *, A>(_ x: Wrap<P<A>>) -> A {
+    loop {}
+}
+fn extract2<P: * -> * -> *, A, B>(_ x: Wrap<P<A, B>>) -> A {
+    loop {}
+}
+fn fill1<P: * -> *, A>(_ x: Wrap<P<A>>) -> Wrap<P<u8>> {
+    Wrap {}
+}
+fn fill2<P: * -> * -> *, A, B>(_ x: Wrap<P<A, B>>) -> Wrap<P<u8, B>> {
+    Wrap {}
+}
+fn fill2_second<P: * -> * -> *, A, B>(_ x: Wrap<P<A, B>>) -> Wrap<P<A, u8>> {
+    Wrap {}
+}
+fn equate<P: * -> *, A>(_ x: Wrap<P<A>>, _ y: A) {}
+
+fn infer_array(x: Wrap<[u8; 4]>) {
+    let _ = extract2(x)
+    require(fill2_second(x))
+}
+
+fn infer_string(x: Wrap<String<4>>) {
+    let _ = extract1(x)
+    require(fill1(x))
+}
+
+fn infer_fixed(x: Wrap<Fixed<4, u8>>) {
+    let _ = extract2(x)
+    require(fill2(x))
+}
+
+fn infer_symbolic<const N: usize>(x: Wrap<Fixed<N, u8>>) {
+    let _ = extract2(x)
+}
+
+fn infer_record(s: own String<4>) {
+    let _w = Wrapper { v: s }
+}
+
+fn infer_equate(x: Wrap<String<4>>, y: u8) {
+    equate(x, y)
+}

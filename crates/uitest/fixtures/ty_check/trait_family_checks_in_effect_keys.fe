@@ -1,0 +1,38 @@
+// A key can name a type or a trait. A family inside either form reports its
+// own unknown and duplicate associated bindings at the names it writes.
+// A family has a constraint arrow kind, so `uses (x: trait Eq)` still
+// reports an unresolved effect. A qualified expression uses the same
+// written checks for the family written as an argument of its qualifying
+// trait.
+mod hidden {
+    trait Secret {}
+}
+trait HasItem {
+    type Item
+}
+trait Derive<P: * -> Constraint> {
+    fn run()
+}
+struct Provider {}
+impl<P: * -> Constraint> Derive<P> for Provider {
+    fn run() {}
+}
+struct Fam<P: * -> Constraint> {}
+trait Eq {}
+
+// 1. Effect params with trait family inside a type key
+fn eff1() uses (x: Fam<trait hidden::Secret>) {}
+fn eff2() uses (x: Fam<trait HasItem<NoSuch = u8>>) {}
+fn eff3() uses (x: Fam<trait HasItem<Item = u8, Item = u16>>) {}
+// 2. Effect params with trait family inside a trait key
+fn eff4() uses (x: Derive<trait hidden::Secret>) {}
+fn eff5() uses (x: Derive<trait HasItem<NoSuch = u8>>) {}
+fn eff6() uses (x: Derive<trait HasItem<Item = u8, Item = u16>>) {}
+// 3. Direct trait family as effect key
+fn eff7() uses (x: trait Eq) {}
+// 4. Qualified expression path with family in trait qualifier
+fn q_expr() {
+    <Provider as Derive<trait hidden::Secret>>::run()
+    <Provider as Derive<trait HasItem<NoSuch = u8>>>::run()
+    <Provider as Derive<trait HasItem<Item = u8, Item = u16>>>::run()
+}

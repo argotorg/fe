@@ -1,0 +1,59 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_item_non_star_kind.fe
+---
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:12:21
+   │
+12 │ const MOD_NON_STAR: Box = 1
+   │                     ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:13:27
+   │
+13 │ const MOD_ALIAS_NON_STAR: BoxAlias = 1
+   │                           ^^^^^^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:17:30
+   │
+17 │     const INHERENT_NON_STAR: Box = 1
+   │                              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:22:17
+   │
+22 │     const DECL: Box
+   │                 ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:23:25
+   │
+23 │     const WITH_DEFAULT: Box = 1
+   │                         ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:27:17
+   │
+27 │     const DECL: Box = 1
+   │                 ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:31:27
+   │
+31 │     const PARAM_NON_STAR: P
+   │                           ^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_item_non_star_kind.fe:36:24
+   │
+36 │     const SHAPE_CONST: Self::Step
+   │                        ^^^^^^^^^^ expected `*` kind here
+
+error[3-0059]: `ViewBox` is a `#[view]` type
+   ┌─ const_item_non_star_kind.fe:40:23
+   │
+40 │     const VIEW_CONST: ViewBox
+   │                       ^^^^^^^ a `#[view]` type cannot be the type of a `const`

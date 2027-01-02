@@ -1,0 +1,51 @@
+// Associated constants of a trait whose subject is a type constructor can be
+// read through a concrete constructor, a constructor parameter and a
+// composition of constructors.
+
+struct Pair<A> {
+    a: A,
+    b: A,
+}
+
+struct Comp<G: * -> *, F: * -> *, A> {
+    inner: G<F<A>>,
+}
+
+trait Sized1 where Self: * -> * {
+    const SIZE: usize
+}
+
+impl Sized1 for Pair {
+    const SIZE: usize = 2
+}
+
+impl<G: * -> *, F: * -> *> Sized1 for Comp<G, F> where G: Sized1, F: Sized1 {
+    const SIZE: usize = G::SIZE * F::SIZE
+}
+
+fn size_of_param<G: * -> * + Sized1>() -> usize {
+    G::SIZE
+}
+
+#[test]
+fn concrete_constructor() {
+    assert(<Pair as Sized1>::SIZE == 2)
+    assert(Pair::SIZE == 2)
+}
+
+#[test]
+fn through_parameter() {
+    assert(size_of_param<Pair>() == 2)
+}
+
+#[test]
+fn two_level_composition() {
+    assert(<Comp<Pair, Pair> as Sized1>::SIZE == 4)
+    assert(size_of_param<Comp<Pair, Pair>>() == 4)
+}
+
+#[test]
+fn three_level_composition() {
+    assert(<Comp<Pair, Comp<Pair, Pair>> as Sized1>::SIZE == 8)
+    assert(size_of_param<Comp<Comp<Pair, Pair>, Pair>>() == 8)
+}

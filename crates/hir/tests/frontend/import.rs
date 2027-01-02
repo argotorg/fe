@@ -25,7 +25,7 @@ fn import_standalone(fixture: Fixture<&str>) {
     db.assert_no_diags(top_mod);
 
     let mut pass = ImportAnalysisPass {};
-    let resolved_imports = resolve_imports(&db, top_mod.ingot(&db));
+    let resolved_imports = resolve_imports(&db, top_mod.ingot_view(&db));
     let diags = pass.run_on_module(&db, top_mod);
     if !diags.is_empty() {
         panic!("Failed to resolve imports");

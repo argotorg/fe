@@ -1,0 +1,64 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_path_segments.fe
+---
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_path_segments.fe:10:41
+   │
+10 │ fn in_param_unresolved(_ x: Fam<trait m<NoSuch>::MyTrait>) {}
+   │                                         ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_path_segments.fe:12:38
+   │
+12 │ type InAliasMany = Fam<trait m<1, 2, NoSuch>::MyTrait>
+   │                                      ^^^^^^ `NoSuch` is not found
+
+error[2-0007]: expected trait item here
+   ┌─ trait_family_path_segments.fe:16:37
+   │
+16 │     fn in_family(_ x: own Fam<trait Self>) {}
+   │                                     ^^^^ expected trait here, but found type `Self`
+
+error[2-0007]: expected trait item here
+   ┌─ trait_family_path_segments.fe:17:42
+   │
+17 │     fn in_family_args(_ x: own Fam<trait Self<u8>>) {}
+   │                                          ^^^^ expected trait here, but found type `Self`
+
+error[2-0007]: expected trait item here
+   ┌─ trait_family_path_segments.fe:18:20
+   │
+18 │     fn in_bound<T: Self>() {}
+   │                    ^^^^ expected trait here, but found type `Self`
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 1
+  ┌─ trait_family_path_segments.fe:9:28
+  │
+9 │ fn in_param(_ x: Fam<trait m<u8>::MyTrait>) {}
+  │                            ^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 1
+   ┌─ trait_family_path_segments.fe:10:39
+   │
+10 │ fn in_param_unresolved(_ x: Fam<trait m<NoSuch>::MyTrait>) {}
+   │                                       ^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 1
+   ┌─ trait_family_path_segments.fe:11:26
+   │
+11 │ type InAlias = Fam<trait m<{ 1 / 0 }>::MyTrait>
+   │                          ^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 3
+   ┌─ trait_family_path_segments.fe:12:30
+   │
+12 │ type InAliasMany = Fam<trait m<1, 2, NoSuch>::MyTrait>
+   │                              ^ expected 0 arguments, but 3 were given
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 1
+   ┌─ trait_family_path_segments.fe:13:16
+   │
+13 │ fn in_bound<T: m<u8>::MyTrait>() {}
+   │                ^ expected 0 arguments, but 1 were given

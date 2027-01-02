@@ -6,7 +6,7 @@ use crate::analysis::ty::trait_resolution::{
 use crate::analysis::ty::ty_check::EffectParamOwner;
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
-    GenericParamOwner, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
+    GenericParamOwner, IdentId, ItemKind, TopLevelMod, Trait, TypeAlias,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use adt_def::{AdtDef, AdtRef};
@@ -20,7 +20,6 @@ use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
 use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
 
-use crate::analysis::name_resolution::{PathRes, resolve_path};
 use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
@@ -39,6 +38,7 @@ pub(crate) mod closure;
 pub(crate) mod const_check;
 pub mod const_expr;
 pub mod const_ty;
+pub(crate) mod core_contract;
 pub mod corelib;
 pub mod effects;
 pub mod evidence;
@@ -47,6 +47,7 @@ pub mod msg_selector;
 pub mod decision_tree;
 pub mod diagnostics;
 pub mod drop_glue;
+pub(crate) mod family_fault;
 pub mod fold;
 pub(crate) mod generic_defaults;
 
@@ -73,14 +74,15 @@ pub(crate) mod unsafe_check;
 pub mod visitor;
 
 pub use msg_selector::MsgAnalysisPass;
+pub(crate) use provider::denies_unkeyed_provider;
 pub use provider::{
-    AddressSpace, ProviderKind, ProviderSemantics, RootProviderRegistration, RootProviderScope,
-    RootProviderSiteKind, provider_semantics, registered_root_providers,
+    AddressSpace, CONST_ROOT_SPEC, ProviderKind, ProviderSemantics, RootProviderRegistration,
+    RootProviderScope, RootProviderSiteKind, active_gated_prim_spec,
+    ingot_exempt_from_target_prim_gate, is_builtin_ingot, is_compile_time_root_provider_ty,
+    is_restricted_root_provider_ty, is_root_only_trait, provider_semantics,
+    registered_root_providers, resolve_registered_item_ty, resolve_target_root_provider_ty,
+    scope_allows_all_primitives, scope_has_target_prim_capability, ty_satisfies_root_only_seal,
 };
-
-const EVM_TARGET_TY_PATH: &[&str] = &["std", "evm", "EvmTarget"];
-const NATIVE_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "native", "Host"];
-const WASM_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "wasm", "Host"];
 
 pub fn ty_is_borrow<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -110,7 +112,12 @@ pub fn ty_is_copy<'db>(
     }
 
     // Built-in primitives are always `Copy`, independent of trait solving.
-    if ty == TyId::unit(db) || ty.is_bool(db) || ty.is_integral(db) || ty.as_ptr(db).is_some() {
+    if ty == TyId::unit(db)
+        || ty.is_bool(db)
+        || ty.is_integral(db)
+        || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
+    {
         return true;
     }
 
@@ -133,6 +140,7 @@ pub fn ty_is_snapshot<'db>(
         || ty.is_integral(db)
         || ty.is_string(db)
         || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
     {
         return true;
     }
@@ -205,6 +213,9 @@ fn copy_goal_has_possible_impl<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: trait_def::TraitInstId<'db>,
 ) -> bool {
+    if closure::structural_copy_implementor(db, inst).is_some() {
+        return true;
+    }
     let Some(self_base) = concrete_copy_candidate_base(db, inst.self_ty(db)) else {
         return true;
     };
@@ -233,7 +244,7 @@ fn concrete_copy_candidate_base<'db>(
     }
     let base = ty.base_ty(db);
     match base.data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => None,
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => None,
         _ => Some(base),
     }
 }
@@ -248,7 +259,7 @@ fn copy_impl_self_may_match<'db>(
         || impl_base.has_var(db)
         || matches!(
             impl_base.data(db),
-            TyData::AssocTy(_) | TyData::QualifiedTy(_)
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
         )
     {
         return true;
@@ -274,7 +285,7 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
 
         let mut diags = vec![];
         let mut cycle_participants = FxHashSet::<AdtDef<'db>>::default();
-        let growing = ingot_growing_cycles(db, top_mod.ingot(db));
+        let growing = ingot_growing_cycles(db, top_mod.ingot_view(db));
 
         for adt_ref in adts {
             diags.extend(adt_ref.diags(db).into_iter().map(|d| d.to_voucher()));
@@ -282,19 +293,7 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             if cycle_participants.contains(&adt) {
                 continue;
             }
-            // An `#[abi]` struct's ABI type holds its fields' wherever their
-            // values keep them.
-            let cycle = match adt_ref {
-                AdtRef::Struct(struct_)
-                    if matches!(
-                        struct_.origin(db),
-                        HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
-                    ) =>
-                {
-                    adt.recursive_cycle_through_arguments(db)
-                }
-                _ => adt.recursive_cycle(db),
-            };
+            let cycle = adt_reported_recursive_cycle(db, adt);
             if let Some(cycle) = cycle {
                 diags.push(Box::new(TyLowerDiag::RecursiveType(cycle.clone())) as _);
                 cycle_participants.extend(cycle.iter().map(|m| m.adt));
@@ -303,6 +302,25 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             }
         }
         diags
+    }
+}
+
+/// The recursion cycle `AdtDefAnalysisPass` reports at `adt`'s definition, if any.
+pub(crate) fn adt_reported_recursive_cycle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> Option<Vec<adt_def::AdtCycleMember<'db>>> {
+    // An `#[abi]` struct's ABI type holds its fields' wherever their values keep them.
+    match adt.adt_ref(db) {
+        AdtRef::Struct(struct_)
+            if matches!(
+                struct_.origin(db),
+                HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
+            ) =>
+        {
+            adt.recursive_cycle_through_arguments(db)
+        }
+        _ => adt.recursive_cycle(db),
     }
 }
 
@@ -511,8 +529,11 @@ pub(crate) fn abi_struct_field_checks<'db>(
                 continue;
             };
             let field_ty = lower_hir_ty(db, hir_ty, scope, assumptions);
-            // Invalid types are reported on their own.
-            if field_ty.has_invalid(db) {
+            // Invalid or compile-time-only types are reported on their own.
+            if field_ty.has_invalid(db)
+                || field_ty.runtime_shape(db, assumptions)
+                    != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            {
                 reported_at_source = true;
                 continue;
             }
@@ -644,13 +665,29 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
 
         diags.extend(
             top_mod
+                .all_items(db)
+                .iter()
+                .filter_map(|item| match item {
+                    ItemKind::Mod(mod_) if mod_.generate_body_item(db).is_some() => Some(*mod_),
+                    _ => None,
+                })
+                .flat_map(|mod_| ty_check::check_mod_generate_body(db, mod_).0.iter())
+                .map(|diag| diag.to_voucher()),
+        );
+
+        diags.extend(
+            top_mod
                 .all_impl_traits(db)
                 .iter()
-                .filter(|impl_trait| match impl_trait.origin(db) {
-                    HirOrigin::Desugared(origin) => {
-                        keep(origin) && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
-                    }
-                    _ => true,
+                .filter(|impl_trait| {
+                    !impl_trait.is_pending_derive(db)
+                        && match impl_trait.origin(db) {
+                            HirOrigin::Desugared(origin) => {
+                                keep(origin)
+                                    && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
+                            }
+                            _ => true,
+                        }
                 })
                 .flat_map(|impl_trait| ty_check::check_impl_trait_const_bodies(db, *impl_trait))
                 .map(|diag| diag.to_voucher()),
@@ -702,6 +739,13 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 let (Some(body), Some(expected_ty)) = (c.value_body(db), c.ty(db)) else {
                     continue;
                 };
+                let expected_ty = if c.hir_ty(db).is_some_and(|hir_ty| {
+                    ty_check::written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
+                }) {
+                    TyId::invalid(db, InvalidCause::Other)
+                } else {
+                    expected_ty
+                };
                 let (body_diags, _) = ty_check::check_anon_const_body(db, body, expected_ty);
                 diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
                 // CTFE-validate the value, but only when it type-checks cleanly
@@ -741,12 +785,17 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
 
             // 2. Validate contract-level effects (`contract Foo uses (ctx: Ctx)`).
             let assumptions = PredicateListId::empty_list(db);
-            let root_effect_ty = registered_root_providers(
-                db,
-                crate::analysis::ty::ty_check::EffectParamSite::Contract(contract),
-            )
-            .first()
-            .map(|registration| registration.provider_ty);
+            let root_effect_ty =
+                match provider::required_root(db, ty_check::EffectParamSite::Contract(contract)) {
+                    Ok(root) => root,
+                    Err(reason) => {
+                        diags.push(Box::new(BodyDiag::RootUnavailable {
+                            primary: contract.span().into(),
+                            reason,
+                        }));
+                        continue;
+                    }
+                };
             for (idx, effect) in contract.effects(db).data(db).iter().enumerate() {
                 // A contract has no mode.
                 if effect.mode == crate::hir_def::ModeMarker::MaybeMut {
@@ -758,33 +807,39 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                     continue;
                 };
 
+                // Its bounds are reported with the contract's written types.
+                if EffectParamOwner::Contract(contract).key_is_ill_formed(db, key_ty) {
+                    continue;
+                }
                 let key = resolve_effect_key(db, key_ty, contract.scope(), assumptions);
                 if let Some(diag) = ty_check::effect_key_wf_diag(
                     db,
                     EffectParamOwner::Contract(contract),
                     idx,
+                    key_ty,
                     &key,
-                    TraitSolveCx::new(db, contract.scope()).with_assumptions(assumptions),
+                    (
+                        contract.scope(),
+                        TraitSolveCx::new(db, contract.scope()).with_assumptions(assumptions),
+                    ),
+                    |diag| diags.push(diag.to_voucher()),
                 ) {
                     diags.push(diag.to_voucher());
                     continue;
                 }
                 match key {
                     ResolvedEffectKey::Trait(schema) => {
-                        let Some(root_effect_ty) = root_effect_ty else {
-                            continue;
-                        };
-
                         let trait_req =
                             instantiate_trait_self(db, schema.into_trait_inst(db), root_effect_ty);
-                        if matches!(
+                        if !matches!(
                             is_goal_satisfiable(
                                 db,
                                 TraitSolveCx::new(db, contract.scope())
                                     .with_assumptions(assumptions),
                                 trait_req
                             ),
-                            GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                            GoalSatisfiability::Satisfied(_)
+                                | GoalSatisfiability::PendingDependency(_)
                         ) {
                             diags.push(Box::new(BodyDiag::ContractRootEffectTraitNotImplemented {
                                 owner: EffectParamOwner::Contract(contract),
@@ -802,8 +857,8 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                             contract.scope(),
                             assumptions,
                         );
-                        if !given.is_zero_sized(db) {
-                            diags.push(Box::new(BodyDiag::ContractRootEffectTypeNotZeroSized {
+                        if given != root_effect_ty {
+                            diags.push(Box::new(BodyDiag::ContractRootEffectTypeMismatch {
                                 owner: EffectParamOwner::Contract(contract),
                                 key: key_ty,
                                 idx,
@@ -816,6 +871,14 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                             owner: EffectParamOwner::Contract(contract),
                             key: key_ty,
                             idx,
+                        }) as _);
+                    }
+                    ResolvedEffectKey::AmbiguousRow(candidates) => {
+                        diags.push(Box::new(BodyDiag::AmbiguousEffectRow {
+                            owner: EffectParamOwner::Contract(contract),
+                            key: key_ty,
+                            idx,
+                            candidates,
                         }) as _);
                     }
                     ResolvedEffectKey::Invalid | ResolvedEffectKey::Other => {
@@ -942,51 +1005,32 @@ pub fn resolve_contract_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    let target_ty = resolve_ty_path(db, EVM_TARGET_TY_PATH, scope, assumptions)?;
-    let target_trait = corelib::resolve_core_trait(db, scope, &["contracts", "Target"])?;
-    let inst_target = trait_def::TraitInstId::new_simple(db, target_trait, vec![target_ty]);
-    let root_ident = IdentId::new(db, "RootEffect".to_owned());
-    Some(normalize::normalize_ty(
-        db,
-        TyId::assoc_ty(db, inst_target.trait_ref(db), root_ident),
-        scope,
-        assumptions,
-    ))
+    let target = db.compilation_settings().target(db);
+    if target != Target::Evm {
+        return None;
+    }
+    resolve_target_root_provider_ty(db, target, scope, assumptions)
 }
 
-/// The type entries take their target capabilities from: `std::native::Host`
-/// for native `main` and tests, `std::wasm::Host` for WebAssembly exports and
-/// tests, else the contracts' root effect.
+/// The type entries take their target capabilities from, resolved via the
+/// data-driven target root provider registry (`std::native::Host`,
+/// `std::wasm::Host`, `std::gpu::Host`, or `std::evm::EvmTarget::RootEffect`).
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    match db.compilation_settings().target(db) {
-        Target::Native => resolve_ty_path(db, NATIVE_ROOT_EFFECT_TY_PATH, scope, assumptions),
-        Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
-        Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
-    }
+    resolve_target_root_provider_ty(db, db.compilation_settings().target(db), scope, assumptions)
 }
 
-fn resolve_ty_path<'db>(
+/// The compile-time root capability provider supplied to `const ... uses (...)`
+/// items: `core::reflect::CompileTime`.
+pub fn resolve_const_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
-    segments: &[&str],
     scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
+    _assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    match resolve_path(
-        db,
-        PathId::from_segments(db, segments),
-        scope,
-        assumptions,
-        false,
-    )
-    .ok()?
-    {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => Some(ty),
-        _ => None,
-    }
+    resolve_registered_item_ty(db, scope, CONST_ROOT_SPEC)
 }
 
 /// `inst`, an effect key, as the predicate `self_ty` provides. A key leaves
@@ -1077,15 +1121,62 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
         top_mod
             .all_impl_traits(db)
             .iter()
-            // Generated ABI impl failures are diagnosed once at their source declarations.
-            .filter(|impl_trait| match impl_trait.origin(db) {
-                HirOrigin::Desugared(origin) => {
-                    !reported_at_source.contains(origin)
-                        && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
+            .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
+            .flat_map(|impl_trait| {
+                let row_diags = if impl_trait.is_pending_derive(db) {
+                    Vec::new()
+                } else {
+                    ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)
+                };
+                impl_trait
+                    .diags(db)
+                    .into_iter()
+                    .map(|diag| diag.to_voucher())
+                    .chain(row_diags.into_iter().map(|diag| diag.to_voucher()))
+            })
+            .collect()
+    }
+}
+
+/// Whether an impl's own diagnostics are reported: a generated ABI impl's
+/// failures are reported once at its source declaration.
+fn reports_impl_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+    reported_at_source: &FxHashSet<&'db DesugaredOrigin>,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> bool {
+    match impl_trait.origin(db) {
+        HirOrigin::Desugared(origin) => {
+            !reported_at_source.contains(origin)
+                && !is_inapplicable_sol_compat_impl(db, top_mod, impl_trait)
+        }
+        _ => true,
+    }
+}
+
+/// An analysis pass for the bounds of the types each item writes outside its
+/// bodies (`written_type_bounds`). No site that writes a type checks its
+/// bounds, so none can forget to; a body's are checked with the body.
+pub struct WrittenTypeBoundsPass {}
+
+impl ModuleAnalysisPass for WrittenTypeBoundsPass {
+    fn run_on_module<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let reported_at_source = generated_abi_reported_at_source(db, top_mod);
+        top_mod
+            .all_items(db)
+            .iter()
+            .filter(|item| match item {
+                ItemKind::ImplTrait(impl_trait) => {
+                    reports_impl_trait(db, top_mod, &reported_at_source, *impl_trait)
                 }
                 _ => true,
             })
-            .flat_map(|impl_trait| impl_trait.diags(db))
+            .flat_map(|&item| &ty_check::written_type_bounds(db, item).diags)
             .map(|diag| diag.to_voucher())
             .collect()
     }
@@ -1137,7 +1228,7 @@ impl ModuleAnalysisPass for TypeAliasAnalysisPass {
             }
 
             let ta = lower_type_alias(db, alias);
-            let ty = ta.alias_to.skip_binder();
+            let ty = ta.alias_to(db).instantiate_identity();
             if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = ty.data(db) {
                 if let Some(diag) = ty.emit_diag(db, alias.span().ty().into()) {
                     diags.push(diag.to_voucher());

@@ -1,0 +1,51 @@
+use core::reflect::{CompileTime, Reflect, TypeKind, kind_of, size_of, type_eq}
+
+fn reflect_helper(_ t: Type) -> bool uses (Reflect) {
+    type_eq(t, u256)
+}
+
+// Plain const items keep EvalProfile::PureType and have no Reflect capability.
+const BAD_EQ: bool = type_eq(u256, u256)
+const BAD_SIZE: usize = size_of(u256)
+const BAD_KIND: TypeKind = kind_of(u256)
+
+// Calling a `uses (Reflect)` helper from a plain const cannot escalate capability.
+const NO_ESCALATE: bool = reflect_helper(u256)
+
+// Plain const fn without `uses (Reflect)` cannot call reflection queries.
+const fn bad_const_fn(_ t: Type) -> bool {
+    type_eq(t, u256)
+}
+
+// Array length keeps EvalProfile::PureType.
+pub fn bad_array() -> [u8; size_of(u8)] {
+    [0]
+}
+
+// CompileTime is compile-time-only and rejected in runtime struct fields.
+struct HoldsCompileTime {
+    pub ct: CompileTime,
+}
+
+// External types cannot implement Reflect because CtfeCapabilitySeal is sealed.
+struct FakeCap {}
+impl Reflect for FakeCap {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool {
+        false
+    }
+    fn size_of(self, _ t: Type) -> usize {
+        0
+    }
+    fn kind_of(self, _ t: Type) -> TypeKind {
+        TypeKind::Other
+    }
+}
+
+// Unsupported effects on const items fail with the standard root-effect diagnostic.
+const BAD_EFFECT: usize uses (u256) = 1
+
+// Self-referential size_of(SelfRef) inside SelfRef's fields terminates cleanly as a cycle error.
+const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
+struct SelfRef {
+    pub buf: [u8; SELF_SIZE],
+}

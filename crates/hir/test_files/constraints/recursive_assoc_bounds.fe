@@ -1,0 +1,61 @@
+trait Marker {
+    type Else: Mirror
+}
+
+trait Recursive {
+    type Next: Recursive + Marker
+}
+
+trait Mirror {
+    type Out: Marker
+}
+
+fn needs_marker<T: Marker>() {}
+
+fn direct<T: Recursive>() {
+    needs_marker<T::Next::Next>()
+    needs_marker<T::Next::Next::Next>()
+}
+
+fn mutual<T: Mirror>() where T::Out: Mirror {
+    needs_marker<T::Out::Out>()
+}
+
+fn mutual_distinct<T: Mirror>() {
+    needs_marker<T::Out::Else::Out>()
+}
+
+trait Step {
+    type Next: Back
+}
+
+trait Back: Step {}
+
+fn needs_step<T: Step>() {}
+fn needs_back<T: Back>() {}
+
+fn supertrait_cycle<T: Step>() {
+    needs_back<T::Next::Next>()
+    needs_step<T::Next::Next>()
+}
+
+trait Distinct {
+    type A: Distinct
+    type B: Distinct
+    type Leaf: Marker
+}
+
+fn distinct_recursive_paths<T: Distinct>() {
+    needs_marker<T::A::B::Leaf>()
+}
+
+trait Growing<T> {
+    type Next: Growing<Self>
+}
+
+fn needs_growing<A, B: Growing<A>>() {}
+
+fn growing<T: Growing<u8>>() {
+    needs_growing<T, T::Next>()
+    needs_growing<T::Next, T::Next::Next>()
+}

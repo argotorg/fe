@@ -1,6 +1,6 @@
 use crate::core::hir_def::{
-    GenericParam, GenericParamOwner, GenericParamView, IdentId, ItemKind, PathId, Trait,
-    TraitRefId, TypeBound, WhereClauseOwner, scope_graph::ScopeId, types::TypeId as HirTypeId,
+    GenericParam, GenericParamOwner, IdentId, ItemKind, PathId, Trait, TraitRefId, TypeBound,
+    WhereClauseOwner, scope_graph::ScopeId, types::TypeId as HirTypeId,
 };
 use crate::hir_def::CallableDef;
 use crate::hir_def::ModeMarker;
@@ -9,21 +9,25 @@ use either::Either;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{PathRes, resolve_path},
+    name_resolution::{PathRes, resolve_path_with_minter},
     ty::{
         binder::Binder,
         const_ty::{ConstBodyLowering, LoweringContext, RebaseConstUseEnv},
         effects::{canonical_effect_identity_for_binding, place_effect_provider_param_index_map},
         fold::TyFoldable,
         instantiate_trait_self,
-        trait_def::TraitInstId,
+        normalize::{normalize_from_assumptions, normalize_ty},
+        trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
         trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
-        trait_resolution::PredicateListId,
+        trait_resolution::{
+            PredicateListId, Selection, TraitSolveCx, assoc_type_implied_supertrait_bounds,
+        },
         ty_def::{TyBase, TyData, TyId, TyVarSort},
         ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_with_minter},
         unify::InferenceKey,
     },
 };
+use crate::hir_def::PathKind;
 
 /// Collect provider constraints induced by a function's `uses` clause.
 ///
@@ -90,7 +94,11 @@ pub(crate) fn ty_constraints<'db>(
     // Generalize unbound type parameters.
     for &arg in params.iter().skip(args.len()) {
         let key = InferenceKey(args.len() as u32, Default::default());
-        let ty_var = TyId::ty_var(db, TyVarSort::General, arg.kind(db).clone(), key);
+        let ty_var = if let Some(const_ty) = arg.const_ty_ty(db) {
+            TyId::const_ty_var(db, const_ty, TyVarSort::General, key)
+        } else {
+            TyId::ty_var(db, TyVarSort::General, arg.kind(db).clone(), key)
+        };
         args.push(ty_var);
     }
 
@@ -186,32 +194,43 @@ pub(crate) fn collect_func_decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     func: CallableDef<'db>,
 ) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
-    let hir_func = match func {
-        CallableDef::Func(func) => func,
-        CallableDef::VariantCtor(var) => {
-            return decl_constraint_pairs(db, var.enum_.into()).clone();
-        }
-        CallableDef::StructCtor(s) => {
-            return decl_constraint_pairs(db, s.into()).clone();
-        }
+    callable_bounds(db, func.generic_owner()).pairs.clone()
+}
+
+pub(crate) fn pending_callable_bound<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: CallableDef<'db>,
+) -> Option<super::PendingReason> {
+    callable_bounds(db, func.generic_owner()).pending
+}
+
+// Lower the method and its parent together. A missing predicate cannot be
+// recovered from a list containing only the successfully resolved bounds.
+#[salsa::tracked(cycle_initial=bounds_initial)]
+fn callable_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db>) -> Bounds<'db> {
+    let GenericParamOwner::Func(hir_func) = owner else {
+        return decl_bounds(db, owner).clone();
     };
-
-    let parent_pairs = match hir_func.scope().parent_item(db) {
-        Some(ItemKind::Trait(trait_)) => decl_constraint_pairs(db, trait_.into()),
-
-        Some(ItemKind::Impl(impl_)) => decl_constraint_pairs(db, impl_.into()),
-
+    let parent = match hir_func.scope().parent_item(db) {
+        Some(ItemKind::Trait(trait_)) => decl_bounds(db, trait_.into()),
+        Some(ItemKind::Impl(impl_)) => decl_bounds(db, impl_.into()),
         Some(ItemKind::ImplTrait(impl_trait)) => {
+            let parent = decl_bounds(db, impl_trait.into());
             if lower_impl_trait(db, impl_trait).is_none() {
-                return decl_constraint_pairs(db, hir_func.into()).clone();
+                let mut bounds = decl_bounds(db, owner).clone();
+                bounds.pending = bounds.pending.max(parent.pending);
+                return bounds;
             }
-            decl_constraint_pairs(db, impl_trait.into())
+            parent
         }
-
-        _ => return decl_constraint_pairs(db, hir_func.into()).clone(),
+        _ => return decl_bounds(db, owner).clone(),
     };
-
-    collect_decl_constraint_pairs_impl(db, hir_func.into(), parent_pairs, ConstBodyLowering::Eager)
+    let (pairs, pending) =
+        collect_decl_constraint_pairs_impl(db, owner, &parent.pairs, &LoweringContext::new());
+    Bounds {
+        pairs,
+        pending: pending.max(parent.pending),
+    }
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=collect_func_def_constraints_cycle_initial)]
@@ -258,7 +277,7 @@ fn collect_func_def_constraints_cycle_initial<'db>(
 pub(crate) enum PredicateSource<'db> {
     GenericParamBound {
         owner: GenericParamOwner<'db>,
-        param_idx: usize,
+        ast_idx: usize,
         bound_idx: usize,
     },
     WherePredicateBound {
@@ -287,54 +306,89 @@ pub(crate) fn collect_decl_constraints<'db>(
 
 /// Declared constraints of `owner` paired with the bound each was collected
 /// from. The key sequence is exactly the `PredicateListId` order.
-#[salsa::tracked(cycle_initial=decl_constraint_pairs_cycle_initial)]
 pub(crate) fn decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
-    collect_decl_constraint_pairs_impl(db, owner, &[], ConstBodyLowering::Eager)
+) -> &'db Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+    &decl_bounds(db, owner).pairs
 }
 
-#[salsa::tracked(cycle_initial=decl_constraint_pairs_cycle_initial)]
+pub(crate) fn decl_bounds_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Option<super::PendingReason> {
+    decl_bounds(db, owner).pending
+}
+
+#[salsa::tracked(cycle_initial=bounds_initial)]
+fn decl_bounds<'db>(db: &'db dyn HirAnalysisDb, owner: GenericParamOwner<'db>) -> Bounds<'db> {
+    let (pairs, pending) =
+        collect_decl_constraint_pairs_impl(db, owner, &[], &LoweringContext::new());
+    Bounds { pairs, pending }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, salsa::SalsaValue)]
+struct Bounds<'db> {
+    pairs: Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
+    pending: Option<super::PendingReason>,
+}
+
+fn bounds_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: GenericParamOwner<'db>,
+) -> Bounds<'db> {
+    Bounds::default()
+}
+
+#[salsa::tracked(cycle_initial=bounds_initial)]
 fn candidate_decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+) -> Bounds<'db> {
     let parent = match owner {
         GenericParamOwner::Func(func) if func.is_associated_func(db) => owner.parent(db),
         _ => None,
-    };
+    }
+    .map(|parent| candidate_decl_constraint_pairs(db, parent));
     let initial = parent
-        .map(|parent| candidate_decl_constraint_pairs(db, parent).as_slice())
+        .as_ref()
+        .map(|parent| parent.pairs.as_slice())
         .unwrap_or_default();
-    collect_decl_constraint_pairs_impl(db, owner, initial, ConstBodyLowering::Deferred)
+    let (pairs, pending) =
+        collect_decl_constraint_pairs_impl(db, owner, initial, &LoweringContext::deferred());
+    Bounds {
+        pairs,
+        pending: pending.or_else(|| parent.and_then(|parent| parent.pending)),
+    }
 }
 
-fn decl_constraint_pairs_cycle_initial<'db>(
-    _db: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _owner: GenericParamOwner<'db>,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
-    Vec::new()
+pub(crate) fn candidate_bounds_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Option<super::PendingReason> {
+    candidate_decl_constraint_pairs(db, owner).pending
 }
 
 fn collect_decl_constraint_pairs_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
-    const_bodies: ConstBodyLowering,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+    lowering_cx: &LoweringContext<'db>,
+) -> (
+    Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
+    Option<super::PendingReason>,
+) {
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
     // Generic parameter bounds
     let param_set = collect_generic_params(db, owner);
-    let params = owner.params(db);
-    for (idx, GenericParamView { param, .. }) in params.enumerate() {
-        let GenericParam::Type(hir_param) = param else {
+    for view in owner.params(db) {
+        let GenericParam::Type(hir_param) = view.param else {
             continue;
         };
-        let Some(ty) = param_set.param_by_original_idx(db, idx) else {
+        let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
             continue;
         };
         for (bound_idx, bound) in hir_param.bounds.iter().enumerate() {
@@ -346,7 +400,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
                     scope: owner_scope,
                     source: PredicateSource::GenericParamBound {
                         owner,
-                        param_idx: idx,
+                        ast_idx: view.ast_idx,
                         bound_idx,
                     },
                 });
@@ -395,21 +449,22 @@ fn collect_decl_constraint_pairs_impl<'db>(
     let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
         initial.iter().copied().collect();
 
+    let mut saw_pending = None;
     // fixed-point iteration over deferred predicates
     while !deferred.is_empty() {
         let assumptions =
             PredicateListId::new(db, all_predicates.keys().copied().collect::<Vec<_>>());
 
         let before = deferred.len();
-        deferred.retain(
-            |p| match try_resolve_type_bound(db, p, assumptions, const_bodies) {
+        deferred.retain(|p| {
+            match try_resolve_type_bound(db, p, assumptions, lowering_cx, &mut saw_pending) {
                 Some(inst) => {
                     all_predicates.entry(inst).or_insert(p.source);
                     false
                 }
                 None => true,
-            },
-        );
+            }
+        });
         if deferred.len() == before {
             break;
         }
@@ -430,7 +485,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
             .entry(inst.fold_with(db, &mut rebase))
             .or_insert(source);
     }
-    rebased.into_iter().collect()
+    (rebased.into_iter().collect(), saw_pending)
 }
 
 fn collect_constraints_cycle_initial<'db>(
@@ -462,6 +517,7 @@ pub(crate) fn collect_candidate_constraints<'db>(
         PredicateListId::new(
             db,
             candidate_decl_constraint_pairs(db, owner)
+                .pairs
                 .iter()
                 .map(|(inst, _)| *inst)
                 .collect::<Vec<_>>(),
@@ -478,50 +534,275 @@ struct Deferred<'db> {
     source: PredicateSource<'db>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AssocItemPathRes<'db> {
+    Found(TraitInstId<'db>, usize),
+    Ambiguous(Vec<TraitInstId<'db>>),
+    NotFound,
+}
+
+pub(crate) fn canonical_row_inst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+) -> TraitInstId<'db> {
+    TraitInstId::new(
+        db,
+        inst.def(db),
+        inst.args(db).to_vec(),
+        IndexMap::new(),
+        ModeMarker::None,
+    )
+}
+
+/// If `binding_ident` names a trait-keyed effect parameter of the enclosing
+/// function, returns its provider type parameter and the expanded trait bounds
+/// induced by that effect binding (`stage: mut Send<Blur>` -> `Send<stage, Blur>`).
+fn effect_binding_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    binding_ident: IdentId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<(TyId<'db>, PredicateListId<'db>)> {
+    let ItemKind::Func(func) = scope.item() else {
+        return None;
+    };
+    let provider_map = place_effect_provider_param_index_map(db, func);
+    let provider_params = CallableDef::Func(func).params(db);
+    let mut matched_provider = None;
+    let mut bounds = Vec::new();
+    for effect in func.effect_params(db) {
+        if effect.name(db) != Some(binding_ident) {
+            continue;
+        }
+        let Some(provider_idx) = provider_map.get(effect.index()).copied().flatten() else {
+            continue;
+        };
+        let Some(&provider_ty) = provider_params.get(provider_idx) else {
+            continue;
+        };
+        matched_provider.get_or_insert(provider_ty);
+        let Some(key_path) = effect.key_path(db) else {
+            continue;
+        };
+        if let Ok(PathRes::Trait(trait_inst)) =
+            resolve_path_with_minter(db, key_path, func.scope(), assumptions, false, lowering_cx)
+        {
+            let trait_inst = normalize_from_assumptions(db, trait_inst, func.scope(), assumptions);
+            bounds.push(
+                instantiate_trait_self(db, trait_inst, provider_ty).with_mode(db, ModeMarker::None),
+            );
+        }
+    }
+    let provider_ty = matched_provider?;
+    Some((
+        provider_ty,
+        PredicateListId::new(db, bounds).extend_all_bounds(db),
+    ))
+}
+
 /// The trait instance and item a path names, among the items `item` finds
-/// in a trait by name: `I` or `Self::I` in a trait or an implementation of
-/// one (or one of its supertraits), and `X::I` for a type `X` the scope
-/// bounds by a trait with item `I`, else the scope's own `I` when `X` is its
-/// self type, or an associated type of the enclosing trait bounded by one.
+/// in a trait by name: `<A as Trait>::I` directly, `I` or `Self::I` in a trait
+/// or an implementation of one (or one of its supertraits), and `X::I` for a
+/// type `X` or trait-keyed effect binding `stage` bounded by traits defining
+/// `I`. Reports ambiguity when multiple in-scope bounds define `I`.
 pub(crate) fn resolve_assoc_item_path<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
     item: impl Fn(Trait<'db>, IdentId<'db>) -> Option<usize>,
-) -> Option<(TraitInstId<'db>, usize)> {
+) -> AssocItemPathRes<'db> {
     if !path.generic_args(db).is_empty(db) {
-        return None;
+        return AssocItemPathRes::NotFound;
     }
-    let name = path.ident(db).to_opt()?;
-    // A trait's own items are its methods' whether or not their declarations
-    // assume `Self: Trait`, and an implementation's are its trait's.
+    let Some(name) = path.ident(db).to_opt() else {
+        return AssocItemPathRes::NotFound;
+    };
     let own = enclosing_trait_inst(db, scope);
+    let mut extra_bounds = None;
     let self_ty = match path.parent(db) {
-        None => own?.self_ty(db),
-        Some(parent) => match resolve_path(db, parent, scope, assumptions, false).ok()? {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => ty,
-            _ => return None,
+        None => match own {
+            Some(inst) => inst.self_ty(db),
+            None => return AssocItemPathRes::NotFound,
         },
+        Some(parent) => {
+            match resolve_path_with_minter(db, parent, scope, assumptions, false, lowering_cx) {
+                Ok(PathRes::Ty(ty)) if let TyData::QualifiedTy(trait_inst) = ty.data(db) => {
+                    return match item(trait_inst.def(db), name) {
+                        Some(idx) => AssocItemPathRes::Found(*trait_inst, idx),
+                        None => AssocItemPathRes::NotFound,
+                    };
+                }
+                Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => ty,
+                Err(_) => {
+                    if let PathKind::QualifiedType { type_, trait_ } = parent.kind(db)
+                        && let crate::hir_def::TypeKind::Path(crate::hir_def::Partial::Present(
+                            ty_path,
+                        )) = type_.data(db)
+                        && ty_path.parent(db).is_none()
+                        && ty_path.generic_args(db).is_empty(db)
+                        && let Some(binding_ident) = ty_path.ident(db).to_opt()
+                        && let Some((provider_ty, _)) = effect_binding_bounds(
+                            db,
+                            scope,
+                            binding_ident,
+                            assumptions,
+                            lowering_cx,
+                        )
+                    {
+                        let lowered = match lowering_cx.const_bodies() {
+                            ConstBodyLowering::Eager => {
+                                lower_trait_ref(db, provider_ty, trait_, scope, assumptions, None)
+                            }
+                            ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
+                                db,
+                                provider_ty,
+                                trait_,
+                                scope,
+                                assumptions,
+                                None,
+                                lowering_cx,
+                            ),
+                        };
+                        return match lowered {
+                            Ok(inst) => match item(inst.def(db), name) {
+                                Some(idx) => AssocItemPathRes::Found(inst, idx),
+                                None => AssocItemPathRes::NotFound,
+                            },
+                            Err(_) => AssocItemPathRes::NotFound,
+                        };
+                    }
+                    if parent.parent(db).is_none()
+                        && parent.generic_args(db).is_empty(db)
+                        && let Some(binding_ident) = parent.ident(db).to_opt()
+                        && let Some((provider_ty, binding_bounds)) = effect_binding_bounds(
+                            db,
+                            scope,
+                            binding_ident,
+                            assumptions,
+                            lowering_cx,
+                        )
+                    {
+                        extra_bounds = Some(binding_bounds);
+                        provider_ty
+                    } else {
+                        return AssocItemPathRes::NotFound;
+                    }
+                }
+                _ => return AssocItemPathRes::NotFound,
+            }
+        }
     };
-    // What the enclosing instance implies includes the bounds on its
-    // associated types: `Self::Base::E` is a row of `Base`'s bound.
+    resolve_unqualified_assoc_item(
+        db,
+        self_ty,
+        name,
+        scope,
+        assumptions,
+        extra_bounds,
+        path.parent(db).is_none_or(|parent| parent.is_self_ty(db)),
+        item,
+    )
+}
+
+/// Resolve an unqualified associated item `name` on `self_ty` from the
+/// enclosing trait/impl, `extra_bounds`, `assumptions`, and implied associated
+/// type supertrait bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_unqualified_assoc_item<'db>(
+    db: &'db dyn HirAnalysisDb,
+    self_ty: TyId<'db>,
+    name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    extra_bounds: Option<PredicateListId<'db>>,
+    is_self_path: bool,
+    item: impl Fn(Trait<'db>, IdentId<'db>) -> Option<usize>,
+) -> AssocItemPathRes<'db> {
+    let own = enclosing_trait_inst(db, scope);
+    if is_self_path
+        && let Some(own_inst) = own
+        && own_inst.self_ty(db) == self_ty
+        && let Some(idx) = item(own_inst.def(db), name)
+    {
+        return AssocItemPathRes::Found(own_inst, idx);
+    }
+    let own_inst = own;
     let own = own.map(|inst| PredicateListId::new(db, vec![inst]).extend_all_bounds(db));
-    let bounds = Some(assumptions.extend_all_bounds(db));
-    // `I` and `Self::I` name the scope's own items first, and `X::I` those of
-    // the bounds on `X`, as an associated type's path does: in a blanket
-    // `impl Tr for F`, `F::E` is the row of a bound on `F`.
-    let lists = if path.parent(db).is_none_or(|parent| parent.is_self_ty(db)) {
-        [own, bounds]
+    let bounds = assumptions.extend_all_bounds(db);
+    let lists = if is_self_path {
+        [own, Some(bounds), None]
     } else {
-        [bounds, own]
+        [extra_bounds, Some(bounds), own]
     };
-    lists
-        .into_iter()
-        .flatten()
-        .flat_map(|list| list.list(db).iter().copied())
-        .filter(|inst| inst.self_ty(db) == self_ty)
-        .find_map(|inst| Some((inst, item(inst.def(db), name)?)))
+    let mut candidates = indexmap::IndexSet::new();
+    for list in lists.into_iter().flatten() {
+        let norm_assumptions = if list == bounds {
+            bounds
+        } else {
+            PredicateListId::new(
+                db,
+                bounds
+                    .list(db)
+                    .iter()
+                    .chain(list.list(db).iter())
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let norm_self_ty = normalize_ty(db, self_ty, scope, norm_assumptions);
+        for inst in list.list(db).iter().copied() {
+            let inst = inst.normalize(db, scope, norm_assumptions);
+            if inst.self_ty(db) != self_ty && inst.self_ty(db) != norm_self_ty {
+                continue;
+            }
+            let Some(idx) = item(inst.def(db), name) else {
+                continue;
+            };
+            candidates.insert((canonical_row_inst(db, inst), idx));
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    if let TyData::AssocTy(assoc_ty) = self_ty.data(db) {
+        let check_assumptions = match own_inst {
+            Some(inst) => assumptions.merge(db, PredicateListId::new(db, vec![inst])),
+            None => assumptions,
+        };
+        let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(check_assumptions);
+        if matches!(
+            resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
+            Selection::Unique(resolved)
+                if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
+        ) {
+            let norm_assumptions = check_assumptions.extend_all_bounds(db);
+            let norm_self_ty = normalize_ty(db, self_ty, scope, norm_assumptions);
+            let owner_trait = assoc_ty.trait_.def(db);
+            candidates.extend(
+                assoc_type_implied_supertrait_bounds(db, owner_trait, assoc_ty.name)
+                    .list(db)
+                    .iter()
+                    .copied()
+                    .map(|bound| {
+                        let bound_inst = Binder::bind(owner_trait.into(), bound)
+                            .instantiate(db, assoc_ty.trait_.args(db));
+                        normalize_from_assumptions(db, bound_inst, scope, norm_assumptions)
+                    })
+                    .filter(|inst| inst.self_ty(db) == self_ty || inst.self_ty(db) == norm_self_ty)
+                    .filter_map(|inst| {
+                        Some((canonical_row_inst(db, inst), item(inst.def(db), name)?))
+                    }),
+            );
+        }
+    }
+    match candidates.len() {
+        0 => AssocItemPathRes::NotFound,
+        1 => AssocItemPathRes::Found(candidates[0].0, candidates[0].1),
+        _ => AssocItemPathRes::Ambiguous(candidates.into_iter().map(|(inst, _)| inst).collect()),
+    }
 }
 
 /// The trait instance whose items `scope` names unqualified: that of the
@@ -556,18 +837,24 @@ fn try_resolve_type_bound<'db>(
     db: &'db dyn HirAnalysisDb,
     deferred: &Deferred<'db>,
     assumptions: PredicateListId<'db>,
-    const_bodies: ConstBodyLowering,
+    lowering_cx: &LoweringContext<'db>,
+    pending: &mut Option<super::PendingReason>,
 ) -> Option<TraitInstId<'db>> {
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
-            let ty = match const_bodies {
+            let ty = match lowering_cx.const_bodies() {
                 ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, deferred.scope, assumptions),
                 ConstBodyLowering::Deferred => {
-                    let lowering_cx = LoweringContext::deferred();
-                    lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, &lowering_cx)
+                    lower_hir_ty_with_minter(db, hir_ty, deferred.scope, assumptions, lowering_cx)
                 }
             };
             if ty.has_invalid(db) {
+                if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, ty) {
+                    pending.get_or_insert(match reason {
+                        super::PendingReason::GeneratedModule => super::PendingReason::AuthoredImpl,
+                        other => other,
+                    });
+                }
                 return None;
             }
             ty
@@ -575,7 +862,7 @@ fn try_resolve_type_bound<'db>(
         Either::Right(ty) => ty,
     };
 
-    match const_bodies {
+    match lowering_cx.const_bodies() {
         ConstBodyLowering::Eager => lower_trait_ref(
             db,
             ty,
@@ -584,19 +871,29 @@ fn try_resolve_type_bound<'db>(
             assumptions,
             None,
         ),
-        ConstBodyLowering::Deferred => {
-            let lowering_cx = LoweringContext::deferred();
-            lower_trait_ref_with_minter(
-                db,
-                ty,
-                deferred.trait_ref,
-                deferred.scope,
-                assumptions,
-                None,
-                &lowering_cx,
-            )
-        }
+        ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
+            db,
+            ty,
+            deferred.trait_ref,
+            deferred.scope,
+            assumptions,
+            None,
+            lowering_cx,
+        ),
     }
+    .inspect(|&inst| {
+        if let Some(reason) = crate::analysis::ty::visitor::pending_reason(db, inst) {
+            pending.get_or_insert(match reason {
+                super::PendingReason::GeneratedModule => super::PendingReason::AuthoredImpl,
+                other => other,
+            });
+        }
+    })
+    .inspect_err(|e| {
+        if e.is_pending() {
+            pending.get_or_insert(super::PendingReason::AuthoredImpl);
+        }
+    })
     .ok()
     .map(|inst| inst.with_mode(db, deferred.mode))
 }
@@ -837,5 +1134,66 @@ fn require_decode<T>() where T: Decode<Sol> {}
                 ),
             }
         }
+    }
+
+    #[test]
+    fn normalized_equivalent_row_bounds_deduplicate() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("normalized_equivalent_row_bounds.fe"),
+            r#"
+trait Has {
+    type Item
+}
+
+trait Row<T> {
+    uses E
+}
+
+fn use_row<A>() uses A::E
+where
+    A: Has<Item = u8> + Row<A::Item> + Row<u8>,
+{}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn qualified_row_validates_associated_type_bindings() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("qualified_row_validates_assoc_binding.fe"),
+            r#"
+pub trait Has {
+    type Item
+    uses E
+}
+
+pub struct S {}
+
+impl Has for S {
+    type Item = u32
+    uses E = ()
+}
+
+fn good_struct() uses (<S as Has<Item = u32>>::E) {}
+
+fn bad_struct() uses (<S as Has<Item = bool>>::E) {}
+
+fn bad_stage() uses (stage: mut Has, <stage as Has<Item = bool>>::E) {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let rendered = crate::test_db::format_diagnostics(&db, &db.run_on_top_mod(top_mod));
+        assert!(
+            rendered.contains("bad_struct") && rendered.contains("bad_stage"),
+            "expected unsatisfied qualified binding diagnostics for both struct and stage:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("good_struct"),
+            "did not expect diagnostic on matching good_struct binding:\n{rendered}"
+        );
     }
 }

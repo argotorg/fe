@@ -28,6 +28,11 @@ ast_node! {
 }
 impl GenericArgsOwner for PathSegment {}
 impl PathSegment {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn kind(&self) -> Option<PathSegmentKind> {
         match self
             .syntax()
@@ -43,7 +48,11 @@ impl PathSegment {
                 SK::QualifiedType => Some(PathSegmentKind::QualifiedType(
                     QualifiedType::cast(node.into_node().unwrap()).unwrap(),
                 )),
-                _ => None,
+                SK::LParen => support::child(self.syntax()).map(PathSegmentKind::Type),
+                _ => node
+                    .into_node()
+                    .and_then(super::Type::cast)
+                    .map(PathSegmentKind::Type),
             },
             _ => None,
         }
@@ -57,6 +66,16 @@ impl PathSegment {
             _ => None,
         }
     }
+
+    /// Returns the computed or parenthesized type node if this segment is a
+    /// type path root like `rpow(Pair, 3)` or `(if cond { A } else { B })`.
+    pub fn ty(&self) -> Option<super::Type> {
+        match self.kind()? {
+            PathSegmentKind::Type(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
     /// Returns the identifier of the segment.
     pub fn ident(&self) -> Option<SyntaxToken> {
         match self.kind()? {
@@ -65,7 +84,7 @@ impl PathSegment {
             PathSegmentKind::SelfTy(token) => Some(token),
             PathSegmentKind::Self_(token) => Some(token),
             PathSegmentKind::Ident(token) => Some(token),
-            PathSegmentKind::QualifiedType(_) => None,
+            PathSegmentKind::QualifiedType(_) | PathSegmentKind::Type(_) => None,
         }
     }
 
@@ -94,6 +113,8 @@ pub enum PathSegmentKind {
     Ident(SyntaxToken),
     /// `<Foo as Bar>`
     QualifiedType(QualifiedType),
+    /// `rpow(Pair, 3)` or `(if cond { A } else { B })`
+    Type(super::Type),
 }
 
 ast_node! {
@@ -151,5 +172,36 @@ mod tests {
         assert_eq!(self_.ident().unwrap().text(), "Self");
         assert_eq!(segments.next().unwrap().ident().unwrap().text(), "Dep");
         assert!(segments.next().is_none());
+    }
+
+    #[test]
+    #[wasm_bindgen_test]
+    fn computed_type_path_roots() {
+        let call_path = parse_path("rpow(Pair, 3)::fft");
+        let mut segs = call_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "fft");
+        assert!(segs.next().is_none());
+
+        let applied_path = parse_path("rpow(Pair, 1)<u256>::make");
+        let mut segs = applied_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "make");
+        assert!(segs.next().is_none());
+
+        let paren_path = parse_path("(if true { A } else { B })::new");
+        let mut segs = paren_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "new");
+        assert!(segs.next().is_none());
     }
 }

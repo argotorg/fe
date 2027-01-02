@@ -1,0 +1,38 @@
+// None of these writes a trait family; diagnostics match the base compiler.
+trait Driver {
+    shape Step
+}
+trait Holder {
+    type Driver: Driver
+    fn f<T: Driver<Step = u256>>()
+}
+
+trait HasItem {
+    type Item
+    type Out
+}
+struct S {}
+impl HasItem for S {
+    type Item = u8
+    type Out = u16
+}
+type DupInQual = <S as HasItem<Item = u8, Item = u16>>::Out
+
+mod hidden {
+    struct Priv {}
+}
+trait Tr<T> {
+    type Out
+}
+impl<T> Tr<T> for S {
+    type Out = u8
+}
+fn use_qual(_ x: <S as Tr<hidden::Priv>>::Out) {}
+
+#[view]
+struct MyView {
+    x: u256,
+}
+trait HasView {
+    const V: MyView
+}

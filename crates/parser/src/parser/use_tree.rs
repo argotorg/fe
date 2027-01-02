@@ -72,6 +72,7 @@ impl super::Parse for UsePathScope {
             let is_path_segment = matches!(
                 parser.peek_n_non_trivia(2).as_slice(),
                 [SyntaxKind::Colon2, kind] if is_use_path_segment(*kind)
+                    || (*kind == SyntaxKind::Dollar && parser.quote_scope_depth() > 0)
             );
             if is_path_segment {
                 if self.is_glob.get() {
@@ -94,6 +95,13 @@ impl super::Parse for UsePathSegmentScope {
     type Error = ParseError;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        let pos = parser.end_of_prev_token;
+        if parser
+            .parse_name_hole()
+            .map_err(|_| ParseError::expected(&[SyntaxKind::Ident], None, pos))?
+        {
+            return Ok(());
+        }
         match parser.current_kind() {
             Some(kind) if is_use_path_segment(kind) => {
                 parser.bump();
@@ -117,6 +125,13 @@ impl super::Parse for UseTreeAliasScope {
         parser.set_newline_as_trivia(false);
         parser.bump_expected(SyntaxKind::AsKw);
 
+        let pos = parser.end_of_prev_token;
+        if parser
+            .parse_name_hole()
+            .map_err(|_| ParseError::expected(&[SyntaxKind::Ident], None, pos))?
+        {
+            return Ok(());
+        }
         match parser.current_kind() {
             Some(SyntaxKind::Ident) => parser.bump_expected(SyntaxKind::Ident),
             Some(SyntaxKind::Underscore) => parser.bump_expected(SyntaxKind::Underscore),

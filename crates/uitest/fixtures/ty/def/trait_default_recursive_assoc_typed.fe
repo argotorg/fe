@@ -1,0 +1,26 @@
+// A recursive default typed by an associated type is reported for the
+// implementation that inherits it.
+trait Typed {
+    type X
+    const R: Self::X = { Self::R }
+    const S: Self::X = Self::S
+}
+
+struct A {}
+
+impl Typed for A {
+    type X = u256
+}
+
+const K: u256 = B::T
+
+trait Defaulted {
+    type X
+    const T: Self::X = if false { 1 } else { K }
+}
+
+struct B {}
+
+impl Defaulted for B {
+    type X = u256
+}

@@ -1,0 +1,169 @@
+---
+source: crates/parser/tests/syntax_node.rs
+expression: node
+input_file: test_files/syntax_node/items/constraint_as_name.fe
+---
+Root@0..221
+  ItemList@0..220
+    Item@0..19
+      Trait@0..19
+        TraitKw@0..5 "trait"
+        WhiteSpace@5..6 " "
+        Ident@6..16 "Constraint"
+        WhiteSpace@16..17 " "
+        TraitItemList@17..19
+          LBrace@17..18 "{"
+          RBrace@18..19 "}"
+    Newline@19..21 "\n\n"
+    Item@21..44
+      Struct@21..44
+        StructKw@21..27 "struct"
+        WhiteSpace@27..28 " "
+        Ident@28..29 "S"
+        GenericParamList@29..41
+          Lt@29..30 "<"
+          TypeGenericParam@30..40
+            Ident@30..40 "Constraint"
+          Gt@40..41 ">"
+        WhiteSpace@41..42 " "
+        RecordFieldDefList@42..44
+          LBrace@42..43 "{"
+          RBrace@43..44 "}"
+    Newline@44..46 "\n\n"
+    Item@46..119
+      Func@46..119
+        FnKw@46..48 "fn"
+        WhiteSpace@48..49 " "
+        FuncSignature@49..116
+          Ident@49..56 "bounded"
+          GenericParamList@56..94
+            Lt@56..57 "<"
+            TypeGenericParam@57..70
+              Ident@57..58 "T"
+              TypeBoundList@58..70
+                Colon@58..59 ":"
+                WhiteSpace@59..60 " "
+                TypeBound@60..70
+                  TraitRef@60..70
+                    Path@60..70
+                      PathSegment@60..70
+                        Ident@60..70 "Constraint"
+            Comma@70..71 ","
+            WhiteSpace@71..72 " "
+            TypeGenericParam@72..93
+              Ident@72..73 "U"
+              TypeBoundList@73..93
+                Colon@73..74 ":"
+                WhiteSpace@74..75 " "
+                TypeBound@75..85
+                  TraitRef@75..85
+                    Path@75..85
+                      PathSegment@75..85
+                        Ident@75..85 "Constraint"
+                WhiteSpace@85..86 " "
+                Plus@86..87 "+"
+                WhiteSpace@87..88 " "
+                TypeBound@88..93
+                  TraitRef@88..93
+                    Path@88..93
+                      PathSegment@88..93
+                        Ident@88..93 "Other"
+            Gt@93..94 ">"
+          FuncParamList@94..96
+            LParen@94..95 "("
+            RParen@95..96 ")"
+          WhiteSpace@96..97 " "
+          WhereClause@97..116
+            WhereKw@97..102 "where"
+            WhiteSpace@102..103 " "
+            WherePredicate@103..116
+              PathType@103..104
+                Path@103..104
+                  PathSegment@103..104
+                    Ident@103..104 "T"
+              TypeBoundList@104..116
+                Colon@104..105 ":"
+                WhiteSpace@105..106 " "
+                TypeBound@106..116
+                  TraitRef@106..116
+                    Path@106..116
+                      PathSegment@106..116
+                        Ident@106..116 "Constraint"
+        WhiteSpace@116..117 " "
+        BlockExpr@117..119
+          LBrace@117..118 "{"
+          RBrace@118..119 "}"
+    Newline@119..121 "\n\n"
+    Item@121..149
+      ImplTrait@121..149
+        ImplKw@121..125 "impl"
+        WhiteSpace@125..126 " "
+        TraitRef@126..136
+          Path@126..136
+            PathSegment@126..136
+              Ident@126..136 "Constraint"
+        WhiteSpace@136..137 " "
+        ForKw@137..140 "for"
+        WhiteSpace@140..141 " "
+        PathType@141..146
+          Path@141..146
+            PathSegment@141..146
+              Ident@141..142 "S"
+              GenericArgList@142..146
+                Lt@142..143 "<"
+                TypeGenericArg@143..145
+                  PathType@143..145
+                    Path@143..145
+                      PathSegment@143..145
+                        Ident@143..145 "u8"
+                Gt@145..146 ">"
+        WhiteSpace@146..147 " "
+        TraitItemList@147..149
+          LBrace@147..148 "{"
+          RBrace@148..149 "}"
+    Newline@149..151 "\n\n"
+    Item@151..220
+      Func@151..220
+        FnKw@151..153 "fn"
+        WhiteSpace@153..154 " "
+        FuncSignature@154..193
+          Ident@154..163 "arguments"
+          FuncParamList@163..179
+            LParen@163..164 "("
+            FnParam@164..178
+              Ident@164..174 "Constraint"
+              Colon@174..175 ":"
+              WhiteSpace@175..176 " "
+              PathType@176..178
+                Path@176..178
+                  PathSegment@176..178
+                    Ident@176..178 "u8"
+            RParen@178..179 ")"
+          WhiteSpace@179..180 " "
+          Arrow@180..182 "->"
+          WhiteSpace@182..183 " "
+          PathType@183..193
+            Path@183..193
+              PathSegment@183..193
+                Ident@183..193 "Constraint"
+        WhiteSpace@193..194 " "
+        BlockExpr@194..220
+          LBrace@194..195 "{"
+          Newline@195..196 "\n"
+          WhiteSpace@196..200 "    "
+          LetStmt@200..218
+            LetKw@200..203 "let"
+            WhiteSpace@203..204 " "
+            PathPat@204..214
+              Path@204..214
+                PathSegment@204..214
+                  Ident@204..214 "Constraint"
+            WhiteSpace@214..215 " "
+            Eq@215..216 "="
+            WhiteSpace@216..217 " "
+            LitExpr@217..218
+              Lit@217..218
+                Int@217..218 "1"
+          Newline@218..219 "\n"
+          RBrace@219..220 "}"
+  Newline@220..221 "\n"

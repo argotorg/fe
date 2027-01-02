@@ -25,11 +25,11 @@ use super::{
     },
     trait_lower::lower_impl_trait,
     trait_resolution::{
-        PredicateListId, Selection, TraitSolveCx, answering_assumption,
+        PendingReason, PredicateListId, Selection, TraitSolveCx, answering_assumption,
         constraint::collect_candidate_constraints, normalize_trait_inst_preserving_validity,
     },
     ty_check::{BodyOwner, func_declared_bounds, func_signature},
-    ty_def::{BorrowKind, TyFlags},
+    ty_def::{BorrowKind, TyData, TyFlags},
     ty_lower::CompleteSubst,
     visitor::{TyVisitable, TyVisitor, collect_flags, mentions_effect_provider},
 };
@@ -60,6 +60,9 @@ pub enum Evidence<'db> {
     /// The assumption at this position in the extended assumption list of
     /// the body the goal was proved in.
     Assumption(u32),
+    /// A goal derived from an associated-type bound declared on the trait
+    /// assumption proving the projected receiver's owner goal.
+    AssocTyBound(EvidenceId<'db>),
 }
 
 impl<'db> EvidenceId<'db> {
@@ -76,7 +79,7 @@ impl<'db> EvidenceId<'db> {
                 instantiated,
                 ..
             } => Some(ResolvedImplInstance::new(*selected, *instantiated, goal)),
-            Evidence::Assumption(_) => None,
+            Evidence::Assumption(_) | Evidence::AssocTyBound(_) => None,
         }
     }
 
@@ -85,6 +88,9 @@ impl<'db> EvidenceId<'db> {
     fn rebase(self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) -> Option<Self> {
         Some(match self.data(db) {
             Evidence::Assumption(index) => bound.get(db, *index as usize)?,
+            Evidence::AssocTyBound(owner) => {
+                EvidenceId::new(db, Evidence::AssocTyBound(owner.rebase(db, bound)?))
+            }
             Evidence::Impl {
                 selected,
                 instantiated,
@@ -112,7 +118,7 @@ impl<'db> EvidenceId<'db> {
     pub fn conds(self, db: &'db dyn HirAnalysisDb) -> &'db [EvidenceId<'db>] {
         match self.data(db) {
             Evidence::Impl { conds, .. } => conds,
-            Evidence::Assumption(_) => &[],
+            Evidence::Assumption(_) | Evidence::AssocTyBound(_) => &[],
         }
     }
 
@@ -121,6 +127,9 @@ impl<'db> EvidenceId<'db> {
     pub fn bind(self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) -> Self {
         match self.data(db) {
             Evidence::Assumption(index) => bound.get(db, *index as usize).unwrap_or(self),
+            Evidence::AssocTyBound(owner) => {
+                EvidenceId::new(db, Evidence::AssocTyBound(owner.bind(db, bound)))
+            }
             Evidence::Impl {
                 selected,
                 instantiated,
@@ -141,6 +150,7 @@ impl<'db> EvidenceId<'db> {
 fn evidence_is_closed<'db>(db: &'db dyn HirAnalysisDb, evidence: EvidenceId<'db>) -> bool {
     match evidence.data(db) {
         Evidence::Assumption(_) => false,
+        Evidence::AssocTyBound(owner) => owner.is_closed(db),
         Evidence::Impl { conds, .. } => conds.iter().all(|cond| cond.is_closed(db)),
     }
 }
@@ -237,6 +247,9 @@ impl<'db> TyFoldable<'db> for EvidenceId<'db> {
                 },
             ),
             Evidence::Assumption(_) => self,
+            Evidence::AssocTyBound(owner) => {
+                EvidenceId::new(db, Evidence::AssocTyBound(owner.fold_with(db, folder)))
+            }
         }
     }
 }
@@ -246,16 +259,19 @@ impl<'db> TyVisitable<'db> for EvidenceId<'db> {
     where
         V: TyVisitor<'db> + ?Sized,
     {
-        if let Evidence::Impl {
-            instantiated,
-            conds,
-            ..
-        } = self.data(visitor.db())
-        {
-            instantiated.visit_with(visitor);
-            for cond in conds {
-                cond.visit_with(visitor);
+        match self.data(visitor.db()) {
+            Evidence::Impl {
+                instantiated,
+                conds,
+                ..
+            } => {
+                instantiated.visit_with(visitor);
+                for cond in conds {
+                    cond.visit_with(visitor);
+                }
             }
+            Evidence::Assumption(_) => {}
+            Evidence::AssocTyBound(owner) => owner.visit_with(visitor),
         }
     }
 }
@@ -275,13 +291,27 @@ pub fn prove<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
 ) -> Option<EvidenceId<'db>> {
+    prove_reporting(db, solve_cx, goal, &mut None)
+}
+
+/// A missing proof may be supplied by instantiation. A proof waiting on
+/// generation must instead block the body before it can be evaluated.
+pub(crate) fn prove_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
     // Every body shares a closed goal's proof.
     let solve_cx = if is_closed_goal(db, goal) {
         solve_cx.with_assumptions(PredicateListId::empty_list(db))
     } else {
         solve_cx
     };
-    prove_in(db, solve_cx, goal)
+    prove_in(db, solve_cx, goal).unwrap_or_else(|reason| {
+        reason.record(pending);
+        None
+    })
 }
 
 /// A use's proofs, in its body's context `solve_cx`, of the bounds a body it
@@ -331,20 +361,72 @@ fn prove_in<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
-) -> Option<EvidenceId<'db>> {
+) -> Result<Option<EvidenceId<'db>>, PendingReason> {
     let settled = |flags: TyFlags| !flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID);
     if !settled(collect_flags(db, goal)) {
-        return None;
+        return Ok(None);
     }
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
-        return None;
+    let resolved = match resolve_trait_impl_instance(db, solve_cx, goal) {
+        Selection::Unique(resolved) => resolved,
+        Selection::PendingDependency(reason) => return Err(reason),
+        Selection::Ambiguous(_) | Selection::NotFound => return Ok(None),
     };
     if !settled(collect_flags(db, resolved)) {
+        return Ok(None);
+    }
+    let mut pending = None;
+    let proof = resolved_evidence(db, solve_cx, goal, resolved, &mut pending);
+    pending.map_or(Ok(proof), Err)
+}
+
+/// Builds evidence directly from an already-selected implementation without
+/// re-entering top-level trait selection.
+pub(crate) fn prove_resolved_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    resolved: ResolvedImplInstance<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
+    // Every body shares a closed goal's proof.
+    let solve_cx = if is_closed_goal(db, goal) {
+        solve_cx.with_assumptions(PredicateListId::empty_list(db))
+    } else {
+        solve_cx
+    };
+    let settled = |flags: TyFlags| !flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID);
+    if !settled(collect_flags(db, goal)) || !settled(collect_flags(db, resolved)) {
         return None;
     }
+    resolved_evidence(db, solve_cx, goal, resolved, pending)
+}
+
+fn resolved_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    resolved: ResolvedImplInstance<'db>,
+    pending: &mut Option<PendingReason>,
+) -> Option<EvidenceId<'db>> {
     let evidence = match resolved.selected().origin(db) {
         ImplementorOrigin::Assumption => {
-            Evidence::Assumption(answering_assumption(db, solve_cx, goal)? as u32)
+            if let Some(index) = answering_assumption(db, solve_cx, goal) {
+                Evidence::Assumption(index as u32)
+            } else {
+                let scope = solve_cx.normalization_scope_for_trait_inst(db, goal);
+                let assumptions = solve_cx.assumptions().extend_all_bounds(db);
+                let normalized_goal =
+                    normalize_trait_inst_preserving_validity(db, goal, scope, assumptions);
+                let TyData::AssocTy(assoc_ty) = normalized_goal.self_ty(db).data(db) else {
+                    return None;
+                };
+                Evidence::AssocTyBound(prove_reporting(
+                    db,
+                    solve_cx,
+                    assoc_ty.trait_.as_predicate(db),
+                    pending,
+                )?)
+            }
         }
         ImplementorOrigin::Hir(_) => {
             // A `mut` goal's conditions are its implementation's `mut?`
@@ -361,7 +443,7 @@ fn prove_in<'db>(
                     .instantiated_constraints(db)
                     .list(db)
                     .iter()
-                    .map(|&cond| prove(db, solve_cx, cond.at_mode(db, mode)))
+                    .map(|&cond| prove_reporting(db, solve_cx, cond.at_mode(db, mode), pending))
                     .collect::<Option<_>>()?,
             }
         }
@@ -374,6 +456,19 @@ fn prove_in<'db>(
         },
     };
     Some(EvidenceId::new(db, evidence))
+}
+
+fn assoc_ty_bound_root_is_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut owner: EvidenceId<'db>,
+) -> bool {
+    loop {
+        match owner.data(db) {
+            Evidence::AssocTyBound(parent) => owner = *parent,
+            Evidence::Impl { .. } => return true,
+            Evidence::Assumption(_) => return false,
+        }
+    }
 }
 
 /// The implementation answering `inst` where a checked body is
@@ -412,15 +507,20 @@ pub(crate) fn instantiated_selection<'db>(
         Some(Evidence::Assumption(_)) if is_closed_goal(db, inst) => {
             instantiated_selection(db, prove(db, solve_cx, inst), solve_cx, inst)
         }
+        Some(Evidence::AssocTyBound(owner))
+            if is_closed_goal(db, inst) || assoc_ty_bound_root_is_impl(db, *owner) =>
+        {
+            instantiated_selection(db, prove(db, solve_cx, inst), solve_cx, inst)
+        }
         // As selection answers a goal by an assumption.
-        Some(Evidence::Assumption(_)) => {
+        Some(Evidence::Assumption(_) | Evidence::AssocTyBound(_)) => {
             let goal = goal();
             let assumption = ImplementorId::assumption(db, goal);
             Some(ResolvedImplInstance::new(assumption, assumption, goal))
         }
         None => match resolve_trait_impl_instance(db, solve_cx, inst) {
             Selection::Unique(resolved) => Some(resolved),
-            Selection::Ambiguous(_) | Selection::NotFound => None,
+            Selection::PendingDependency(_) | Selection::Ambiguous(_) | Selection::NotFound => None,
         },
     }
 }
@@ -654,6 +754,6 @@ fn prove_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _goal: TraitInstId<'db>,
-) -> Option<EvidenceId<'db>> {
-    None
+) -> Result<Option<EvidenceId<'db>>, PendingReason> {
+    Ok(None)
 }

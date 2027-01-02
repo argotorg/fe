@@ -1,0 +1,21 @@
+struct Pair<A, B = bool> {
+    pub first: A,
+    pub second: B,
+}
+
+struct Dup<A, B = (A, bool)> {
+    pub first: A,
+    pub second: B,
+}
+
+struct Wrapper<T> {
+    pub value: T,
+}
+
+fn make(_ t: Type) -> Type { Pair<t> }
+fn duplicate(_ t: Type) -> Type { Dup<t> }
+fn id<T>(_ x: own T) -> T { x }
+
+fn pair(_ x: own make(u8)) -> Pair<u8, bool> { x }
+fn dup(_ x: own duplicate(u8)) -> Dup<u8, (u8, bool)> { x }
+fn wrap(_ x: own id<Type<* -> *>>(Wrapper)<u8>) -> Wrapper<u8> { x }

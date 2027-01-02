@@ -1,0 +1,1 @@
+Fixed `check_ty_wf` silently accepting violated trait bounds on `*`-kinded types headed by an unnormalized associated-type projection, while preserving valid partially applied higher-kinded projections.

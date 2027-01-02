@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/parser.rs
+expression: diags
+input_file: fixtures/parser/trait_family_kind_bound_expected.fe
+---
+error[1-0001]: expected `*`, `Constraint` or `(`
+  ┌─ trait_family_kind_bound_expected.fe:1:17
+  │
+1 │ struct S<G: * -> > {}
+  │                 ^ expected `*`, `Constraint` or `(`
+
+error[1-0001]: expected `*`, `Constraint` or `(`
+  ┌─ trait_family_kind_bound_expected.fe:2:26
+  │
+2 │ struct T<G: Constraint -> > {}
+  │                          ^ expected `*`, `Constraint` or `(`

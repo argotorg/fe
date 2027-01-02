@@ -1,0 +1,46 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/trait_impl/impl_method_param_kind_span.fe
+---
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:14:10
+   │
+14 │     fn m<F, U>() -> u8 { 1 }
+   │          ^ expected `(* -> *)` kind, but the given type has `*` kind
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:15:10
+   │
+15 │     fn n<F>() -> u8 { 2 }
+   │          ^ expected `(* -> *)` kind, but the given type has `*` kind
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:16:10
+   │
+16 │     fn s<F, shape B>() -> u8 { 3 }
+   │          ^ expected `(* -> *)` kind, but the given type has `*` kind
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:25:10
+   │
+25 │     fn m<F, U>() -> u8 uses (e: Eff) { 1 }
+   │          ^ expected `(* -> *)` kind, but the given type has `*` kind
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:26:10
+   │
+26 │     fn n<F>() -> u8 uses (e: Eff) { 2 }
+   │          ^ expected `(* -> *)` kind, but the given type has `*` kind
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:35:16
+   │
+35 │     fn a<shape B>() -> u8 { 1 }
+   │                ^ expected a const parameter of type `usize`, but a type parameter of `shape` kind is given
+
+error[6-0004]: method type parameter kind mismatch
+   ┌─ impl_method_param_kind_span.fe:36:16
+   │
+36 │     fn b<shape C>() -> u8 { 2 }
+   │                ^ expected a const parameter of type `usize`, but a type parameter of `shape` kind is given

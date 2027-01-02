@@ -7,20 +7,28 @@ pub mod semantic;
 
 use self::analysis_pass::{
     AbiStructLowerPass, AnalysisPassManager, AttrMisusePass, ErrorLowerPass, EventLowerPass,
-    MsgLowerPass, ParsingPass,
+    GenerationAnalysisPass, MsgLowerPass, ParsingPass,
 };
 use self::name_resolution::ImportAnalysisPass;
 use self::ty::{
     AdtDefAnalysisPass, BodyAnalysisPass, ContractAnalysisPass, DefConflictAnalysisPass,
     FuncAnalysisPass, ImplAnalysisPass, ImplTraitAnalysisPass, MsgAnalysisPass, TraitAnalysisPass,
-    TypeAliasAnalysisPass,
+    TypeAliasAnalysisPass, WrittenTypeBoundsPass,
 };
 
 #[salsa::db]
-pub trait HirAnalysisDb: HirDb {}
+pub trait HirAnalysisDb: HirDb {
+    /// HIR-only databases conservatively retain drops without MIR effect analysis.
+    fn runtime_needs_drop<'db>(&'db self, _ty: ty::ty_def::TyId<'db>) -> bool {
+        true
+    }
+}
 
 #[salsa::db]
-impl<T> HirAnalysisDb for T where T: HirDb {}
+impl HirAnalysisDb for crate::test_db::HirAnalysisTestDb {}
+
+#[salsa::db]
+impl HirAnalysisDb for crate::test_db::TestDb {}
 
 pub mod name_resolution;
 pub mod ty;
@@ -28,6 +36,7 @@ pub mod ty;
 pub(crate) fn initialize_pre_contract_analysis_pass() -> AnalysisPassManager {
     let mut pass_manager = AnalysisPassManager::new();
     pass_manager.add_module_pass("Parsing", Box::new(ParsingPass {}));
+    pass_manager.add_module_pass("Generation", Box::new(GenerationAnalysisPass {}));
     pass_manager.add_module_pass("AttrMisuse", Box::new(AttrMisusePass {}));
     pass_manager.add_module_pass("MsgLower", Box::new(MsgLowerPass {}));
     pass_manager.add_module_pass("EventLower", Box::new(EventLowerPass {}));
@@ -42,6 +51,7 @@ pub(crate) fn initialize_pre_contract_analysis_pass() -> AnalysisPassManager {
     pass_manager.add_module_pass("Impl", Box::new(ImplAnalysisPass {}));
     pass_manager.add_module_pass("ImplTrait", Box::new(ImplTraitAnalysisPass {}));
     pass_manager.add_module_pass("Func", Box::new(FuncAnalysisPass {}));
+    pass_manager.add_module_pass("WrittenTypeBounds", Box::new(WrittenTypeBoundsPass {}));
     pass_manager.add_module_pass("Body", Box::new(BodyAnalysisPass {}));
     pass_manager
 }

@@ -188,7 +188,7 @@ fn render_raw_symbol(symbol: &str, variant_suffix: &str) -> String {
     render_symbol(vec![symbol.to_string()], variant_suffix)
 }
 
-fn sanitize_ident_segment(value: &str) -> String {
+pub(crate) fn sanitize_ident_segment(value: &str) -> String {
     let sanitized = value
         .chars()
         .map(|ch| {
@@ -291,6 +291,10 @@ fn semantic_leaf_component<'db>(db: &'db DriverDataBase, owner: BodyOwner<'db>) 
             .name(db)
             .to_opt()
             .map_or_else(|| "__const".to_string(), |name| name.data(db).to_string()),
+        BodyOwner::ModGenerate { mod_, .. } => mod_.name(db).to_opt().map_or_else(
+            || "__mod_gen".to_string(),
+            |name| format!("__mod_gen_{}", name.data(db)),
+        ),
         BodyOwner::AnonConstBody { .. } => "__anon_const".to_string(),
         BodyOwner::ContractInit { contract } => format!(
             "__{}_init",
@@ -364,8 +368,9 @@ fn readable_type_component<'db>(db: &'db DriverDataBase, ty: TyId<'db>) -> Optio
             let component = base.pretty_print(db).to_string();
             (!component.is_empty()).then_some(component)
         }
-        TyData::TyBase(TyBase::Shape(_))
+        TyData::TyBase(TyBase::Shape(_) | TyBase::TraitFamily(_) | TyBase::TypeVal(_))
         | TyData::AssocTy(_)
+        | TyData::TypeEval(_)
         | TyData::ConstTy(_)
         | TyData::Never
         | TyData::TyVar(_)

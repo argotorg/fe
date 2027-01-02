@@ -34,9 +34,6 @@ const fn discard<T>(_ value: own T) {}
 // Accepted: a `Copy` value is never destroyed.
 const fn discard_copy<T: Copy>(_ value: own T) {}
 
-// Rejected: a constant's temporaries are destroyed too.
-const ID: u256 = make(1).id
-
 // Accepted: runtime code destroys `token`.
 fn runtime_id(_ token: own Token) -> u256 {
     token.id

@@ -253,9 +253,24 @@ pub enum DesugaredOrigin {
     AbiStruct(AbiStructDesugared),
 }
 
+impl DesugaredOrigin {
+    /// Desugaring preserves the kind of declaration for semantic queries.
+    /// Only the expansion request has syntax in the destination file.
+    pub(super) fn expansion_site(&self) -> Option<SyntaxNodePtr> {
+        match self {
+            Self::Msg(m) => m.expansion,
+            Self::Event(e) => e.expansion,
+            Self::Error(e) => e.expansion,
+            Self::AbiStruct(s) => s.expansion,
+            Self::Use(u) => u.expansion,
+        }
+    }
+}
+
 /// Tracks the origin of HIR nodes desugared from a `msg` block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MsgDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     /// The original `msg` AST node.
     pub msg: AstPtr<ast::Msg>,
     /// If this is a desugared variant, the index of the variant.
@@ -279,6 +294,7 @@ pub enum MsgDesugaredFocus {
 /// Tracks the origin of HIR nodes desugared from an `#[event]` struct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EventDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     /// The original `struct` AST node annotated with `#[event]`.
     pub event_struct: AstPtr<ast::Struct>,
 }
@@ -286,6 +302,7 @@ pub struct EventDesugared {
 /// Tracks the origin of HIR nodes desugared from an `#[error]` struct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ErrorDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     /// The original `struct` AST node annotated with `#[error]`.
     pub error_struct: AstPtr<ast::Struct>,
 }
@@ -293,12 +310,14 @@ pub struct ErrorDesugared {
 /// Tracks the origin of HIR nodes desugared from an `#[abi]` struct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AbiStructDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     /// The original `struct` AST node annotated with `#[abi]`.
     pub abi_struct: AstPtr<ast::Struct>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UseDesugared {
+    pub(crate) expansion: Option<SyntaxNodePtr>,
     pub root: AstPtr<ast::Use>,
     pub path: Vec<AstPtr<ast::UsePathSegment>>,
     pub alias: Option<AstPtr<ast::UseAlias>>,
@@ -313,8 +332,9 @@ enum DesugaredUseFocus {
 }
 
 impl UseDesugared {
-    pub(super) fn new(ast: &ast::Use) -> Self {
+    pub(super) fn new(ast: &ast::Use, expansion: Option<SyntaxNodePtr>) -> Self {
         Self {
+            expansion,
             root: AstPtr::new(ast),
             path: vec![],
             alias: None,

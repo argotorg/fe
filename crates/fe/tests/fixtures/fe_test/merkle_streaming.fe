@@ -1,0 +1,191 @@
+use core::Option
+use core::abi::ByteSource
+use std::abi::{Bytes, Bytes32, DynArray, Sol, bytes_from_words, dyn_array_from, sol}
+use std::evm::{Call, CallData, Evm}
+use std::evm::crypto::keccak_words
+use std::evm::merkle::{self, PackedNodes}
+
+msg PackedProofMsg {
+    #[selector = sol("verifyPackedSorted(bytes,bytes32,bytes32)")]
+    VerifySorted { proof: Bytes, root: Bytes32, leaf: Bytes32 } -> bool,
+    #[selector = sol("verifyPackedIndexed(bytes,bytes32,bytes32,uint256)")]
+    VerifyIndexed { proof: Bytes, root: Bytes32, leaf: Bytes32, index: u256 } -> bool,
+}
+
+pub contract PackedProofVerifier {
+    recv PackedProofMsg {
+        VerifySorted { ref proof, root, leaf } -> bool {
+            let Option::Some(nodes) = PackedNodes::try_from(proof.view()) else { return false }
+            merkle::verify(proof: nodes, root: root.val, leaf: leaf.val)
+        }
+        VerifyIndexed { ref proof, root, leaf, index } -> bool {
+            let Option::Some(nodes) = PackedNodes::try_from(proof.view()) else { return false }
+            merkle::verify_indexed(proof: nodes, root: root.val, leaf: leaf.val, index)
+        }
+    }
+}
+
+msg ArrayViewMsg {
+    #[selector = 0x01]
+    VerifyArray { proof: DynArray<Bytes32>, root: Bytes32, leaf: Bytes32 } -> bool,
+    #[selector = 0x02]
+    VerifyIndexedU256 { proof: DynArray<u256>, root: u256, leaf: u256, index: u256 } -> bool,
+}
+
+msg ArrayViewRawMsg {
+    #[selector = 0x01]
+    VerifyArray -> bool,
+    #[selector = 0x02]
+    VerifyIndexedU256 -> bool,
+}
+
+pub contract ArrayViewVerifier {
+    recv ArrayViewRawMsg {
+        VerifyArray -> bool {
+            let cd = CallData::with_base(4)
+            let proof = cd.array_view<Bytes32>(0)
+            let root = cd.word_at(32)
+            let leaf = cd.word_at(64)
+            merkle::verify(proof, root, leaf)
+        }
+        VerifyIndexedU256 -> bool {
+            let cd = CallData::with_base(4)
+            let proof = cd.array_view<u256>(0)
+            let root = cd.word_at(32)
+            let leaf = cd.word_at(64)
+            let index = cd.word_at(96)
+            merkle::verify_indexed(proof, root, leaf, index)
+        }
+    }
+}
+
+#[test]
+fn packed_nodes_streaming_calldata() uses (evm: mut Evm) {
+    let verifier = evm.create2<PackedProofVerifier>(value: Wei::zero(), args: (), salt: 0)
+
+    let l0 = keccak_words([0])
+    let l1 = keccak_words([1])
+    let l2 = keccak_words([2])
+    let l3 = keccak_words([3])
+
+    // Sorted tree of 4 leaves.
+    let s01 = merkle::hash_pair_sorted(l0, l1)
+    let s23 = merkle::hash_pair_sorted(l2, l3)
+    let sorted_root = merkle::hash_pair_sorted(s01, s23)
+
+    let ok_sorted: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: PackedProofMsg::VerifySorted {
+            proof: bytes_from_words([l1, s23]),
+            root: Bytes32 { val: sorted_root },
+            leaf: Bytes32 { val: l0 },
+        },
+    )
+    assert!(ok_sorted)
+
+    // Empty proof matches leaf == root.
+    let ok_empty: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: PackedProofMsg::VerifySorted {
+            proof: Bytes::empty(),
+            root: Bytes32 { val: l0 },
+            leaf: Bytes32 { val: l0 },
+        },
+    )
+    assert!(ok_empty)
+
+    // Non-multiple-of-32 proof returns None -> false.
+    let bad_len: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: PackedProofMsg::VerifySorted {
+            proof: Bytes::zeroed(33),
+            root: Bytes32 { val: sorted_root },
+            leaf: Bytes32 { val: l0 },
+        },
+    )
+    assert!(!bad_len)
+
+    // Indexed tree of 4 leaves; verify leaf 2 (binary 10: left of 23, right of root).
+    let i01 = keccak_words([l0, l1])
+    let i23 = keccak_words([l2, l3])
+    let indexed_root = keccak_words([i01, i23])
+
+    let ok_indexed: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: PackedProofMsg::VerifyIndexed {
+            proof: bytes_from_words([l3, i01]),
+            root: Bytes32 { val: indexed_root },
+            leaf: Bytes32 { val: l2 },
+            index: 2,
+        },
+    )
+    assert!(ok_indexed)
+
+    let bad_indexed: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: PackedProofMsg::VerifyIndexed {
+            proof: bytes_from_words([l3, i01]),
+            root: Bytes32 { val: indexed_root },
+            leaf: Bytes32 { val: l2 },
+            index: 3,
+        },
+    )
+    assert!(!bad_indexed)
+}
+
+#[test]
+fn array_view_streaming_calldata() uses (evm: mut Evm) {
+    let verifier = evm.create2<ArrayViewVerifier>(value: Wei::zero(), args: (), salt: 0)
+
+    let l0 = keccak_words([10])
+    let l1 = keccak_words([11])
+    let l2 = keccak_words([12])
+    let l3 = keccak_words([13])
+
+    let s01 = merkle::hash_pair_sorted(l0, l1)
+    let s23 = merkle::hash_pair_sorted(l2, l3)
+    let sorted_root = merkle::hash_pair_sorted(s01, s23)
+
+    let proof_b32 = dyn_array_from([Bytes32 { val: l0 }, Bytes32 { val: s23 }])
+
+    let ok_b32: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: ArrayViewMsg::VerifyArray {
+            proof: proof_b32,
+            root: Bytes32 { val: sorted_root },
+            leaf: Bytes32 { val: l1 },
+        },
+    )
+    assert!(ok_b32)
+
+    let i01 = keccak_words([l0, l1])
+    let i23 = keccak_words([l2, l3])
+    let indexed_root = keccak_words([i01, i23])
+
+    let proof_u256 = dyn_array_from([l2, i01])
+
+    let ok_u256: bool = evm.call(
+        addr: verifier,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: ArrayViewMsg::VerifyIndexedU256 {
+            proof: proof_u256,
+            root: indexed_root,
+            leaf: l3,
+            index: 3,
+        },
+    )
+    assert!(ok_u256)
+}

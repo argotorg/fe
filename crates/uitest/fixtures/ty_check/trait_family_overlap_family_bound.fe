@@ -1,0 +1,19 @@
+// The generic impl applies to `trait Hash`, as its bound says, and so
+// overlaps with the impl over `Apply<trait Hash, u8>`.
+trait Hash<Rhs = Self> {}
+trait MetaFam where Self: * -> Constraint {}
+impl MetaFam for trait Hash {}
+
+trait Marker {
+    fn tag() -> u256
+}
+struct Requirement<G: (Constraint)> {}
+type Apply<P: * -> Constraint, T> = Requirement<P<T>>
+
+impl<P: * -> Constraint, T> Marker for Apply<P, T> where P: MetaFam {
+    fn tag() -> u256 { 1 }
+}
+
+impl Marker for Apply<trait Hash, u8> {
+    fn tag() -> u256 { 2 }
+}

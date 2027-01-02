@@ -1,0 +1,193 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_where_subject_beside_invalid.fe
+---
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:16:52
+   │
+16 │ fn ordinary_unknown<T>() where (Box<hidden::Priv>, NoSuch): Marker {}
+   │                                                    ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:17:59
+   │
+17 │ fn ordinary_unknown_in_args<T>() where Box2<hidden::Priv, NoSuch>: Marker {}
+   │                                                           ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:20:58
+   │
+20 │ fn family_unknown<T>() where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                          ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:21:70
+   │
+21 │ fn family_unknown_in_args<T>() where Box2<Fam<trait hidden::Secret>, NoSuch>: Marker {}
+   │                                                                      ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:22:84
+   │
+22 │ fn family_private_and_unknown<T>() where (hidden::Priv, Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                                                    ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:26:58
+   │
+26 │ fn family_missing_argument<T>() where (Fam<trait NoDef>, NoSuch): Marker {}
+   │                                                          ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:29:52
+   │
+29 │ struct Holder<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                    ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:30:55
+   │
+30 │ trait TraitWhere<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                       ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:31:61
+   │
+31 │ impl<T> Marker for Box<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                             ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_where_subject_beside_invalid.fe:32:52
+   │
+32 │ struct OrdinaryHolder<T> where (Box<hidden::Priv>, NoSuch): Marker {}
+   │                                                    ^^^^^^ `NoSuch` is not found
+
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:15:43
+   │
+ 7 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+15 │ fn ordinary_valid<T>() where (Box<hidden::Priv>, T): Marker {}
+   │                                           ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:16:45
+   │
+ 7 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+16 │ fn ordinary_unknown<T>() where (Box<hidden::Priv>, NoSuch): Marker {}
+   │                                             ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:17:53
+   │
+ 7 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+17 │ fn ordinary_unknown_in_args<T>() where Box2<hidden::Priv, NoSuch>: Marker {}
+   │                                                     ^^^^ `Priv` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:19:47
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+19 │ fn family_valid<T>() where (Fam<trait hidden::Secret>, T): Marker {}
+   │                                               ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:20:49
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+20 │ fn family_unknown<T>() where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                 ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:21:61
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+21 │ fn family_unknown_in_args<T>() where Box2<Fam<trait hidden::Secret>, NoSuch>: Marker {}
+   │                                                             ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:22:51
+   │
+ 7 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+22 │ fn family_private_and_unknown<T>() where (hidden::Priv, Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                   ^^^^ `Priv` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:22:75
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+22 │ fn family_private_and_unknown<T>() where (hidden::Priv, Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                                           ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:25:56
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+25 │ fn family_unknown_binding<T>() where Fam<trait hidden::Secret<NoSuch = u8>>: Marker {}
+   │                                                        ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:29:43
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+29 │ struct Holder<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                           ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:30:46
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+30 │ trait TraitWhere<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:31:52
+   │
+ 6 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+31 │ impl<T> Marker for Box<T> where (Fam<trait hidden::Secret>, NoSuch): Marker {}
+   │                                                    ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_where_subject_beside_invalid.fe:32:45
+   │
+ 7 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+32 │ struct OrdinaryHolder<T> where (Box<hidden::Priv>, NoSuch): Marker {}
+   │                                             ^^^^ `Priv` is not visible
+
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+   ┌─ trait_family_where_subject_beside_invalid.fe:26:50
+   │
+26 │ fn family_missing_argument<T>() where (Fam<trait NoDef>, NoSuch): Marker {}
+   │                                                  ^^^^^ expected 1 arguments, but 0 were given
+
+error[3-0097]: `Secret` has no associated type `NoSuch`
+   ┌─ trait_family_where_subject_beside_invalid.fe:25:63
+   │
+25 │ fn family_unknown_binding<T>() where Fam<trait hidden::Secret<NoSuch = u8>>: Marker {}
+   │                                                               ^^^^^^ `NoSuch` is not declared by `Secret`

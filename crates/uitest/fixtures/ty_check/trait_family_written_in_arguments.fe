@@ -1,0 +1,21 @@
+// An applied family is found wherever it is written in a type: in the
+// arguments of a bound, and in the trait arguments of a projection.
+trait K {
+    const V: usize
+}
+trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+struct Z {}
+impl K for Z {
+    const V: usize = 0
+}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait D<T> {
+    type Out
+}
+struct S {}
+impl<T> D<T> for S {
+    type Out = u8
+}
+fn bound_argument<T>() where T: D<App<trait DivZ, Z>> {}
+type Qual = <S as D<App<trait DivZ, Z>>>::Out

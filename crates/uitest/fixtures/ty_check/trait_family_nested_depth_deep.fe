@@ -1,0 +1,12 @@
+// A family nested 40 levels deep, 80 types deep with the families, is accepted.
+// The depth is within what the default stack of a test thread holds in a debug
+// build, which is what `cargo test` uses: in a debug build of this branch an
+// ordinary `Box<Box<..>>` nested 90 deep overflows a 2 MB stack and a family
+// nested 75 levels does, and 120 levels, an earlier depth of this file,
+// overflowed `cargo test` while the CI command, which builds with optimization,
+// passed. That each level is checked once and not once for every level inside
+// it is held by a count of the paths visited, in the unit test
+// `the_check_of_nested_families_is_linear_in_the_depth`.
+trait Rel<T> {}
+struct Fam<P: * -> Constraint> {}
+type Nested = Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>

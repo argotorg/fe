@@ -24,6 +24,13 @@ use crate::diagnostics::ToCsDiag;
 
 define_input_db!(DriverDataBase);
 
+#[salsa::db]
+impl hir::analysis::HirAnalysisDb for DriverDataBase {
+    fn runtime_needs_drop<'db>(&'db self, ty: hir::analysis::ty::ty_def::TyId<'db>) -> bool {
+        mir::runtime::lower::body::runtime_needs_drop(self, ty)
+    }
+}
+
 impl DriverDataBase {
     // TODO: An temporary implementation for ui testing.
     pub fn run_on_top_mod<'db>(&'db self, top_mod: TopLevelMod<'db>) -> DiagnosticsCollection<'db> {
@@ -176,7 +183,7 @@ impl DiagnosticsCollection<'_> {
         trim_trailing_line_whitespace(std::str::from_utf8(buffer.as_slice()).unwrap())
     }
 
-    fn finalize(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
+    pub fn finalize(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
         let mut diags: Vec<_> = self.0.iter().map(|d| d.as_ref().to_complete(db)).collect();
         sort_and_dedup_complete_diagnostics(&mut diags);
         diags

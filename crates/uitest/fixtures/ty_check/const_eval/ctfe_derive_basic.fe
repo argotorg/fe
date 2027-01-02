@@ -1,0 +1,191 @@
+use core::derive::Derive
+use core::meta::{
+    BindMode, Code, Expr, Item, Pat, PatScope, Where, append, empty, with_type_pat,
+}
+use core::reflect::{Reflect, field, field_count, field_ty}
+
+pub trait Summarize {
+    fn summary(self) -> u256
+}
+
+pub trait Weigh {
+    fn weight(self) -> u256
+}
+
+impl Weigh for u256 {
+    fn weight(self) -> u256 {
+        self
+    }
+}
+
+pub trait Tagged {
+    type Tag
+    fn tag(self) -> Self::Tag
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Summarize> for SumDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let count = field_count(subject)
+        let body: Code<Expr> = with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            var acc: Code<Expr> = quote { 0 }
+            var i: usize = 0
+            while i < count {
+                let f = scope.field(field(subject, i))
+                acc = quote { (${acc}) + (${f}) }
+                i += 1
+            }
+            quote {
+                match self {
+                    ${pat} => ${acc}
+                }
+            }
+        })
+        quote {
+            fn summary(self) -> u256 {
+                ${body}
+            }
+        }
+    }
+}
+
+// `Derive::requires` emits `where <field_ty>: Weigh` automatically onto the derived impl header.
+pub struct WeighDerive {}
+
+impl Derive<trait Weigh> for WeighDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let count = field_count(subject)
+        var preds: Code<Where> = empty<Where>()
+        var i: usize = 0
+        while i < count {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: Weigh }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let count = field_count(subject)
+        let body: Code<Expr> = with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            var acc: Code<Expr> = quote { 0 }
+            var i: usize = 0
+            while i < count {
+                let f = scope.field(field(subject, i))
+                acc = quote { (${acc}) + Weigh::weight(${f}) }
+                i += 1
+            }
+            quote {
+                match self {
+                    ${pat} => ${acc}
+                }
+            }
+        })
+        quote {
+            fn weight(self) -> u256 {
+                ${body}
+            }
+        }
+    }
+}
+
+// `Derive::interface` emits associated type `type Tag = u64`, `Derive::derive` emits the body.
+pub struct TagDerive {}
+
+impl Derive<trait Tagged> for TagDerive {
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        quote {
+            type Tag = u64
+        }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        quote {
+            fn tag(self) -> Self::Tag {
+                99
+            }
+        }
+    }
+}
+
+pub struct Point {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Summarize for Point with (SumDerive)
+impl Tagged for Point with (TagDerive)
+
+pub struct Wrap<T> {
+    pub inner: T,
+}
+
+// No manual `where T: Weigh` needed: `WeighDerive::requires` supplies it!
+impl<T> Weigh for Wrap<T> with (WeighDerive)
+
+// Cross-module subject visibility delegation: `provider::CrossSum` inspects and
+// destructures `app::Vault`'s private `secret` field because `Vault` is the active subject.
+mod provider {
+    use core::derive::Derive
+    use core::meta::{BindMode, Code, Expr, Item, Pat, PatScope, with_type_pat}
+    use core::reflect::{Reflect, field, field_count}
+    use super::Summarize
+
+    pub struct CrossSum {}
+
+    impl Derive<trait Summarize> for CrossSum {
+        fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+            let count = field_count(subject)
+            let body: Code<Expr> =
+                with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                    var acc: Code<Expr> = quote { 0 }
+                    var i: usize = 0
+                    while i < count {
+                        let f = scope.field(field(subject, i))
+                        acc = quote { (${acc}) + (${f}) }
+                        i += 1
+                    }
+                    quote {
+                        match self {
+                            ${pat} => ${acc}
+                        }
+                    }
+                })
+            quote {
+                fn summary(self) -> u256 {
+                    ${body}
+                }
+            }
+        }
+    }
+}
+
+mod app {
+    use super::Summarize
+    use super::provider::CrossSum
+
+    pub struct Vault {
+        pub a: u256,
+        secret: u256,
+    }
+
+    impl Summarize for Vault with (CrossSum)
+
+    pub fn check_vault() -> u256 {
+        Vault { a: 10, secret: 32 }.summary()
+    }
+}
+
+const SUM_OK: u256 = Point { a: 10, b: 32 }.summary()
+const TAG_OK: u64 = Point { a: 1, b: 2 }.tag()
+const WEIGH_OK: u256 = Wrap<u256> { inner: 7 }.weight()
+const CROSS_VAULT_OK: u256 = app::check_vault()
+
+static_assert(SUM_OK == 42)
+static_assert(TAG_OK == 99)
+static_assert(WEIGH_OK == 7)
+static_assert(CROSS_VAULT_OK == 42)

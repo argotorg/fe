@@ -1,0 +1,34 @@
+// A default whose body only warns still checks as the trait writes it.
+struct Boxed {
+    val: u8,
+}
+
+impl Boxed {
+    const fn get_mut(mut self) -> mut u8 {
+        mut self.val
+    }
+}
+
+trait Arr<const N: usize> {
+    const ZERO: [u8; N] = {
+        var b = Boxed { val: 0 }
+        let var x = b.get_mut()
+        [x; N]
+    }
+}
+
+struct A {}
+
+impl Arr<4> for A {}
+
+const V: [u8; 4] = A::ZERO
+
+fn get() -> [u8; 4] {
+    A::ZERO
+}
+
+#[test]
+fn warning_default() {
+    let z = get()
+    assert!(z[0] == 0 && z[3] == 0 && V[2] == 0)
+}

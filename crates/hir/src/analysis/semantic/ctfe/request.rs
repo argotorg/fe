@@ -503,4 +503,55 @@ mod tests {
             SConst::Description(value) if value == symbolic
         ));
     }
+
+    #[test]
+    fn type_const_value_shape_copy_and_compile_time_only_checks() {
+        use crate::analysis::semantic::type_const;
+        use crate::analysis::ty::drop_glue::{DestructorStatus, ty_destructor_status};
+        use crate::analysis::ty::trait_resolution::PredicateListId;
+        use crate::analysis::ty::ty_def::InvalidCause;
+        use crate::analysis::ty::ty_is_copy;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("type_val_unit.fe".into(), "fn dummy() {}\n");
+        let (module, _) = db.top_mod(file);
+
+        let type_ty = TyId::type_ty(&db);
+        let u256_ty = TyId::u256(&db);
+        assert_eq!(type_ty.is_type_val(&db), Some(Kind::Star));
+        assert_eq!(u256_ty.is_type_val(&db), None);
+        assert!(type_ty.contains_compile_time_only(&db));
+        assert!(!u256_ty.contains_compile_time_only(&db));
+
+        let tuple_with_type = TyId::tuple_with_elems(&db, &[type_ty, u256_ty]);
+        assert!(tuple_with_type.contains_compile_time_only(&db));
+
+        let len_two = TyId::const_ty(
+            &db,
+            ConstTyId::integer(&db, TyId::usize(&db), BigInt::from(2)),
+        );
+        let array_base = TyId::new(
+            &db,
+            TyData::TyBase(crate::analysis::ty::ty_def::TyBase::Prim(
+                crate::analysis::ty::ty_def::PrimTy::Array,
+            )),
+        );
+        let array_of_type = TyId::app(&db, TyId::app(&db, array_base, type_ty), len_two);
+        assert!(array_of_type.contains_compile_time_only(&db));
+
+        let empty_assumptions = PredicateListId::empty_list(&db);
+        assert!(ty_is_copy(&db, module.scope(), type_ty, empty_assumptions));
+        assert_eq!(
+            ty_destructor_status(&db, module.scope(), empty_assumptions, type_ty),
+            DestructorStatus::Trivial
+        );
+
+        let valid_type_val = type_const(&db, u256_ty);
+        assert_eq!(sem_const_ty(&db, valid_type_val), type_ty);
+        assert_eq!(valid_type_val.pretty_print(&db), "u256");
+        assert!(VerifiedConstValueId::from_complete_execution(&db, valid_type_val).is_ok());
+
+        let invalid_type_val = type_const(&db, TyId::invalid(&db, InvalidCause::Other));
+        assert!(VerifiedConstValueId::from_complete_execution(&db, invalid_type_val).is_err());
+    }
 }

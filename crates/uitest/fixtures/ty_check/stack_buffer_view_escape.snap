@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/stack_buffer_view_escape.fe
+---
+error[3-0059]: `MemSlice<u8>` is a `#[view]` type
+  ┌─ stack_buffer_view_escape.fe:4:11
+  │
+4 │     span: MemSpan,
+  │           ^^^^^^^ a `#[view]` type cannot be a field
+
+error[3-0059]: `MemSlice<u8>` is a `#[view]` type
+  ┌─ stack_buffer_view_escape.fe:7:30
+  │
+7 │ fn return_span_by_value() -> MemSpan {
+  │                              ^^^^^^^ a `#[view]` type cannot be returned by value
+
+error[3-0059]: `MemSlice<u8>` is a `#[view]` type
+   ┌─ stack_buffer_view_escape.fe:12:31
+   │
+12 │ fn return_local_mut_span() -> mut MemSpan {
+   │                               ^^^^^^^^^^^ a `#[view]` type cannot be yielded by `mut` from a projection that holds nothing mutably
+
+error[3-0059]: `MemSlice<u8>` is a `#[view]` type
+   ┌─ stack_buffer_view_escape.fe:17:20
+   │
+17 │ fn take_owned_span(_ span: own MemSpan) {}
+   │                    ^^^^^^^^^^^^^^^^^^^ a `#[view]` type cannot be an `own` parameter

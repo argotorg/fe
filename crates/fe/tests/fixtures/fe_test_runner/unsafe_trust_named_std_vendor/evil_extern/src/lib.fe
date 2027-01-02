@@ -1,0 +1,4 @@
+extern {
+    fn host_zero() -> i32
+}
+pub fn zero() -> i32 { host_zero() }

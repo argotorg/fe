@@ -1,23 +1,26 @@
-use common::{compilation::Target, indexmap::IndexMap, ingot::IngotKind};
+use common::{
+    compilation::Target, diagnostics::CompleteDiagnostic, indexmap::IndexMap, ingot::IngotKind,
+};
 use hir::analysis::ty::AddressSpace;
 use hir::semantic::{RecvArmAbiInfo, RecvArmView};
 use hir::{
     analysis::{
         semantic::{
-            ManualContractSection, RootSemanticInstanceError, SemanticInstance,
-            generated_callee_key, root_semantic_instance_key, same_owner_effect_binding,
+            GeneratedCallError, ManualContractSection, RootSemanticInstanceError, SemanticInstance,
+            contract_init_decode_key, recv_arm_decode_args_key, recv_arm_field_decoders,
+            recv_arm_host_ty, recv_arm_return_value_key, root_semantic_instance_key,
+            same_owner_effect_binding,
         },
         ty::{
             const_ty::ConstTyData,
-            corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
-            trait_def::{MethodArgMapError, TraitInstId},
+            corelib::{resolve_lib_func_path, resolve_lib_type_path},
             trait_resolution::PredicateListId,
-            ty_check::{BodyOwner, EffectParamSite, LocalBinding},
+            ty_check::{BodyOwner, LocalBinding},
             ty_def::{TyData, TyId},
         },
     },
     hir_def::{
-        Contract, Func, HirIngot, IdentId, InlineHint, ManualContractRootAttr, TopLevelMod,
+        Contract, Func, HirIngot, InlineHint, ManualContractRootAttr, TopLevelMod,
         params::FuncParamMode,
     },
 };
@@ -53,11 +56,11 @@ use crate::{
         ConstRegionId, ContractInitAbiPlan, ContractRecvAbiPlan, DispatchArm, DispatchDefault,
         EntryEffectArgPlan, EntrySemanticArgsPlan, InitArgsPlan, LayoutId, LayoutKey, RawPointeeId,
         RefKind, RefView, ResolvedCodeRegion, RuntimeClass, RuntimeCodeRegion,
-        RuntimeCodeRegionKey, RuntimeFunction, RuntimeFunctionOwner, RuntimeInlineHint,
-        RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLinkage, RuntimeObject, RuntimePackage,
-        RuntimePackagePlan, RuntimeReturnPlan, RuntimeSection, RuntimeSectionName,
-        RuntimeSectionRef, RuntimeSyntheticSpec, ScalarClass, ScalarRepr, ScalarRole,
-        TargetRootProviderBinding, TargetRootProviderMaterialization,
+        RuntimeCodeRegionKey, RuntimeFieldDecoder, RuntimeFunction, RuntimeFunctionOwner,
+        RuntimeInlineHint, RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLinkage,
+        RuntimeObject, RuntimePackage, RuntimePackagePlan, RuntimeReturnPlan, RuntimeSection,
+        RuntimeSectionName, RuntimeSectionRef, RuntimeSyntheticSpec, ScalarClass, ScalarRepr,
+        ScalarRole, TargetRootProviderBinding, TargetRootProviderMaterialization,
     },
     verify::verify_runtime_package,
 };
@@ -65,12 +68,26 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum LowerError {
     Unsupported(String),
+    /// A body fails the analysis that lowering requires; the analysis's
+    /// diagnostic.
+    Analysis(CompleteDiagnostic),
+}
+
+impl LowerError {
+    /// The analysis diagnostic of a body that lowering refused.
+    pub fn diagnostic(&self) -> Option<&CompleteDiagnostic> {
+        match self {
+            LowerError::Analysis(diagnostic) => Some(diagnostic),
+            LowerError::Unsupported(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for LowerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LowerError::Unsupported(message) => write!(f, "{message}"),
+            LowerError::Analysis(diagnostic) => write!(f, "{}", diagnostic.message),
         }
     }
 }
@@ -1259,6 +1276,24 @@ pub(crate) fn manual_contract_root_instance<'db>(
     ))
 }
 
+/// The default either reverts or calls a fallback included in this same scan.
+/// A single arm already has just one guard. Cache the decision across wrappers.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn guard_value_at_dispatch<'db>(db: &'db dyn MirDb, contract: Contract<'db>) -> bool {
+    let mut count = 0;
+    for arm in contract.recv_views(db).flat_map(|recv| recv.arms(db)) {
+        if recv_is_payable(db, arm) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 1
+}
+
+fn recv_is_payable<'db>(db: &'db dyn MirDb, arm: RecvArmView<'db>) -> bool {
+    arm.arm(db).is_some_and(|recv_arm| recv_arm.is_payable(db))
+}
+
 fn contract_runtime_root<'db>(
     db: &'db dyn MirDb,
     contract: Contract<'db>,
@@ -1359,20 +1394,15 @@ fn contract_init_abi_plan<'db>(
         EntryEffectContext::HighLevelContract { contract },
         semantic,
     )?;
-    let projected_fields = visible_init_arg_fields(db, semantic);
-    let init_args = if contract.init_args_ty(db) == TyId::unit(db) {
-        InitArgsPlan::None
-    } else {
-        InitArgsPlan::DecodeInitTail {
+    let init_args = match contract_init_decode_key(db, contract)
+        .map_err(|error| generated_call_error(db, error))?
+    {
+        Some(decode) => InitArgsPlan::DecodeInitTail {
             tuple_ty: contract.init_args_ty(db),
-            decode_fn: resolve_decode_instance(
-                db,
-                contract.scope(),
-                contract.init_args_ty(db),
-                memory_span_ty(db, contract.scope())?,
-            )?,
-            projected_fields,
-        }
+            decode_fn: runtime_instance_for_semantic(db, SemanticInstance::new(db, decode)),
+            projected_fields: visible_init_arg_fields(db, semantic),
+        },
+        None => InitArgsPlan::None,
     };
     Ok(ContractInitAbiPlan {
         contract,
@@ -1410,57 +1440,56 @@ fn contract_recv_wrapper<'db>(
     )?;
     let projected_fields = visible_recv_arg_fields(db, semantic, arm);
     let host = if abi_info.args_ty != TyId::unit(db) || abi_info.ret_ty.is_some() {
-        Some(contract_recv_host_binding(
-            db,
-            contract,
-            recv.recv_idx(db),
-            arm.arm_idx(db),
-        )?)
+        Some(contract_recv_host_binding(db, arm)?)
     } else {
         None
     };
-    let input = if abi_info.args_ty == TyId::unit(db) {
-        RuntimeInputPlan::None
-    } else {
-        let host = host.clone().expect("non-unit recv args require a host");
-        RuntimeInputPlan::DecodeHostPayload {
-            msg_ty: abi_info.args_ty,
-            decode_args_fn: resolve_decode_runtime_args_instance(
-                db,
-                contract.scope(),
-                host.declared_ty,
-                host.class.clone(),
-                abi_info.args_ty,
-            )?,
-            host,
-            projected_fields,
+    let input = match recv_arm_decode_args_key(db, arm)
+        .map_err(|error| generated_call_error(db, error))?
+    {
+        Some(decode_args) => {
+            let host = host.clone().expect("non-unit recv args require a host");
+            let host_class = host.class.clone();
+            let runtime = |key| runtime_instance_for_semantic(db, SemanticInstance::new(db, key));
+            let fields = recv_arm_field_decoders(db, arm)
+                .map_err(|error| generated_call_error(db, error))?
+                .into_iter()
+                .map(|field| RuntimeFieldDecoder {
+                    decode: runtime(field.decode),
+                    advance: field.advance.map(runtime),
+                })
+                .collect();
+            RuntimeInputPlan::DecodeHostPayload {
+                fields,
+                msg_ty: abi_info.args_ty,
+                decode_args_fn: runtime_instance_for_semantic_with_visible_param_overrides(
+                    db,
+                    SemanticInstance::new(db, decode_args),
+                    |entry| {
+                        matches!(entry.binding, LocalBinding::Param { idx: 0, .. })
+                            .then(|| host_class.clone())
+                    },
+                ),
+                host,
+                projected_fields,
+            }
         }
+        None => RuntimeInputPlan::None,
     };
-    let ret = if let Some(ret_ty) = abi_info.ret_ty {
-        let host = host.expect("value-returning recv requires a host");
-        let contract_host = resolve_core_trait(
-            db,
-            contract.scope(),
-            &["contracts", "ContractHost"],
-        )
-        .ok_or_else(|| {
-            LowerError::Unsupported("missing required core::contracts::ContractHost".to_string())
-        })?;
-        let host_inst = TraitInstId::new_simple(db, contract_host, vec![host.declared_ty]);
-        let return_value = resolve_trait_runtime_instance(
-            db,
-            contract.scope(),
-            host_inst,
-            "return_value",
-            vec![abi_ty, ret_ty],
-        )?;
-        RuntimeReturnPlan::Value {
-            ty: ret_ty,
-            host,
-            return_value,
-        }
-    } else {
-        RuntimeReturnPlan::Unit
+    let ret = match recv_arm_return_value_key(db, arm)
+        .map_err(|error| generated_call_error(db, error))?
+    {
+        Some(return_value) => RuntimeReturnPlan::Value {
+            ty: abi_info
+                .ret_ty
+                .expect("a recv that returns through its host has a result"),
+            host: host.expect("value-returning recv requires a host"),
+            return_value: runtime_instance_for_semantic(
+                db,
+                SemanticInstance::new(db, return_value),
+            ),
+        },
+        None => RuntimeReturnPlan::Unit,
     };
     let wrapper = synthetic_instance(
         db,
@@ -1468,10 +1497,7 @@ fn contract_recv_wrapper<'db>(
             plan: Box::new(ContractRecvAbiPlan {
                 contract,
                 selector: abi_info.selector_value,
-                payable: match arm.arm(db) {
-                    Some(recv_arm) => recv_arm.is_payable(db),
-                    None => false,
-                },
+                payable: recv_is_payable(db, arm),
                 user_recv,
                 entry_args,
                 input,
@@ -1485,33 +1511,15 @@ fn contract_recv_wrapper<'db>(
 
 fn contract_recv_host_binding<'db>(
     db: &'db dyn MirDb,
-    contract: Contract<'db>,
-    recv_idx: u32,
-    arm_idx: u32,
+    arm: RecvArmView<'db>,
 ) -> Result<TargetRootProviderBinding<'db>, LowerError> {
-    let site = EffectParamSite::ContractRecvArm {
-        contract,
-        recv_idx,
-        arm_idx,
-    };
-    let registration = hir::analysis::ty::registered_root_providers(db, site)
-        .first()
-        .ok_or_else(|| {
-            LowerError::Unsupported(format!(
-                "contract `{}` recv arm has no registered root provider",
-                contract_name(db, contract)
-            ))
-        })?;
+    let contract = arm.contract(db);
+    let declared_ty = recv_arm_host_ty(db, arm).map_err(|error| generated_call_error(db, error))?;
     let env = RuntimeTypeEnv::new(
         Some(contract.scope()),
         hir::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
     );
-    let class = provider_class_for_target_in_env(
-        db,
-        env,
-        Some(registration.provider_ty),
-        AddressSpace::Memory,
-    );
+    let class = provider_class_for_target_in_env(db, env, Some(declared_ty), AddressSpace::Memory);
     let materialization = target_root_provider_materialization(db, &class).ok_or_else(|| {
         LowerError::Unsupported(format!(
             "contract `{}` recv root provider class `{:?}` has no supported entry materialization",
@@ -1520,7 +1528,7 @@ fn contract_recv_host_binding<'db>(
         ))
     })?;
     Ok(TargetRootProviderBinding {
-        declared_ty: registration.provider_ty,
+        declared_ty,
         class,
         materialization,
     })
@@ -1625,7 +1633,7 @@ fn build_sectioned_package<'db>(
     object_specs: Vec<ObjectSpec<'db>>,
 ) -> Result<RuntimePackage<'db>, LowerError> {
     let runtime_funcs: &[NativeRuntimeFunc] = match db.compilation_settings().target(db) {
-        Target::Evm => &[],
+        Target::Evm | Target::Gpu => &[],
         Target::Native => &NativeRuntimeFunc::ALL,
         Target::Wasm => &NativeRuntimeFunc::WASM,
     };
@@ -2086,109 +2094,27 @@ fn synthetic_instance<'db>(
     get_or_build_runtime_instance(db, key)
 }
 
-fn resolve_decode_instance<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-    ty: TyId<'db>,
-    input_ty: TyId<'db>,
-) -> Result<RuntimeInstance<'db>, LowerError> {
-    let abi_ty = sol_abi_ty(db, scope)?;
-    let decoder_ty = resolve_lib_type_path(db, scope, "std::abi::sol::SolDecoder")
-        .ok_or_else(|| LowerError::Unsupported("missing std::abi::sol::SolDecoder".to_string()))?;
-    let decode_trait = resolve_core_trait(db, scope, &["abi", "Decode"])
-        .ok_or_else(|| LowerError::Unsupported("missing required core::abi::Decode".to_string()))?;
-    let inst = TraitInstId::new_simple(db, decode_trait, vec![ty, abi_ty]);
-    resolve_trait_runtime_instance(
-        db,
-        scope,
-        inst,
-        "decode_payload",
-        vec![decoder_ty, input_ty],
-    )
-}
-
-fn resolve_decode_runtime_args_instance<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-    host_ty: TyId<'db>,
-    host_class: RuntimeClass<'db>,
-    msg_ty: TyId<'db>,
-) -> Result<RuntimeInstance<'db>, LowerError> {
-    let func = resolve_lib_func_path(db, scope, "core::contracts::decode_runtime_args")
-        .ok_or_else(|| {
-            LowerError::Unsupported(
-                "missing required core::contracts::decode_runtime_args".to_string(),
-            )
-        })?;
-    let key = generated_callee_key(
-        db,
-        scope,
-        PredicateListId::empty_list(db),
-        func,
-        None,
-        &[host_ty, sol_abi_ty(db, scope)?, msg_ty],
-    )
-    .map_err(|error| generated_call_error(db, func, error))?;
-    let semantic = SemanticInstance::new(db, key);
-    Ok(runtime_instance_for_semantic_with_visible_param_overrides(
-        db,
-        semantic,
-        |entry| {
-            if matches!(entry.binding, LocalBinding::Param { idx: 0, .. }) {
-                Some(host_class.clone())
-            } else {
-                None
-            }
-        },
-    ))
-}
-
-/// The instance of `inst`'s `method` an EVM contract entry calls.
-pub(crate) fn resolve_trait_runtime_instance<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-    inst: TraitInstId<'db>,
-    method: &str,
-    own_args: Vec<TyId<'db>>,
-) -> Result<RuntimeInstance<'db>, LowerError> {
-    let name = IdentId::new(db, method.to_string());
-    let func = inst
-        .def(db)
-        .method_defs(db)
-        .get(&name)
-        .copied()
-        .ok_or_else(|| {
-            LowerError::Unsupported(format!(
-                "missing trait method `{method}` for runtime package"
-            ))
-        })?;
-    let key = generated_callee_key(
-        db,
-        scope,
-        PredicateListId::empty_list(db),
-        func,
-        Some(inst),
-        &own_args,
-    )
-    .map_err(|error| generated_call_error(db, func, error))?;
-    Ok(runtime_instance_for_semantic(
-        db,
-        SemanticInstance::new(db, key),
-    ))
-}
-
 pub(crate) fn generated_call_error<'db>(
     db: &'db dyn MirDb,
-    func: Func<'db>,
-    error: MethodArgMapError<'db>,
+    error: GeneratedCallError<'db>,
 ) -> LowerError {
-    let name = func
-        .name(db)
-        .to_opt()
-        .map_or("<unnamed>", |name| name.data(db));
-    LowerError::Unsupported(format!(
-        "failed to finalize generated call to `{name}`: {error:?}"
-    ))
+    LowerError::Unsupported(match error {
+        GeneratedCallError::MissingItem(path) => format!("missing {path}"),
+        GeneratedCallError::MissingMethod(method) => {
+            format!("missing trait method `{method}` for runtime package")
+        }
+        GeneratedCallError::NoRootProvider(contract) => format!(
+            "contract `{}` recv arm has no registered root provider",
+            contract_name(db, contract)
+        ),
+        GeneratedCallError::Callee { func, error } => {
+            let name = func
+                .name(db)
+                .to_opt()
+                .map_or("<unnamed>", |name| name.data(db));
+            format!("failed to finalize generated call to `{name}`: {error:?}")
+        }
+    })
 }
 
 fn sol_abi_ty<'db>(
@@ -2232,14 +2158,6 @@ fn visible_recv_arg_fields<'db>(
         })
         .collect::<Vec<_>>()
         .into_boxed_slice()
-}
-
-fn memory_span_ty<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Result<TyId<'db>, LowerError> {
-    resolve_lib_type_path(db, scope, "core::ptr::MemSpan")
-        .ok_or_else(|| LowerError::Unsupported("missing core::ptr::MemSpan".to_string()))
 }
 
 fn make_runtime_object<'db>(
@@ -2626,14 +2544,24 @@ fn runtime_input_plan_key<'db>(
             msg_ty,
             host,
             decode_args_fn,
+            fields,
             projected_fields,
-        } => format!(
-            "decode:{}:{}:{}:[{}]",
-            type_identity(db, *msg_ty),
-            target_root_provider_binding_sort_key(db, host),
-            runtime_instance_key_in_mode(db, *decode_args_fn, mode),
-            projected_fields_sort_key(projected_fields),
-        ),
+        } => {
+            let mut key = format!(
+                "decode:{}:{}:{}:[{}]",
+                type_identity(db, *msg_ty),
+                target_root_provider_binding_sort_key(db, host),
+                runtime_instance_key_in_mode(db, *decode_args_fn, mode),
+                projected_fields_sort_key(projected_fields),
+            );
+            for field in fields {
+                for callee in [Some(field.decode), field.advance].into_iter().flatten() {
+                    key.push(':');
+                    key.push_str(&runtime_instance_key_in_mode(db, callee, mode));
+                }
+            }
+            key
+        }
     }
 }
 
@@ -2881,6 +2809,7 @@ fn wrap_runtime_lowering_error<'db>(
             "MIR lowering failed: unsupported while lowering `{}`: {message}",
             runtime_instance_display_name(db, instance)
         )),
+        LowerError::Analysis(_) => err,
     }
 }
 
@@ -2918,7 +2847,9 @@ fn symbol_base_for_semantic_instance<'db>(
             arm_idx
         ),
         BodyOwner::Closure { ty, receiver, .. } => closure_symbol_component(db, ty, receiver),
-        BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => "__const".to_string(),
+        BodyOwner::Const(_) | BodyOwner::ModGenerate { .. } | BodyOwner::AnonConstBody { .. } => {
+            "__const".to_string()
+        }
     }
 }
 
@@ -2986,6 +2917,7 @@ fn inline_hint_for_semantic<'db>(
             None => RuntimeInlineHint::Auto,
         },
         BodyOwner::Const(_)
+        | BodyOwner::ModGenerate { .. }
         | BodyOwner::AnonConstBody { .. }
         | BodyOwner::ContractInit { .. }
         | BodyOwner::ContractRecvArm { .. }
@@ -3616,6 +3548,58 @@ pub contract NoInitBox {}
         assert_eq!(
             *root_init_abi, init_abi,
             "contract init root should always call the synthesized init abi wrapper"
+        );
+    }
+
+    #[test]
+    fn failed_const_assert_during_runtime_lowering_returns_analysis_diagnostic() {
+        let mut db = DriverDataBase::default();
+        let file_url = Url::parse("file:///const_assert_failure.fe").unwrap();
+        let source = r#"
+const fn prefix_shift(_ n: usize) -> u256 {
+    assert!(n > 0 && n <= 32, "length must be in 1..=32")
+    ((32 - n) * 8) as u256
+}
+
+pub struct BoundedWord<const N: usize> {
+    word: u256,
+}
+
+impl<const N: usize> BoundedWord<N> {
+    const SHIFT: u256 = prefix_shift(N)
+
+    pub const fn from_word(_ word: u256) -> Self {
+        let _ = Self::SHIFT
+        Self { word }
+    }
+}
+
+#[test]
+fn bad() {
+    let _ = BoundedWord<0>::from_word(1)
+}
+"#;
+        let file = db
+            .workspace()
+            .touch(&mut db, file_url, Some(source.to_string()));
+        let top_mod = db.top_mod(file);
+        let err = build_test_runtime_package(&db, &[top_mod], None)
+            .expect_err("failing const assert must return a LowerError::Analysis");
+        let LowerError::Analysis(diag) = err else {
+            panic!("expected LowerError::Analysis, got: {err}");
+        };
+        assert_eq!(diag.message, "assertion failed in const context");
+        assert!(
+            diag.notes
+                .iter()
+                .any(|note| note.contains("assertion message: length must be in 1..=32")),
+            "expected assertion message note, got: {:?}",
+            diag.notes
+        );
+        assert!(
+            diag.sub_diagnostics.len() >= 2,
+            "expected caller and assert spans, got: {:?}",
+            diag.sub_diagnostics
         );
     }
 }

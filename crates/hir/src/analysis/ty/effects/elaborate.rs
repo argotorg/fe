@@ -53,14 +53,19 @@ pub fn build_effect_query_for_call<'db>(
     tc: &mut TyChecker<'db>,
     callable: &Callable<'db>,
     req: &EffectRequirementDecl<'db>,
+    already_instantiated: bool,
 ) -> Option<EffectQuery<'db>> {
     // Call queries are pattern keys: they may carry existential slots for omitted
     // explicit args, but `Precise` queries must not retain
     // ordinary unresolved inference, projections, or invalid state after construction.
     let key = match &req.key {
         EffectRequirementKey::Type(schema) => {
-            let carrier = instantiate_type_effect_key(tc.db, schema.carrier, callable)
-                .fold_with(tc.db, &mut tc.table);
+            let carrier = if already_instantiated {
+                schema.carrier
+            } else {
+                instantiate_type_effect_key(tc.db, schema.carrier, callable)
+            }
+            .fold_with(tc.db, &mut tc.table);
             let carrier = normalize_effect_identity_ty(
                 tc.db,
                 carrier,
@@ -71,11 +76,12 @@ pub fn build_effect_query_for_call<'db>(
             EffectPatternKey::Type(type_pattern_key_from_carrier(tc.db, carrier, []))
         }
         EffectRequirementKey::Trait(schema) => {
-            let key = instantiate_trait_effect_key(
-                tc.db,
-                schema.clone().into_trait_inst(tc.db),
-                callable,
-            )
+            let key = schema.clone().into_trait_inst(tc.db);
+            let key = if already_instantiated {
+                key
+            } else {
+                instantiate_trait_effect_key(tc.db, key, callable)
+            }
             .fold_with(tc.db, &mut tc.table);
             let key = normalize_effect_identity_trait(
                 tc.db,
@@ -157,10 +163,12 @@ fn build_conservative_invalid_type_key_barrier_pattern_in_scope<'db>(
 ) -> Option<EffectPatternKey<'db>> {
     let ty = match resolve_effect_path(db, key_path, scope, assumptions) {
         super::ResolvedEffectKey::Type(schema) => Some(schema.carrier),
-        super::ResolvedEffectKey::Trait(_) | super::ResolvedEffectKey::Row(_) => None,
+        super::ResolvedEffectKey::Trait(_)
+        | super::ResolvedEffectKey::Row(_)
+        | super::ResolvedEffectKey::AmbiguousRow(_) => None,
         super::ResolvedEffectKey::Invalid | super::ResolvedEffectKey::Other => {
             match resolve_path(db, key_path, scope, assumptions, false).ok()? {
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => Some(ty),
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
                 _ => None,
             }
         }
@@ -328,11 +336,11 @@ pub fn build_barrier_pattern_for_key_in_scope<'db>(
         super::ResolvedEffectKey::Trait(schema) => Some(EffectPatternKey::Trait(
             build_trait_barrier_pattern_key(db, scope, assumptions, schema.into_trait_inst(db)),
         )),
-        super::ResolvedEffectKey::Row(_) => None,
+        super::ResolvedEffectKey::Row(_) | super::ResolvedEffectKey::AmbiguousRow(_) => None,
         super::ResolvedEffectKey::Invalid | super::ResolvedEffectKey::Other => {
             match resolve_path(db, key_path, scope, assumptions, false).ok()? {
                 crate::analysis::name_resolution::PathRes::Ty(ty)
-                | crate::analysis::name_resolution::PathRes::TyAlias(_, ty) => {
+                | crate::analysis::name_resolution::PathRes::TyAlias(_, ty, _) => {
                     Some(EffectPatternKey::Type(build_type_barrier_pattern_key(
                         db,
                         scope,

@@ -32,9 +32,14 @@ impl SonatinaContractBytecode {
             let unattributed = obs.code_bytes - functions.values().sum::<u32>();
             let mut functions: Vec<_> = functions.into_iter().collect();
             functions.sort_by(|(a, a_bytes), (b, b_bytes)| b_bytes.cmp(a_bytes).then(a.cmp(b)));
+            let trailer = if obs.trailer_bytes == 0 {
+                String::new()
+            } else {
+                format!(", {} trailer", obs.trailer_bytes)
+            };
             writeln!(
                 out,
-                "{section}: {} bytes ({} code, {} data, {} embedded)",
+                "{section}: {} bytes ({} code, {} data, {} embedded{trailer})",
                 obs.section_bytes, obs.code_bytes, obs.data_bytes, obs.embed_bytes
             )
             .expect("in-memory write should not fail");
@@ -69,6 +74,25 @@ impl SonatinaContractBytecode {
         }
         Ok(self)
     }
+}
+
+/// The linker appends the trailer after the last embedded section.
+/// Its bytes contribute to the section size but never to a PC range.
+pub(super) fn embed_range(
+    section: &str,
+    obs: &SectionObservability,
+) -> Result<std::ops::Range<u32>, LowerError> {
+    let start =
+        checked_observability_add(section, "code and data", obs.code_bytes, obs.data_bytes)?;
+    let end = checked_observability_add(section, "embed end", start, obs.embed_bytes)?;
+    let total = checked_observability_add(section, "section layout", end, obs.trailer_bytes)?;
+    if total != obs.section_bytes {
+        return Err(LowerError::Internal(format!(
+            "section `{section}` observability: code {} + data {} + embed {} + trailer {} != section {}",
+            obs.code_bytes, obs.data_bytes, obs.embed_bytes, obs.trailer_bytes, obs.section_bytes
+        )));
+    }
+    Ok(start..end)
 }
 
 /// Re-check on the consumer side the conservation invariants Sonatina enforces
@@ -117,23 +141,7 @@ pub(crate) fn verify_received_observability(
             obs.unmapped_code_bytes
         )));
     }
-    // Layout identity: the section is code, then data, then embeds (link.rs), so
-    // the three regions must exactly tile the section.
-    let layout_total = obs
-        .code_bytes
-        .checked_add(obs.data_bytes)
-        .and_then(|total| total.checked_add(obs.embed_bytes))
-        .ok_or_else(|| {
-            crate::LowerError::Internal(format!(
-                "section `{section}` observability: section layout byte count overflow"
-            ))
-        })?;
-    if layout_total != obs.section_bytes {
-        return Err(crate::LowerError::Internal(format!(
-            "section `{section}` observability: code {} + data {} + embed {} != section {}",
-            obs.code_bytes, obs.data_bytes, obs.embed_bytes, obs.section_bytes
-        )));
-    }
+    let embeds = embed_range(section, obs)?;
     // Bounds and overlap. The sort key is the full (pc_start, pc_end) tuple so a
     // zero-length entry sharing a real entry's start does not read as an overlap.
     let mut ordered: Vec<&PcMapEntry> = obs.pc_map.iter().collect();
@@ -153,13 +161,12 @@ pub(crate) fn verify_received_observability(
         // Code-region entries obey Sonatina's per-section contract (bounded by
         // code_bytes, link.rs). Entries wholly past the code region are Fe's own
         // embed merge (merge_embeds), which offsets embedded objects' pc maps
-        // into [code_bytes + data_bytes, section_bytes); they may not straddle
-        // the code boundary and may not leave the section.
+        // into the embed region, excluding the trailer.
         let in_code_region = entry.pc_start < obs.code_bytes;
         let bound = if in_code_region {
             obs.code_bytes
         } else {
-            obs.section_bytes
+            embeds.end
         };
         if entry.pc_end > bound {
             return Err(crate::LowerError::Internal(format!(
@@ -169,16 +176,12 @@ pub(crate) fn verify_received_observability(
                 if in_code_region {
                     "code-region"
                 } else {
-                    "section"
+                    "embed-region"
                 },
             )));
         }
         if !in_code_region {
-            let embed_start = obs.code_bytes.checked_add(obs.data_bytes).ok_or_else(|| {
-                crate::LowerError::Internal(format!(
-                    "section `{section}` observability: embed start overflow"
-                ))
-            })?;
+            let embed_start = embeds.start;
             if entry.pc_start < embed_start {
                 return Err(crate::LowerError::Internal(format!(
                     "section `{section}` observability: embed-region range [{}, {}) starts before the embed region at {embed_start}",
@@ -354,6 +357,22 @@ mod tests {
     }
 
     #[test]
+    fn size_report_separates_trailers_from_embedded_code() {
+        let mut contract = wrapped_contract();
+        let original = contract.size_report().unwrap();
+        assert!(!original.contains("trailer"));
+        contract.deploy.extend_from_slice(&[0xaa, 0xbb]);
+        let creation = contract.deploy_observability.as_mut().unwrap();
+        creation.section_bytes += 2;
+        creation.trailer_bytes = 2;
+
+        let checked = contract.checked("contract", true).unwrap();
+        let report = checked.size_report().unwrap();
+        assert_eq!(report.lines().next(), original.lines().next());
+        assert!(report.contains("3 embedded, 2 trailer)"));
+    }
+
+    #[test]
     fn final_admission_checks_both_sections_including_synthetic_wrapper() {
         let valid = wrapped_contract();
         assert!(valid.clone().checked("contract", true).is_ok());
@@ -451,6 +470,7 @@ mod tests {
             code_bytes: 4,
             data_bytes: 0,
             embed_bytes: 4,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 4,
             unmapped_reason_coverage: {
@@ -479,6 +499,19 @@ mod tests {
         assert!(super::verify_received_observability("runtime", &[0; 8], &make(2, 6)).is_err());
         // Past section_bytes: rejected.
         assert!(super::verify_received_observability("runtime", &[0; 8], &make(4, 9)).is_err());
+
+        let mut with_trailer = make(4, 8);
+        with_trailer.section_bytes = 10;
+        with_trailer.trailer_bytes = 2;
+        super::verify_received_observability("runtime", &[0; 10], &with_trailer)
+            .expect("an embed may end at the trailer boundary");
+        with_trailer.pc_map[0].pc_end = 9;
+        assert!(super::verify_received_observability("runtime", &[0; 10], &with_trailer).is_err());
+        with_trailer.pc_map[0].pc_end = 8;
+        with_trailer.trailer_bytes = 1;
+        assert!(super::verify_received_observability("runtime", &[0; 10], &with_trailer).is_err());
+        with_trailer.trailer_bytes = u32::MAX;
+        assert!(super::verify_received_observability("runtime", &[0; 10], &with_trailer).is_err());
 
         let mut wrong_schema = make(4, 8);
         wrong_schema.schema_version = "tampered";

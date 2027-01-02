@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/const_destructor_in_constant.fe
+---
+error[16-0017]: compile-time destructor in `<anon const>`
+   ┌─ const_destructor_in_constant.fe:15:18
+   │
+15 │ const ID: u256 = make(1).id
+   │                  ^^^^^^^^^^ destroying `Token` may run a `Drop` implementation, which compile-time code cannot

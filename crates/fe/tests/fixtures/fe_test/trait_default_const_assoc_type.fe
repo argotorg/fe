@@ -1,0 +1,93 @@
+// A trait's default constant typed by an associated type has the type each
+// implementation binds, in every use.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+}
+
+trait Signed {
+    type X
+    const NEG: Self::X = -3
+    const CAST: Self::X = -(3 as i8)
+}
+
+struct A {}
+struct B {}
+struct C {}
+
+impl Typed for A {
+    type X = u256
+}
+
+impl Typed for B {
+    type X = usize
+    const D: usize = 2
+}
+
+impl Typed for C {
+    type X = usize
+}
+
+impl Signed for A {
+    type X = i8
+}
+
+const VALUE: u256 = A::D
+const NEG: i8 = A::NEG
+const CAST: i8 = A::CAST
+const OVERRIDDEN: usize = B::D
+
+fn value() -> u256 {
+    A::D
+}
+
+fn neg() -> i8 {
+    A::NEG
+}
+
+fn cast() -> i8 {
+    A::CAST
+}
+
+fn generic<T: Typed>() -> T::X {
+    T::D
+}
+
+fn matches_neg(_ x: i8) -> u256 {
+    match x {
+        A::NEG => 1
+        _ => 0
+    }
+}
+
+fn matches_value(_ x: u256) -> u256 {
+    match x {
+        A::D => 1
+        _ => 0
+    }
+}
+
+fn lengths() -> usize {
+    let one: [u8; C::D] = [7]
+    let two: [u8; B::D] = [8, 9]
+    one[0] as usize + two[1] as usize
+}
+
+#[test]
+fn defaults_have_the_implementation_type() {
+    assert!(VALUE == 1)
+    assert!(NEG == -3)
+    assert!(CAST == -3)
+    assert!(OVERRIDDEN == 2)
+    assert!(value() == 1)
+    assert!(neg() == -3)
+    assert!(cast() == -3)
+    assert!(generic<A>() == 1)
+    assert!(generic<B>() == 2)
+    assert!(generic<C>() == 1)
+    assert!(matches_neg(-3) == 1)
+    assert!(matches_neg(3) == 0)
+    assert!(matches_value(1) == 1)
+    assert!(matches_value(2) == 0)
+    assert!(lengths() == 16)
+}

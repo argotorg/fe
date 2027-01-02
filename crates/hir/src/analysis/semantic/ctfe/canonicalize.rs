@@ -13,14 +13,15 @@ use crate::analysis::{
     },
     ty::{
         const_ty::evaluate_type_level_const_ty,
-        drop_glue::ty_has_drop_glue,
+        drop_glue::{DestructorStatus, ty_destructor_status},
         ty_def::{BorrowKind, TyId},
     },
 };
 use crate::projection::{IndexSource, Projection};
 
 use super::{
-    CtfeError, EvalOutcome, FoldAttempt, eval_const_ref, machine::attempt_optional_const_fold,
+    CtfeConfig, CtfeError, EvalOutcome, FoldAttempt, eval_const_ref,
+    machine::{OptionalFoldBudget, attempt_optional_const_fold},
 };
 
 type LocalConstMap<'db> = Vec<Option<SemConstId<'db>>>;
@@ -138,6 +139,7 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
         mode,
     };
 
+    let mut fold_budget = OptionalFoldBudget::new(CtfeConfig::default().step_limit);
     let mut incoming = vec![None; body.blocks.len()];
     incoming[0] = Some(vec![None; body.locals.len()]);
     let mut pending = VecDeque::from([SBlockId::from_u32(0)]);
@@ -146,7 +148,12 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
         let Some(mut locals) = incoming[bb.index()].clone() else {
             continue;
         };
-        body.blocks[bb.index()] = canonicalize_block(cx, &original.blocks[bb.index()], &mut locals);
+        body.blocks[bb.index()] = canonicalize_block(
+            cx,
+            &original.blocks[bb.index()],
+            &mut locals,
+            &mut fold_budget,
+        );
         for succ in original.blocks[bb.index()].terminator.kind.successors() {
             if merge_local_consts(&mut incoming[succ.index()], &locals) {
                 pending.push_back(succ);
@@ -157,7 +164,12 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
     let mut unknown_locals = vec![None; body.locals.len()];
     for (idx, state) in incoming.iter().enumerate() {
         if state.is_none() {
-            body.blocks[idx] = canonicalize_block(cx, &original.blocks[idx], &mut unknown_locals);
+            body.blocks[idx] = canonicalize_block(
+                cx,
+                &original.blocks[idx],
+                &mut unknown_locals,
+                &mut fold_budget,
+            );
             unknown_locals.fill(None);
         }
     }
@@ -169,11 +181,12 @@ fn canonicalize_block<'db>(
     cx: ConstCanonicalizationCx<'_, 'db>,
     block: &SBlock<'db>,
     locals: &mut LocalConstMap<'db>,
+    fold_budget: &mut OptionalFoldBudget<'db>,
 ) -> SBlock<'db> {
     let stmts = block
         .stmts
         .iter()
-        .map(|stmt| canonicalize_stmt(cx, stmt, locals))
+        .map(|stmt| canonicalize_stmt(cx, stmt, locals, fold_budget))
         .collect();
     // A projection's caller may write through the granted value before the
     // slide resumes.
@@ -185,6 +198,7 @@ fn canonicalize_block<'db>(
     SBlock {
         stmts,
         terminator: block.terminator.clone(),
+        unroll_hint: block.unroll_hint,
     }
 }
 
@@ -192,6 +206,7 @@ fn canonicalize_stmt<'db>(
     cx: ConstCanonicalizationCx<'_, 'db>,
     stmt: &SStmt<'db>,
     locals: &mut LocalConstMap<'db>,
+    fold_budget: &mut OptionalFoldBudget<'db>,
 ) -> SStmt<'db> {
     let kind = match &stmt.kind {
         SStmtKind::Assign { dst, expr } => {
@@ -201,17 +216,20 @@ fn canonicalize_stmt<'db>(
                 cx.body.locals[dst.index()].ty,
                 locals,
                 cx.layout_index_locals[dst.index()],
+                fold_budget,
             );
             // Runtime folding erases the operands' ownership, so a value with
             // a destructor stays a value: a read folded to a constant would
             // evaluate it again, and leave the first owner undestroyed because
             // the drop analysis saw it move.
             let owner = matches!(cx.mode, ConstCanonicalizationMode::Runtime)
-                && ty_has_drop_glue(
+                && ty_destructor_status(
                     cx.db,
+                    cx.instance.key(cx.db).owner(cx.db).scope(),
+                    cx.instance.assumptions(cx.db),
                     cx.instance
                         .normalized_ty(cx.db, cx.body.locals[dst.index()].ty),
-                );
+                ) != DestructorStatus::Trivial;
             locals[dst.index()] = value.filter(|_| !owner);
             if let SExpr::Call {
                 args, effect_args, ..
@@ -317,7 +335,9 @@ fn collect_local_roots(body: &SemanticBody<'_>) -> LocalRoots {
                         | SExpr::GetEnumTag { .. }
                         | SExpr::IsEnumVariant { .. }
                         | SExpr::CodeRegionOffset { .. }
-                        | SExpr::CodeRegionLen { .. } => Vec::new(),
+                        | SExpr::CodeRegionLen { .. }
+                        | SExpr::ConstructType { .. }
+                        | SExpr::ItemQuote { .. } => Vec::new(),
                     };
                     (*dst, sources, address, writes)
                 }
@@ -384,6 +404,7 @@ fn canonicalize_expr<'db>(
     result_ty: TyId<'db>,
     locals: &LocalConstMap<'db>,
     preserves_layout_index: bool,
+    fold_budget: &mut OptionalFoldBudget<'db>,
 ) -> (SExpr<'db>, Option<SemConstId<'db>>) {
     if let SExpr::Const(constant @ SConst::Ref(_)) = expr {
         let (constant, value) = canonicalize_const(cx.db, cx.instance, constant, result_ty);
@@ -394,7 +415,15 @@ fn canonicalize_expr<'db>(
         || matches!(cx.mode, ConstCanonicalizationMode::Runtime)
             && (matches!(expr, SExpr::Call { .. }) || !preserves_layout_index)
     {
-        match attempt_optional_const_fold(cx.db, cx.body, result_ty, expr, locals, synthetic()) {
+        match attempt_optional_const_fold(
+            cx.db,
+            cx.body,
+            result_ty,
+            expr,
+            locals,
+            synthetic(),
+            fold_budget,
+        ) {
             FoldAttempt::Folded(value) => {
                 let value = canonicalize_const_value(cx.db, value.value());
                 if let Some(value) =
@@ -408,7 +437,7 @@ fn canonicalize_expr<'db>(
             }
             FoldAttempt::NotFoldable(_) => {}
             FoldAttempt::InvariantFailure(failure) => {
-                panic!("optional CTFE fold invariant failed: {failure:?}")
+                panic!("optional CTFE fold violated invariant: {failure:?}")
             }
         }
     }
@@ -496,7 +525,10 @@ fn canonicalize_const_value<'db>(
     value: SemConstId<'db>,
 ) -> SemConstId<'db> {
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => value,
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Scalar { .. } => value,
         SemConstValue::Description(term) => {
             let evaluated = evaluate_type_level_const_ty(db, *term, Some(term.ty(db)));
             let Some(evaluated) = sem_const_from_ty(db, TyId::const_ty(db, evaluated)) else {

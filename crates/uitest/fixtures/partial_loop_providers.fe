@@ -1,0 +1,25 @@
+use core::iter::Collection
+trait Left {}
+trait Right {}
+impl Right for u32 {}
+struct C {}
+
+impl Collection for C {
+    uses E = (l: Left, r: Right)
+    type Cursor = u32
+    type Item = u32
+    const fn start(self) -> u32 uses E { 0 }
+    const fn has(self, _ c: u32) -> bool uses E { false }
+    const fn next(self, _ c: u32) -> u32 uses E { c }
+    const fn at(self, _ c: u32) -> ref u32 uses E { let x = 0
+        ref x }
+}
+
+const fn answer() -> u32 {
+    with (Right = 7 as u32) {
+        let c = C {}
+        for _ in c {}
+        0
+    }
+}
+static_assert(answer() == 0)

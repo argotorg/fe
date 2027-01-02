@@ -17,7 +17,7 @@ impl<'db> Use<'db> {
             let path = Partial::Absent;
             let alias = None;
             let top_mod = ctxt.top_mod();
-            let origin = HirOrigin::raw(&ast);
+            let origin = ctxt.origin_for(&ast);
             let use_ = Self::new(ctxt.db(), id, attributes, path, alias, vis, top_mod, origin);
             ctxt.leave_item_scope(use_);
             return vec![use_];
@@ -32,7 +32,7 @@ impl<'db> Use<'db> {
                 .alias()
                 .map(|alias| UseAlias::lower_ast_partial(ctxt, alias));
             let top_mod = ctxt.top_mod();
-            let origin = HirOrigin::raw(&ast);
+            let origin = ctxt.origin_for(&ast);
             let use_ = Self::new(ctxt.db(), id, attributes, path, alias, vis, top_mod, origin);
             ctxt.leave_item_scope(use_);
             return vec![use_];
@@ -87,6 +87,12 @@ impl<'db> UsePathId<'db> {
 
 impl<'db> UsePathSegment<'db> {
     fn lower_ast_partial(ctxt: &mut FileLowerCtxt<'db>, ast: ast::UsePathSegment) -> Partial<Self> {
+        if let Some(hole) = ast.name_hole() {
+            return super::item::lower_declared_name(ctxt, None, Some(hole))
+                .to_opt()
+                .map(Self::Ident)
+                .into();
+        }
         let db = ctxt.db();
 
         ast.kind()
@@ -108,7 +114,11 @@ impl<'db> UseAlias<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::UseAlias,
     ) -> Partial<Self> {
-        if let Some(ident) = ast.ident() {
+        if let Some(hole) = ast.name_hole() {
+            super::item::lower_declared_name(ctxt, None, Some(hole))
+                .to_opt()
+                .map(Self::Ident)
+        } else if let Some(ident) = ast.ident() {
             Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
         } else if ast.underscore().is_some() {
             Some(Self::Underscore)
@@ -128,7 +138,7 @@ fn decompose_tree<'db>(
     Option<Partial<UseAlias<'db>>>,
     UseDesugared,
 )> {
-    let use_desugared = UseDesugared::new(&ast);
+    let use_desugared = UseDesugared::new(&ast, ctxt.generated_origin);
     decompose_subtree(ctxt, use_tree, (vec![], use_desugared))
         .into_iter()
         .map(|(ast_segs, alias, desugared)| {

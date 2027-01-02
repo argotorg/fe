@@ -1,0 +1,22 @@
+// A projection of a local trait family is a local type for an inherent impl, as
+// the projection of a local struct is.
+trait LocalTrait {}
+trait P where Self: * -> Constraint {
+    type Out
+}
+struct LocalS {}
+trait PStar {
+    type Out
+}
+struct Boxed { x: u8 }
+impl P for trait LocalTrait {
+    type Out = Boxed
+}
+impl PStar for LocalS {
+    type Out = Boxed
+}
+type AliasFam = <trait LocalTrait as P>::Out
+type AliasStruct = <LocalS as PStar>::Out
+
+impl AliasFam {}
+impl AliasStruct {}

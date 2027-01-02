@@ -458,7 +458,7 @@ fn an_instance_proves_the_bounds_its_arguments_close() {
             match evidence.data(&db) {
                 Evidence::Impl { .. } if evidence.is_closed(&db) => "closed implementation",
                 Evidence::Impl { .. } => "implementation",
-                Evidence::Assumption(_) => "assumption",
+                Evidence::Assumption(_) | Evidence::AssocTyBound(_) => "assumption",
             }
         })
         .collect();
@@ -509,4 +509,211 @@ fn a_generic_instance_dispatches_through_the_bound_its_caller_proved() {
         )
         .expect("the bound answers the call");
     assert_eq!(method.body(), None);
+}
+
+#[test]
+fn depth_two_projection_evidence_captures_owner_and_closes_when_bound() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        Utf8PathBuf::from("depth_two_projection_evidence.fe"),
+        r#"
+trait Marker {
+    fn tag(self) -> u256
+}
+trait Mirror {
+    type Out: Marker
+}
+struct Wrap<T> {
+    inner: T,
+}
+trait Wrapped {
+    fn run(self) -> u256
+}
+impl<T: Marker> Wrapped for Wrap<T> {
+    fn run(self) -> u256 {
+        self.inner.tag()
+    }
+}
+
+fn call_wrapped<U: Wrapped>(_ w: U) -> u256 {
+    w.run()
+}
+
+fn twice<T: Mirror>(_ x: T::Out::Out) -> u256 where T::Out: Mirror {
+    call_wrapped(Wrap { inner: x })
+}
+
+struct Leaf {}
+impl Marker for Leaf {
+    fn tag(self) -> u256 {
+        9
+    }
+}
+
+struct Mid {}
+impl Marker for Mid {
+    fn tag(self) -> u256 {
+        1
+    }
+}
+impl Mirror for Mid {
+    type Out = Leaf
+}
+
+struct Root {}
+impl Mirror for Root {
+    type Out = Mid
+}
+
+fn call_concrete() -> u256 {
+    twice<Root>(Leaf {})
+}
+
+trait GenMarker<W> {
+    fn tag(self) -> u256
+}
+trait GenMirror<W> {
+    type Out: GenMarker<W>
+}
+trait GenOuter<W> {
+    type Inner: GenMirror<W>
+}
+trait GenTop<W> {
+    type Entry
+}
+
+fn call_depth_three<T: GenTop<W>, W>(_ x: T::Entry::Inner::Out) -> u256
+where
+    T::Entry: GenOuter<W>
+{
+    x.tag()
+}
+
+struct GenLeaf<W> {}
+impl<W> GenMarker<W> for GenLeaf<W> {
+    fn tag(self) -> u256 {
+        5
+    }
+}
+
+struct GenMid<W> {}
+impl<W> GenMirror<W> for GenMid<W> {
+    type Out = GenLeaf<W>
+}
+
+struct GenRoot<W> {}
+impl<W> GenOuter<W> for GenRoot<W> {
+    type Inner = GenMid<W>
+}
+
+struct GenEntry<W> {}
+impl<W> GenTop<W> for GenEntry<W> {
+    type Entry = GenRoot<W>
+}
+
+fn relay_open_depth_three<W>(_ x: GenLeaf<W>) -> u256 {
+    call_depth_three<GenEntry<W>, W>(x)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let twice_fn = func(&db, top_mod, "twice");
+    let twice_body = twice_fn.body(&db).expect("missing twice body");
+    let twice_typed = &check_func_body(&db, twice_fn).1;
+    let wrapped_call = twice_body
+        .exprs(&db)
+        .keys()
+        .find(|expr| matches!(expr.data(&db, twice_body), Partial::Present(Expr::Call(..))))
+        .expect("missing call_wrapped call");
+    let bound_list = twice_typed
+        .callable_expr(wrapped_call)
+        .and_then(Callable::bound_evidence)
+        .expect("call_wrapped must carry bound evidence for `U: Wrapped`");
+    let wrap_proof = bound_list
+        .entries(&db)
+        .iter()
+        .copied()
+        .flatten()
+        .next()
+        .expect("missing depth-two proof for `Wrap<T::Out::Out>: Wrapped`");
+    assert!(!wrap_proof.is_closed(&db));
+    let [cond_proof] = wrap_proof.conds(&db) else {
+        panic!("expected single `T: Marker` condition proof on `Wrap<T>: Wrapped`");
+    };
+    assert!(matches!(cond_proof.data(&db), Evidence::AssocTyBound(_)));
+
+    let concrete_fn = func(&db, top_mod, "call_concrete");
+    let concrete_sem = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(concrete_fn, None)),
+    );
+    let twice_callee = concrete_sem
+        .callees(&db)
+        .iter()
+        .find(|callee| callee.key.owner(&db) == BodyOwner::Func(twice_fn, None))
+        .expect("`call_concrete` calls `twice`");
+    assert!(
+        twice_callee
+            .key
+            .evidence(&db)
+            .entries(&db)
+            .iter()
+            .all(Option::is_none),
+        "closed concrete call leaves bound selection to instantiated_selection"
+    );
+
+    let depth_three_fn = func(&db, top_mod, "call_depth_three");
+    let depth_three_body = depth_three_fn
+        .body(&db)
+        .expect("missing call_depth_three body");
+    let depth_three_typed = &check_func_body(&db, depth_three_fn).1;
+    let tag_call = depth_three_body
+        .exprs(&db)
+        .keys()
+        .find(|expr| {
+            matches!(
+                expr.data(&db, depth_three_body),
+                Partial::Present(Expr::MethodCall(..))
+            )
+        })
+        .expect("missing tag method call");
+    let depth_three_ev = depth_three_typed
+        .callable_expr(tag_call)
+        .and_then(Callable::evidence)
+        .expect("tag call must carry nested AssocTyBound evidence");
+    let Evidence::AssocTyBound(inner_owner) = depth_three_ev.data(&db) else {
+        panic!("expected outer AssocTyBound evidence");
+    };
+    assert!(matches!(inner_owner.data(&db), Evidence::AssocTyBound(_)));
+
+    let relay_fn = func(&db, top_mod, "relay_open_depth_three");
+    let relay_sem = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(relay_fn, None)),
+    );
+    let depth_three_callee = relay_sem
+        .callees(&db)
+        .iter()
+        .find(|callee| callee.key.owner(&db) == BodyOwner::Func(depth_three_fn, None))
+        .expect("`relay_open_depth_three` calls `call_depth_three`");
+    assert!(
+        depth_three_ev
+            .bind(&db, depth_three_callee.key.evidence(&db))
+            .is_closed(&db),
+        "binding open AssocTyBound(AssocTyBound(Assumption)) against Impl caller evidence must close"
+    );
+    let relay_assumptions = check_func_body(&db, relay_fn).1.assumptions();
+    let method = depth_three_callee
+        .key
+        .typed_body(&db)
+        .callable_expr(tag_call)
+        .expect("missing instantiated tag callable")
+        .selected_method(
+            &db,
+            TraitSolveCx::new(&db, relay_fn.scope()).with_assumptions(relay_assumptions),
+        )
+        .expect("instantiated_selection must resolve concrete impl for nested AssocTyBound");
+    assert!(method.body().is_some());
 }

@@ -743,3 +743,329 @@ impl Tower {
         "augmented assignment receiver should lower through a synthesized mutable borrow:\n{body:#?}"
     );
 }
+
+#[test]
+fn manual_contract_root_attr_errors_report_attr_misuse() {
+    use fe_hir::analysis::analysis_pass::{AttrMisusePass, ModuleAnalysisPass};
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "manual_contract_root_attr_errors.fe".into(),
+        r#"#[contract_runtime(123)]
+fn invalid_form() {}
+
+#[contract_init(Dup)]
+#[contract_runtime(Dup)]
+fn duplicate() {}
+
+#[contract_runtime(Wrong)]
+fn wrong_target(_ x: u256) {}
+
+#[contract_runtime(NonUnit)]
+fn non_unit_return() -> u256 {
+    42
+}
+
+#[contract_runtime(UnitOk)]
+fn explicit_unit_return() -> () {}
+
+#[contract_init(Accidental)]
+struct Accidental {}
+
+#[unsafe(contract_runtime(Wrapped))]
+fn wrapped_unsafe() {}"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    for &func in top_mod.all_funcs(&db) {
+        let is_valid = func.is_manual_contract_root(&db);
+        let name = func.name(&db).to_opt().unwrap().data(&db);
+        assert_eq!(
+            is_valid,
+            name == "explicit_unit_return",
+            "unexpected root validity for `{name}`"
+        );
+    }
+
+    let diags: Vec<_> = AttrMisusePass {}
+        .run_on_module(&db, top_mod)
+        .into_iter()
+        .map(|d| d.to_complete(&db))
+        .collect();
+    let summary: Vec<_> = diags
+        .iter()
+        .map(|d| (d.error_code.to_string(), d.message.clone()))
+        .collect();
+    assert_eq!(diags.len(), 6, "unexpected diagnostics: {summary:#?}");
+    assert!(
+        summary
+            .iter()
+            .any(|(code, msg)| code.ends_with("-0002") && msg.contains("invalid_form")),
+        "missing invalid-form diagnostic: {summary:#?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|(code, msg)| code.ends_with("-0003") && msg.contains("duplicate")),
+        "missing duplicate diagnostic: {summary:#?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|(code, msg)| code.ends_with("-0001") && msg.contains("wrong_target")),
+        "missing wrong-target diagnostic: {summary:#?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|(code, msg)| code.ends_with("-0001") && msg.contains("non_unit_return")),
+        "missing non-unit return diagnostic: {summary:#?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|(code, msg)| code.ends_with("-0001") && msg.contains("Accidental")),
+        "missing struct wrong-target diagnostic: {summary:#?}"
+    );
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|(code, msg)| code.ends_with("-0002") && msg.contains("contract_runtime"))
+            .count(),
+        2,
+        "expected exactly one invalid-form diagnostic for invalid_form and one for wrapped_unsafe: {summary:#?}"
+    );
+}
+
+#[test]
+fn invalid_create_contract_targets_report_diagnostic_without_panic() {
+    use fe_hir::analysis::{
+        analysis_pass::ModuleAnalysisPass, semantic::access::SemanticAccessAnalysisPass,
+    };
+
+    let cases = [
+        (
+            "plain_fn",
+            r#"use std::evm::Evm
+fn plain() uses (evm: mut Evm) {
+    evm.return_unit()
+}
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    evm.create_contract(plain)
+}"#,
+        ),
+        (
+            "bad_attr_runtime",
+            r#"use std::evm::Evm
+#[contract_runtime(123)]
+fn bad_runtime() uses (evm: mut Evm) {
+    evm.return_unit()
+}
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    evm.create_contract(bad_runtime)
+}"#,
+        ),
+        (
+            "non_fn_value",
+            r#"use std::evm::Evm
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    evm.create_contract(42 as u256)
+}"#,
+        ),
+        (
+            "direct_intrinsic_plain_fn",
+            r#"use std::evm::intrinsic::code_region_len
+fn plain() {}
+#[contract_init(Example)]
+fn install() {
+    let _n = code_region_len(plain)
+}"#,
+        ),
+        (
+            "method_intrinsic_plain_fn",
+            r#"use std::evm::Evm
+fn plain() {}
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    let _n = evm.code_region_len(plain)
+}"#,
+        ),
+        (
+            "method_intrinsic_non_fn",
+            r#"use std::evm::Evm
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    let _n = evm.code_region_len(42 as u256)
+}"#,
+        ),
+        (
+            "method_intrinsic_non_unit_runtime",
+            r#"use std::evm::Evm
+#[contract_runtime(Example)]
+fn non_unit_runtime() -> u256 {
+    42
+}
+#[contract_init(Example)]
+fn install() uses (evm: mut Evm) {
+    let _n = evm.code_region_len(non_unit_runtime)
+}"#,
+        ),
+    ];
+
+    for (name, source) in cases {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(format!("invalid_create_{name}.fe").into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let diags: Vec<_> = SemanticAccessAnalysisPass
+            .run_on_module(&db, top_mod)
+            .into_iter()
+            .map(|d| d.to_complete(&db))
+            .collect();
+        let summary: Vec<_> = diags
+            .iter()
+            .map(|d| (d.error_code.to_string(), d.message.clone()))
+            .collect();
+        assert!(
+            diags.iter().any(|d| d.error_code.to_string() == "16-0010"),
+            "case `{name}` expected 16-0010, got: {summary:#?}"
+        );
+    }
+}
+
+#[test]
+fn unsafe_export_and_marker_attr_rules() {
+    use fe_hir::analysis::analysis_pass::{AttrMisusePass, ModuleAnalysisPass};
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "unsafe_export_and_marker_attr_rules.fe".into(),
+        r#"#[unsafe(export)]
+pub fn valid_export() -> u256 {
+    1
+}
+
+#[export]
+pub fn bare_export() -> u256 {
+    1
+}
+
+#[unsafe(cold)]
+fn unsafe_cold() {}"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    for &func in top_mod.all_funcs(&db) {
+        let name = func.name(&db).to_opt().unwrap().data(&db);
+        match name.as_str() {
+            "valid_export" => assert!(func.is_exported(&db), "valid_export should be exported"),
+            "bare_export" => assert!(!func.is_exported(&db), "bare_export must not be exported"),
+            "unsafe_cold" => assert!(!func.is_cold(&db), "unsafe_cold must not be marked cold"),
+            other => panic!("unexpected func `{other}`"),
+        }
+    }
+
+    let diags: Vec<_> = AttrMisusePass {}
+        .run_on_module(&db, top_mod)
+        .into_iter()
+        .map(|d| d.to_complete(&db))
+        .collect();
+    let summary: Vec<_> = diags
+        .iter()
+        .map(|d| (d.error_code.to_string(), d.message.clone()))
+        .collect();
+    assert!(
+        !summary.iter().any(|(_, msg)| msg.contains("valid_export")),
+        "valid_export should have zero AttrMisuse diagnostics: {summary:#?}"
+    );
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|(code, msg)| code.ends_with("-0002") && msg.contains("bare_export"))
+            .count(),
+        1,
+        "expected exactly one -0002 diagnostic for bare_export: {summary:#?}"
+    );
+}
+
+#[test]
+fn manual_contract_root_attrs_rejected_on_event_error_fields_and_recv_once() {
+    use fe_hir::analysis::analysis_pass::{AttrMisusePass, ModuleAnalysisPass};
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "manual_contract_root_attrs_members.fe".into(),
+        r#"#[event]
+struct Transfer {
+    #[contract_init(Example)]
+    amount: u256,
+    #[contract_runtime(Example)]
+    sender: u256,
+}
+
+#[error]
+struct Failed {
+    #[contract_init(Example)]
+    code: u256,
+    #[contract_runtime(Example)]
+    reason: u256,
+}
+
+msg M {
+    #[selector = sol("ping()")]
+    Ping,
+}
+
+contract C1 {
+    #[contract_init(Example)]
+    recv M {
+        Ping {} {}
+    }
+}
+
+contract C2 {
+    #[contract_runtime(Example)]
+    recv M {
+        Ping {} {}
+    }
+}"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags: Vec<_> = AttrMisusePass {}
+        .run_on_module(&db, top_mod)
+        .into_iter()
+        .map(|d| d.to_complete(&db))
+        .collect();
+    let summary: Vec<_> = diags
+        .iter()
+        .map(|d| (d.error_code.to_string(), d.message.clone()))
+        .collect();
+    assert_eq!(
+        diags.len(),
+        6,
+        "expected 4 field diagnostics + 2 recv diagnostics without duplicates: {summary:#?}"
+    );
+    assert!(
+        summary.iter().all(|(code, _)| code.ends_with("-0001")),
+        "expected only -0001 diagnostics (no duplicate -0004): {summary:#?}"
+    );
+    for expected in [
+        "event field `amount`",
+        "event field `sender`",
+        "error field `code`",
+        "error field `reason`",
+    ] {
+        assert!(
+            summary.iter().any(|(_, msg)| msg.contains(expected)),
+            "missing diagnostic for {expected}: {summary:#?}"
+        );
+    }
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|(_, msg)| msg.contains("recv block"))
+            .count(),
+        2,
+        "expected exactly 2 recv block diagnostics: {summary:#?}"
+    );
+}

@@ -1,0 +1,23 @@
+// Forming a family of `Foo` is refused with 3-0098 (never silently satisfying
+// `Unimplemented`), while the ordinary struct `FooS` still requires `Unimplemented`.
+trait HasTy {
+    type Ty
+}
+struct S {}
+impl HasTy for S {
+    type Ty = u8
+}
+trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+struct Fam<P: * -> Constraint> {}
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+
+type A = Fam<trait Foo<S, 1>>
+fn hijack() {
+    require<Fam<trait Foo<S, 1>>>()
+}
+
+struct FooS<T: HasTy<Ty = u8>, const N: T::Ty> {}
+fn ordinary_bad() {
+    require<FooS<S, 1>>()
+}

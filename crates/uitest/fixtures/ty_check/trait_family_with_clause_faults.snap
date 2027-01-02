@@ -1,0 +1,48 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_with_clause_faults.fe
+---
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_with_clause_faults.fe:11:40
+   │
+11 │     with (Fam<trait HasItem<Item = u8, Item = u16>> = Fam {}) {}
+   │                             ----       ^^^^ `Item` is bound again here
+   │                             │
+   │                             `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+  ┌─ trait_family_with_clause_faults.fe:8:29
+  │
+8 │     with (Fam<trait HasItem<NoSuch = u8>> = Fam {}) {}
+  │                             ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[8-0031]: type annotation is needed
+  ┌─ trait_family_with_clause_faults.fe:8:45
+  │
+8 │     with (Fam<trait HasItem<NoSuch = u8>> = Fam {}) {}
+  │                                             ^^^^^^
+  │                                             │
+  │                                             type annotation is needed
+  │                                             consider giving `: Fam<_>` here
+
+error[8-0031]: type annotation is needed
+   ┌─ trait_family_with_clause_faults.fe:11:55
+   │
+11 │     with (Fam<trait HasItem<Item = u8, Item = u16>> = Fam {}) {}
+   │                                                       ^^^^^^
+   │                                                       │
+   │                                                       type annotation is needed
+   │                                                       consider giving `: Fam<_>` here
+
+error[8-0076]: keyed effect binding `Fam<trait HasItem<NoSuch = u8> >` requires a provider compatible with `invalid(unknown binding NoSuch of HasItem)`, but `trait_family_with_clause_faults::Fam<_>` is given
+  ┌─ trait_family_with_clause_faults.fe:8:45
+  │
+8 │     with (Fam<trait HasItem<NoSuch = u8>> = Fam {}) {}
+  │                                             ^^^^^^ `trait_family_with_clause_faults::Fam<_>` is not compatible with keyed effect `Fam<trait HasItem<NoSuch = u8> >`
+
+error[8-0076]: keyed effect binding `Fam<trait HasItem<Item = u8, Item = u16> >` requires a provider compatible with `invalid(binding of Item written twice)`, but `trait_family_with_clause_faults::Fam<_>` is given
+   ┌─ trait_family_with_clause_faults.fe:11:55
+   │
+11 │     with (Fam<trait HasItem<Item = u8, Item = u16>> = Fam {}) {}
+   │                                                       ^^^^^^ `trait_family_with_clause_faults::Fam<_>` is not compatible with keyed effect `Fam<trait HasItem<Item = u8, Item = u16> >`

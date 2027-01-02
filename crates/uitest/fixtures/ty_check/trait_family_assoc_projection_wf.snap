@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_assoc_projection_wf.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_assoc_projection_wf.fe:23:12
+   │
+23 │ type Bad = App<<S as P>::Fam, N>
+   │            ^^^^^^^^^^^^^^^^^^^^^ `N` doesn't implement `B`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_assoc_projection_wf.fe:24:11
+   │
+24 │ fn f(_ x: Bad) {}
+   │           ^^^ `N` doesn't implement `B`

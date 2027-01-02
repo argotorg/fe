@@ -1,0 +1,46 @@
+// A requirement of a trait that holds a deferred constant, a loop, may read any
+// parameter and `Self`, so it is not checked for a family that lacks its
+// subject or an argument. Both families below are valid when they are applied.
+trait Bar {}
+struct Arr<const N: usize> {}
+impl Bar for Arr<5> {}
+trait K {
+    const V: usize
+}
+struct Five {}
+impl K for Five {
+    const V: usize = 5
+}
+
+trait TOpenLoop<const N: usize, const M: usize = 5>
+    where Arr<{
+        var x: usize = 0
+        var i: usize = 0
+        while i < M {
+            x = x + 1
+            i = i + 1
+        }
+        x
+    }>: Bar
+{}
+
+trait TSelfLoop: K
+    where Arr<{
+        var x: usize = 0
+        var i: usize = 0
+        while i < Self::V {
+            x = x + 1
+            i = i + 1
+        }
+        x
+    }>: Bar
+{}
+
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+type OpenLoop = Fam<trait TOpenLoop<1>>
+type SelfLoop = Fam<trait TSelfLoop>
+type OpenLoopApplied = App<trait TOpenLoop<1>, u8>
+type SelfLoopApplied = App<trait TSelfLoop, Five>

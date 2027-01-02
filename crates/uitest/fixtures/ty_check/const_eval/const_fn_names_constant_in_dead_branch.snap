@@ -1,0 +1,17 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/const_fn_names_constant_in_dead_branch.fe
+---
+error[8-0084]: index out of bounds
+   ┌─ const_fn_names_constant_in_dead_branch.fe:37:12
+   │
+37 │     values[UNTAKEN] + values[UNTAKEN_WITH_EFFECT]
+   │            ^^^^^^^ index `1` is out of bounds for array of length `1`
+
+error[8-0084]: index out of bounds
+   ┌─ const_fn_names_constant_in_dead_branch.fe:37:30
+   │
+37 │     values[UNTAKEN] + values[UNTAKEN_WITH_EFFECT]
+   │                              ^^^^^^^^^^^^^^^^^^^ index `1` is out of bounds for array of length `1`

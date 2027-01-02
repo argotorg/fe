@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/type_alias_ty_errors.fe
+---
+error[2-0002]: `Missing` is not found
+   ┌─ type_alias_ty_errors.fe:35:17
+   │
+35 │ type B = Ignore<Missing>
+   │                 ^^^^^^^ `Missing` is not found
+
+error[2-0006]: expected type item here
+   ┌─ type_alias_ty_errors.fe:34:10
+   │
+34 │ type A = some_fn
+   │          ^^^^^^^ expected type here, but found fn `some_fn`
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ type_alias_ty_errors.fe:36:10
+   │
+36 │ type C = <W<A15> as Grow>::Out
+   │          ^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ type_alias_ty_errors.fe:39:12
+   │
+39 │     let _: <W<A15> as Grow>::Out = true
+   │            ^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit

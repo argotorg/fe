@@ -25,7 +25,7 @@ use ingot::evm::intrinsic::{
 }
 use ingot::abi::Sol
 use ingot::abi::sol::{decode_input_at, decode_output}
-use super::calldata::CallData
+use super::calldata::{CallData, CodeArgs}
 use super::contract_field_slot
 use super::panic::{PANIC_OVERFLOW, Panic}
 use super::units::{Timestamp, Wei}
@@ -674,6 +674,36 @@ pub trait Call: EvmCapabilitySeal {
             ) != 0
         }
         finish_raw_call(success, mut ret)
+    }
+
+    /// Low-level `STATICCALL` opcode that writes into a fixed-size buffer.
+    ///
+    /// Unlike `raw_staticcall`, the output stays in a `FixedMemBuffer<N>`, so
+    /// the call needs no heap allocation. The EVM copies at most `N`
+    /// returndata bytes into `ret` and leaves the rest of `ret` unchanged.
+    /// Check `returndata_len()` on the outcome before reading `ret`: shorter
+    /// returndata leaves the old bytes in its tail.
+    fn raw_staticcall_fixed<const N: usize>(
+        self,
+        addr: Address,
+        gas: u256,
+        args: MemSpan,
+        ret: mut ptr::FixedMemBuffer<N>,
+    ) -> RawCallOutcome {
+        let success = unsafe {
+            ops::staticcall(
+                gas: gas,
+                addr: addr.inner,
+                args_offset: args.ptr(),
+                args_len: args.len() as u256,
+                ret_offset: ret.ptr(),
+                ret_len: N as u256,
+            ) != 0
+        }
+        RawCallOutcome {
+            success,
+            returndata_len: ops::returndatasize(),
+        }
     }
 
     /// Low-level `DELEGATECALL` opcode with explicit input and output buffers.
@@ -1344,7 +1374,7 @@ pub fn staticcall_decode<R>(addr: Address, gas: u256, args: MemSpan) -> R
 impl Call for Evm {}
 
 #[inline(always)]
-pub fn assert(_ b: own bool) {
+pub const fn assert(_ b: own bool) {
     assert!(b)
 }
 
@@ -1396,7 +1426,7 @@ pub fn revert_bytes(_ data: MemSpan) -> ! {
 }
 
 /// Revert without revert data, like Solidity's `revert()`.
-pub fn revert_empty() -> ! {
+pub const fn revert_empty() -> ! {
     ops::revert_empty()
 }
 
@@ -1404,29 +1434,18 @@ impl Super for Evm {}
 
 impl ContractHost for Evm {
     type Input = CallData
-    type InitInput = MemSpan
+    type InitInput = CodeArgs
 
     fn input(self) -> Self::Input {
         CallData::new()
     }
 
     fn init_input<F>(mut self, _ runtime: F) -> ref Self::InitInput {
-        let offset = self.code_region_offset(runtime)
-        let len = self.code_region_len(runtime)
-        let args_offset = offset + len
-        let code_size = self.codesize()
-        if code_size < args_offset {
+        let args_offset = self.code_region_offset(runtime) + self.code_region_len(runtime)
+        if self.codesize() < args_offset {
             self.abort()
         }
-        let args_len = code_size - args_offset
-        var args = MemBuffer::new(args_len.downcast_unchecked())
-        self.codecopy(
-            dest: mut args,
-            dest_offset: 0,
-            src_offset: args_offset,
-            len: args_len,
-        )
-        args.span()
+        CodeArgs { base: args_offset }
     }
 
     fn create_contract<F>(mut self, _ runtime: F) -> ! {

@@ -1,0 +1,11 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+assertion_line: 19
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/trait_family_projected_cycle_used.fe
+---
+error[6-0007]: associated type is defined by itself
+  ┌─ trait_family_projected_cycle_used.fe:9:10
+  │
+9 │     type Fam = trait Rel<App<<S as P>::Fam, u8>>
+  │          ^^^ `<S as P>::Fam` is given a type that contains it

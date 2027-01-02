@@ -1,0 +1,2 @@
+unsafe const fn raw_word() -> u256 { 7 }
+pub fn raw() -> u256 { unsafe { raw_word() } }

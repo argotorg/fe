@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "fe"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "fe-bench"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "camino",
  "criterion",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "fe-codegen"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "blake3",
  "dir-test",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "fe-common"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "camino",
  "fe-parser",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "fe-contract-harness"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "ethers-core",
  "fe-codegen",
@@ -2541,14 +2541,14 @@ dependencies = [
 
 [[package]]
 name = "fe-dataflow"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "cranelift-entity 0.136.1",
 ]
 
 [[package]]
 name = "fe-debug-export"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "blake3",
  "fe-common",
@@ -2560,12 +2560,13 @@ dependencies = [
 
 [[package]]
 name = "fe-driver"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "camino",
  "codespan-reporting",
  "fe-common",
  "fe-hir",
+ "fe-mir",
  "fe-resolver",
  "fe-test-utils",
  "glob",
@@ -2579,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fmt"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "dir-test",
  "fe-parser",
@@ -2589,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "fe-hir"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "ascii_tree",
  "bitflags 2.11.0",
@@ -2629,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "fe-language-server"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "act-locally",
  "anyhow",
@@ -2637,6 +2638,7 @@ dependencies = [
  "async-lsp",
  "async-std",
  "axum",
+ "blake3",
  "camino",
  "clap",
  "codespan-reporting",
@@ -2672,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "fe-mir"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "blake3",
  "cranelift-entity 0.136.1",
@@ -2691,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "fe-parser"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "derive_more 1.0.0",
  "dir-test",
@@ -2711,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "fe-resolver"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "camino",
  "dir-test",
@@ -2722,6 +2724,7 @@ dependencies = [
  "indexmap 2.14.2",
  "libc",
  "petgraph",
+ "rustix",
  "sha2",
  "smol_str 0.1.24",
  "tempfile",
@@ -2733,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "fe-semantic-indexing"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "camino",
  "dir-test",
@@ -2753,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "fe-solc-runner"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "fe-contract-harness",
  "indexmap 2.14.2",
@@ -2762,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "fe-test-utils"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "fe-common",
  "glob",
@@ -2777,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "fe-trace-facts"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "blake3",
  "fe-common",
@@ -2789,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "fe-trace-facts-macros"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2799,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "fe-uitest"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "dir-test",
  "fe-common",
@@ -2814,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "fe-web"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "insta",
  "js-sys",
@@ -7030,7 +7033,7 @@ dependencies = [
 [[package]]
 name = "sonatina-codegen"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "bit-set",
  "cranelift-entity 0.136.1",
@@ -7050,7 +7053,7 @@ dependencies = [
 [[package]]
 name = "sonatina-cranelift"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "cranelift-codegen 0.135.2",
  "cranelift-entity 0.136.1",
@@ -7069,7 +7072,7 @@ dependencies = [
 [[package]]
 name = "sonatina-ir"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "bit-set",
  "bitflags 2.11.0",
@@ -7094,7 +7097,7 @@ dependencies = [
 [[package]]
 name = "sonatina-macros"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7104,7 +7107,7 @@ dependencies = [
 [[package]]
 name = "sonatina-parser"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "annotate-snippets",
  "bimap",
@@ -7125,7 +7128,7 @@ dependencies = [
 [[package]]
 name = "sonatina-sp1"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "object",
  "tempfile",
@@ -7135,7 +7138,7 @@ dependencies = [
 [[package]]
 name = "sonatina-triple"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -7143,7 +7146,7 @@ dependencies = [
 [[package]]
 name = "sonatina-verifier"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "cranelift-entity 0.136.1",
  "rpds",
@@ -7159,7 +7162,7 @@ dependencies = [
 [[package]]
 name = "sonatina-wasm"
 version = "0.1.0"
-source = "git+https://github.com/fe-lang/sonatina?rev=4a3095a1885728fdeaeab3ce4d8058f452581203#4a3095a1885728fdeaeab3ce4d8058f452581203"
+source = "git+https://github.com/fe-lang/sonatina?rev=0c98bcf7fe9b89fab42d67cec1191974267fbff9#0c98bcf7fe9b89fab42d67cec1191974267fbff9"
 dependencies = [
  "rustc-hash 2.1.1",
  "sonatina-codegen",
@@ -7797,9 +7800,10 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-fe"
-version = "26.6.0"
+version = "26.7.0"
 dependencies = [
  "cc",
+ "streaming-iterator",
  "tree-sitter",
  "tree-sitter-language",
 ]

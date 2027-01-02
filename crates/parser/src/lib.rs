@@ -68,6 +68,7 @@ impl ParseError {
                     format!("missing type bound for {}", kind.describe())
                 }
                 ExpectedKind::Syntax(kind) => format!("expected {}", kind.describe()),
+                ExpectedKind::KindBound => self.label(),
                 ExpectedKind::Unspecified => self.label(),
             },
             ParseError::Unexpected(m, _) => m.clone(),
@@ -77,6 +78,9 @@ impl ParseError {
 
     pub fn label(&self) -> String {
         match self {
+            ParseError::Expected(_, ExpectedKind::KindBound, _) => {
+                "expected `*`, `Constraint` or `(`".to_string()
+            }
             ParseError::Expected(tokens, _, _) => {
                 if tokens.len() == 1 {
                     return format!("expected {}", tokens[0].describe());
@@ -119,6 +123,8 @@ pub enum ExpectedKind {
         element: SyntaxKind,
     },
     Syntax(SyntaxKind),
+    /// A kind: `*`, `Constraint` or a parenthesized kind.
+    KindBound,
     Unspecified,
     // TODO:
     //  - newline after attribute in attrlistscope

@@ -6,26 +6,31 @@ mod native_panic;
 mod tests;
 
 pub(crate) use host_state::HostState;
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+pub(super) use host_state::finalize_panic_state_accessors;
 use memory_reference::{MemoryReference, ReferentLayout};
 pub(super) use native_panic::NativePanics;
 use native_panic::{COMPILER_SYMBOL_PREFIX, NativePanic};
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::Arc;
 
 use common::InputDb;
+use common::diagnostics::SpanKind;
 use common::ingot::IngotKind;
 use common::origin::OriginExportKey;
 use common::{compilation::Target, layout::StorageLane};
 use driver::DriverDataBase;
 use hir::{
     analysis::{
-        semantic::FieldIndex,
+        semantic::{FieldIndex, SemOrigin},
         ty::{AddressSpace, ty_check::BodyOwner},
     },
     hir_def::{ArithBinOp, BinOp, CompBinOp, Func, LogicalBinOp, UnOp},
     projection::IndexSource,
+    span::lazy_spans::{LazyExprSpan, LazySpan, LazyStmtSpan},
 };
 use mir::runtime::{
     RefKind,
@@ -34,17 +39,17 @@ use mir::runtime::{
 };
 use mir::{
     ArrayLayout, BorrowAccess, ConstNode, ConstRegionId, ConstScalar, FieldPlacement,
-    IntrinsicArithBinOp, Layout, LayoutId, NativeRuntimeFunc, RBlock, RBlockId, RExpr, RLocalId,
-    RStmt, RTerminator, ResolvedPlaceElem, ResolvedPlaceRootKind, RuntimeBody, RuntimeBuiltin,
-    RuntimeClass, RuntimeFunction, RuntimeInlineHint, RuntimeInstance, RuntimeLinkage,
-    RuntimeLocalRoot, RuntimeMemoryLayout, RuntimePackage, RuntimePlace, RuntimeSyntheticSpec,
-    SaturatingBinOp, ScalarClass, ScalarRepr, StructLayout, VariantId, WasmParamShape,
-    WasmResultShape, instance::RuntimeInstanceSource, resolve_runtime_place,
+    IntrinsicArithBinOp, Layout, LayoutId, NativeRuntimeFunc, OverflowBinOp, RBlock, RBlockId,
+    RExpr, RLocalId, RStmt, RTerminator, ResolvedPlaceElem, ResolvedPlaceRootKind, RuntimeBody,
+    RuntimeBuiltin, RuntimeClass, RuntimeFunction, RuntimeInlineHint, RuntimeInstance,
+    RuntimeLinkage, RuntimeLocalRoot, RuntimeMemoryLayout, RuntimePackage, RuntimePlace,
+    RuntimeSyntheticSpec, ScalarClass, ScalarRepr, StructLayout, TrapKind, VariantId,
+    WasmParamShape, WasmResultShape, instance::RuntimeInstanceSource, resolve_runtime_place,
     runtime_param_accesses, scalar_raw_memory_size_bytes,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::{SmallVec, smallvec};
-use sonatina_codegen::cfg_edit::{CfgEditor, CleanupMode};
+use sonatina_codegen::cfg_edit::CfgEditor;
 use sonatina_ir::{
     BlockId, GlobalVariableData, GlobalVariableRef, HasInst, I256, Immediate, InstExt, InstId,
     InstSetBase, Linkage, Module, Signature, Type, Value, ValueId,
@@ -56,9 +61,9 @@ use sonatina_ir::{
         cmp::{Eq, Gt, IsZero, Lt, Ne, Slt},
         control_flow::{Br, BrTable, Call, Jump, Phi, PhiArgs, Return, Unreachable},
         data::{
-            Alloca, BlackBox, ConstIndex, ConstLoad, ConstProj, ConstRef, EnumAssertVariant,
-            EnumAssertVariantRef, EnumExtract, EnumGetTag, EnumIsVariant, EnumMake, EnumProj,
-            EnumSetTag, EnumTag, EnumWriteVariant, ExtractValue, Gep, InsertValue, Memcopy,
+            AggMake, Alloca, BlackBox, ConstIndex, ConstLoad, ConstProj, ConstRef,
+            EnumAssertVariant, EnumAssertVariantRef, EnumExtract, EnumGetTag, EnumIsVariant,
+            EnumMake, EnumProj, EnumSetTag, EnumTag, EnumWriteVariant, ExtractValue, Gep, Memcopy,
             Memzero, Mload, Mstore, ObjAlloc, ObjFromPtr, ObjIndex, ObjLoad, ObjMaterializeStack,
             ObjProj, ObjStore, Sha256Compress, SymAddr, SymSize, SymbolRef,
         },
@@ -70,10 +75,11 @@ use sonatina_ir::{
             EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExp, EvmExtCodeCopy,
             EvmExtCodeHash, EvmExtCodeSize, EvmGas, EvmGasLimit, EvmGasPrice, EvmInvalid,
             EvmKeccak256, EvmKeccak256Words, EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4,
-            EvmMalloc, EvmMcopy, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber, EvmOrigin,
-            EvmPrevRandao, EvmReturn, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmSdiv,
-            EvmSelfBalance, EvmSelfDestruct, EvmSignExtend, EvmSload, EvmSmod, EvmSstore,
-            EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmUdiv, EvmUmod,
+            EvmMalloc, EvmMcopy, EvmMloadBytes, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber,
+            EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
+            EvmReturnDataSize, EvmRevert, EvmSdiv, EvmSelfBalance, EvmSelfDestruct, EvmSignExtend,
+            EvmSload, EvmSmod, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload,
+            EvmTstore, EvmUdiv, EvmUmod,
         },
         logic::{And, Bswap, Clz, Ctz, Not, Or, Xor},
     },
@@ -85,7 +91,9 @@ use sonatina_ir::{
 use sonatina_triple::Architecture;
 
 use super::LowerError;
-use crate::function_symbols::{FunctionSymbolInput, assign_function_symbols};
+use crate::function_symbols::{
+    FunctionSymbolInput, assign_function_symbols, sanitize_ident_segment,
+};
 
 // Sonatina's EVM calling convention can carry at most 16 arguments.
 const MAX_DIRECT_CALL_ARGS: usize = 16;
@@ -111,13 +119,9 @@ define_lowering_inst_set!(
     Add,
     Mul,
     Sar,
-    Sdiv,
     Shl,
     Shr,
-    Smod,
     Sub,
-    Udiv,
-    Umod,
     Bitcast,
     IntToPtr,
     PtrToInt,
@@ -137,6 +141,7 @@ define_lowering_inst_set!(
     Phi,
     Return,
     Unreachable,
+    AggMake,
     Alloca,
     ConstIndex,
     ConstLoad,
@@ -154,7 +159,6 @@ define_lowering_inst_set!(
     EnumWriteVariant,
     ExtractValue,
     Gep,
-    InsertValue,
     Memcopy,
     Memzero,
     Mload,
@@ -182,6 +186,24 @@ define_lowering_inst_set!(
 /// small, and smaller when the words are mostly zeros.
 const MIN_CODE_COPY_BYTES: usize = 96;
 
+/// Fe's EVM fixed memory region is `[0x00, 0x40)`: the `[0x00, 0x20)`
+/// `init_abi -> init_root` immutable-pointer handoff and `[0x00, 0x24)` panic
+/// revert payloads, strictly below Sonatina's backend-owned `0x40..0x60` and
+/// `0x80..0xa0` slots.
+const FE_EVM_FIXED_MEMORY_LIMIT: u32 = 0x40;
+
+/// The module context Fe lowers into. An EVM module declares Fe's fixed memory
+/// region, which the verifier checks constant addresses against and the
+/// backend keeps its static arena above (Sonatina `docs/memory.md`, E2).
+pub(super) fn fe_module_ctx(isa: &impl Isa) -> ModuleCtx {
+    let ctx = ModuleCtx::new(isa);
+    if ctx.triple.architecture == Architecture::Evm {
+        ctx.with_evm_fixed_memory_limit(FE_EVM_FIXED_MEMORY_LIMIT)
+    } else {
+        ctx
+    }
+}
+
 pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
@@ -200,13 +222,17 @@ pub(super) fn compile_runtime_package_sonatina(
 /// resolve to that data. The embedded object's functions are not part of this
 /// module, so module-wide optimizations over the embedding object cannot change
 /// the code that gets embedded.
+///
+/// With `origins`, each instruction records the runtime MIR statement it
+/// lowers, for trace views.
 pub(super) fn compile_runtime_package_sonatina_with_external_code(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
     external_code: &[((String, mir::RuntimeSectionName), Vec<u8>)],
+    origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa();
-    let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
+    let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -215,6 +241,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
         &[],
         &[],
         NativePanics::Trap,
+        origins,
     )?;
     lowerer.declare_functions()?;
     lowerer.lower_const_regions()?;
@@ -258,6 +285,7 @@ where
         panics,
         &[],
     )
+    .map(|(module, functions, _)| (module, functions))
 }
 
 /// An exported function whose parameters or result are not all scalars. The
@@ -271,8 +299,16 @@ pub(super) struct WasmAdapter<'db> {
     pub(super) result: WasmResultShape,
 }
 
+pub(super) type WasmImportOverrides = BTreeMap<String, (String, String)>;
+type LoweredModule<'db> = (
+    Module,
+    FxHashMap<RuntimeInstance<'db>, FuncRef>,
+    WasmImportOverrides,
+);
+
 /// Lowers the package, and adds the wrapper of each adapter. `exports` are the
 /// exports of the boundary's own signature, public under their names.
+/// Also returns the per-symbol WebAssembly `(module, name)` import overrides.
 #[cfg(feature = "wasm")]
 pub(super) fn compile_wasm_package_sonatina<'db, I>(
     db: &'db DriverDataBase,
@@ -280,12 +316,12 @@ pub(super) fn compile_wasm_package_sonatina<'db, I>(
     isa: &I,
     exports: &[(RuntimeInstance<'db>, &str)],
     adapters: &[WasmAdapter<'db>],
-) -> Result<Module, LowerError>
+) -> Result<(Module, WasmImportOverrides), LowerError>
 where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let (module, functions) = compile_package_with_adapters(
+    let (module, functions, import_overrides) = compile_package_with_adapters(
         db,
         package,
         isa,
@@ -301,7 +337,22 @@ where
             .ok_or_else(|| LowerError::Internal("wasm export was not lowered".into()))?;
         module.ctx.update_func_linkage(func, Linkage::Public);
     }
-    Ok(module)
+    Ok((module, import_overrides))
+}
+
+#[cfg(feature = "wasm")]
+pub(super) fn compile_wasm_runtime_package_sonatina_for_isa<'db, I>(
+    db: &'db DriverDataBase,
+    package: &RuntimePackage<'db>,
+    isa: &I,
+    fixed_symbols: &[(RuntimeInstance<'db>, &str)],
+    panics: NativePanics,
+) -> Result<LoweredModule<'db>, LowerError>
+where
+    I: Isa,
+    I::InstSet: LoweringInstSet,
+{
+    compile_package_with_adapters(db, package, isa, false, fixed_symbols, panics, &[])
 }
 
 fn compile_package_with_adapters<'db, I>(
@@ -312,12 +363,12 @@ fn compile_package_with_adapters<'db, I>(
     fixed_symbols: &[(RuntimeInstance<'db>, &str)],
     panics: NativePanics,
     adapters: &[WasmAdapter<'db>],
-) -> Result<(Module, FxHashMap<RuntimeInstance<'db>, FuncRef>), LowerError>
+) -> Result<LoweredModule<'db>, LowerError>
 where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let builder = ModuleBuilder::new(ModuleCtx::new(isa));
+    let builder = ModuleBuilder::new(fe_module_ctx(isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -326,6 +377,7 @@ where
         fixed_symbols,
         adapters,
         panics,
+        false,
     )?;
     lowerer.declare_functions()?;
     lowerer.lower_const_regions()?;
@@ -344,6 +396,8 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     package: &'a RuntimePackage<'db>,
     func_map: FxHashMap<mir::RuntimeInstance<'db>, FuncRef>,
     func_symbols: FxHashMap<mir::RuntimeInstance<'db>, String>,
+    wasm_import_overrides: WasmImportOverrides,
+    host_state_accessors: FxHashMap<mir::RuntimeInstance<'db>, HostState>,
     argument_packs: FxHashMap<mir::RuntimeInstance<'db>, Type>,
     section_membership: FxHashMap<mir::RuntimeInstance<'db>, Vec<mir::RuntimeSectionRef>>,
     type_cache: FxHashMap<LayoutId<'db>, Type>,
@@ -353,12 +407,18 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     external_code: FxHashMap<(String, mir::RuntimeSectionName), GlobalVariableRef>,
     /// The constant byte strings code copies, one global each.
     const_bytes: FxHashMap<Box<[u8]>, GlobalVariableRef>,
+    /// Cached line-start offsets for panic source location formatting.
+    file_line_starts: FxHashMap<common::file::File, Vec<u32>>,
     /// Exports that a wrapper stands in for: private, under their own symbol.
     adapted: FxHashSet<mir::RuntimeInstance<'db>>,
     panics: NativePanics,
+    /// Whether each instruction records the runtime MIR statement it lowers
+    /// (its frontend origin). Only trace views read them.
+    origins: bool,
 }
 
 impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         db: &'db DriverDataBase,
         builder: ModuleBuilder,
@@ -367,6 +427,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         fixed_symbols: &[(RuntimeInstance<'db>, &str)],
         adapters: &[WasmAdapter<'db>],
         panics: NativePanics,
+        origins: bool,
     ) -> Result<Self, LowerError> {
         // HIR and MIR lay memory out with the compilation target's `usize`,
         // so the backend's addresses must be as wide.
@@ -409,18 +470,32 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                 )));
             }
         }
-        let mut func_symbols = assign_sonatina_function_symbols(db, package, fixed_symbols);
-        // Sonatina merges functions declared under one name, so on WebAssembly
-        // an import of an export's name would replace it.
-        for (instance, symbol) in exported() {
-            if wasm
-                && func_symbols
-                    .iter()
-                    .any(|(other, other_symbol)| *other != instance && other_symbol == symbol)
-            {
-                return Err(LowerError::Unsupported(format!(
-                    "cannot export `{symbol}`: the module imports an `extern` function of that name"
-                )));
+        let (mut func_symbols, wasm_import_overrides) =
+            assign_sonatina_function_symbols(db, package, fixed_symbols, adapters, wasm);
+        // On WebAssembly, reject exporting any name that matches an `"env"`
+        // host import, regardless of whether the import was written bare or
+        // with `#[import(...)]`. Non-`"env"` namespaces coexist with exports.
+        if wasm {
+            let env_host_imports: FxHashSet<String> = package
+                .functions(db)
+                .iter()
+                .copied()
+                .filter(|function| function.linkage(db) == RuntimeLinkage::External)
+                .filter_map(|function| {
+                    let target = extern_import_target(db, function)?;
+                    if is_wasm_builtin_runtime_routine(db, function, &target) {
+                        return None;
+                    }
+                    let module = target.explicit_module.as_deref().unwrap_or("env");
+                    (module == "env").then_some(target.effective_name)
+                })
+                .collect();
+            for (_, symbol) in exported() {
+                if env_host_imports.contains(symbol) {
+                    return Err(LowerError::Unsupported(format!(
+                        "cannot export `{symbol}`: the module imports an `extern` function of that name"
+                    )));
+                }
             }
         }
         // An adapted export moves to a symbol of its own, so that the wrapper
@@ -436,6 +511,8 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             func_map: FxHashMap::default(),
             argument_packs: FxHashMap::default(),
             func_symbols,
+            wasm_import_overrides,
+            host_state_accessors: FxHashMap::default(),
             section_membership: compute_section_membership(db, package),
             type_cache: FxHashMap::default(),
             layout_names: FxHashMap::default(),
@@ -443,8 +520,10 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             const_names: FxHashMap::default(),
             external_code: FxHashMap::default(),
             const_bytes: FxHashMap::default(),
+            file_line_starts: FxHashMap::default(),
             adapted: adapters.iter().map(|adapter| adapter.instance).collect(),
             panics,
+            origins,
         })
     }
 
@@ -517,12 +596,8 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                     // A `HostText` is a struct of the address and the length, held
                     // in an object when the function takes it by reference.
                     let value_ty = pointee.unwrap_or(ty);
-                    let mut text = fb.make_undef_value(value_ty);
-                    for field in 0..2u64 {
-                        let part = next()?;
-                        let index = fb.make_imm_value(I256::from(field));
-                        text = fb.insert_inst(InsertValue::new(is, text, index, part), value_ty);
-                    }
+                    let parts = smallvec![next()?, next()?];
+                    let text = fb.insert_inst(AggMake::new(is, value_ty, parts), value_ty);
                     if pointee.is_some() {
                         let object = fb.insert_inst(ObjAlloc::new(is, value_ty), ty);
                         fb.insert_inst_no_result(ObjStore::new(is, object, text));
@@ -565,8 +640,12 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         Ok(())
     }
 
-    fn finish(self) -> (Module, FxHashMap<RuntimeInstance<'db>, FuncRef>) {
-        (self.builder.build(), self.func_map)
+    fn finish(self) -> LoweredModule<'db> {
+        (
+            self.builder.build(),
+            self.func_map,
+            self.wasm_import_overrides,
+        )
     }
 
     fn inst_set(&self) -> &'static I {
@@ -653,6 +732,14 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             .unwrap_or(&[])
     }
 
+    fn format_symbol_for_diagnostic(&self, symbol: &str) -> String {
+        if let Some((module, name)) = self.wasm_import_overrides.get(symbol) {
+            format!("({module:?}, {name:?})")
+        } else {
+            format!("`{symbol}`")
+        }
+    }
+
     fn declare_functions(&mut self) -> Result<(), LowerError> {
         let db = self.db;
         // A symbol has one function, so an `extern` declaration of an exported
@@ -674,8 +761,9 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                 self.builder.declare_function(signature).map_err(|err| {
                     match declared.get(&symbol).filter(|_| external) {
                         Some(&(first, first_external)) => LowerError::Unsupported(format!(
-                            "conflicting {}declarations of `{symbol}`: {} and {}",
+                            "conflicting {}declarations of {}: {} and {}",
                             if first_external { "`extern` " } else { "" },
+                            self.format_symbol_for_diagnostic(&symbol),
                             describe_extern(db, first),
                             describe_extern(db, function),
                         )),
@@ -693,36 +781,81 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         let instance = function.instance(self.db);
         let (mut args, ret) = self.signature_tys(instance)?;
         let symbol = self.function_symbol(instance);
-        // The compiler defines the host state accessors that `std::env`
-        // declares, privately to the module. Only core declares its other
-        // symbols.
-        let host_state = HostState::from_accessor(&symbol).filter(|_| self.is_native_target());
+        let import_target = (function.linkage(self.db) == RuntimeLinkage::External)
+            .then(|| extern_import_target(self.db, function))
+            .flatten();
+        if !self.is_wasm_target()
+            && let Some(target) = &import_target
+            && let Some(module) = &target.explicit_module
+        {
+            return Err(LowerError::Unsupported(format!(
+                "extern function {} specifies `#[import(module = {module:?})]`, which is only supported on WebAssembly",
+                describe_extern(self.db, function),
+            )));
+        }
+        let effective_module = import_target
+            .as_ref()
+            .and_then(|target| target.explicit_module.as_deref())
+            .unwrap_or("env");
+        let effective_name = import_target
+            .as_ref()
+            .map_or(symbol.as_str(), |target| target.effective_name.as_str());
+        let is_bare_import = import_target.as_ref().is_none_or(|target| target.is_bare);
+        // The compiler defines the host state accessors that `std::env` and
+        // `std::process` declare privately up front. Only bare declarations
+        // matching the expected Fe signature (checked before native pointer
+        // lowering erases pointer depth) are recognized; aliases via
+        // `#[import(name = "...")]` or wrong signatures are rejected as
+        // reserved `__fe_` symbols.
+        let host_state = (function.linkage(self.db) == RuntimeLinkage::External
+            && self.is_native_target()
+            && !self.is_wasm_target()
+            && is_bare_import)
+            .then(|| HostState::from_accessor(effective_name))
+            .flatten()
+            .filter(|state| {
+                semantic_func(self.db, function)
+                    .is_some_and(|func| state.matches_fe_signature(self.db, func))
+            });
+        if let Some(state) = host_state {
+            self.host_state_accessors.insert(instance, state);
+        }
+        let check_reserved = !self.is_wasm_target() || effective_module == "env";
         if function.linkage(self.db) == RuntimeLinkage::External
-            && symbol.starts_with(COMPILER_SYMBOL_PREFIX)
+            && check_reserved
+            && effective_name.starts_with(COMPILER_SYMBOL_PREFIX)
             && host_state.is_none()
             && semantic_func(self.db, function).is_none_or(|func| {
                 func.top_mod(self.db).ingot(self.db).kind(self.db) != IngotKind::Core
             })
         {
             return Err(LowerError::Unsupported(format!(
-                "extern symbol `{symbol}` is reserved: symbols starting with `{COMPILER_SYMBOL_PREFIX}` are the compiler's"
+                "extern symbol `{effective_name}` is reserved: symbols starting with `{COMPILER_SYMBOL_PREFIX}` are the compiler's"
             )));
         }
         if function.linkage(self.db) == RuntimeLinkage::External {
-            if self.is_wasm_target() && !WASM_RUNTIME_ROUTINES.contains(&symbol.as_str()) {
+            let is_wasm_runtime_routine = import_target
+                .as_ref()
+                .is_some_and(|target| is_wasm_builtin_runtime_routine(self.db, function, target));
+            if self.is_wasm_target() && !is_wasm_runtime_routine {
                 // The host sees `bool` and narrow integers as an `i32` holding
                 // the zero-extended value. The package builder has already
                 // named any other type.
-                // The compiler's own imports also pass addresses, as an `i32`.
-                let address = |ty: &Type| {
-                    symbol.starts_with(COMPILER_SYMBOL_PREFIX) && ty.is_pointer(&self.builder.ctx)
-                };
+                // Only the compiler's own `"env"` imports also pass addresses, as an `i32`.
+                let is_compiler_env_import = effective_module == "env"
+                    && effective_name.starts_with(COMPILER_SYMBOL_PREFIX)
+                    && semantic_func(self.db, function).is_none_or(|func| {
+                        func.top_mod(self.db).ingot(self.db).kind(self.db) == IngotKind::Core
+                    });
+                let address =
+                    |ty: &Type| is_compiler_env_import && ty.is_pointer(&self.builder.ctx);
                 if args.iter().chain(ret.iter()).any(|ty| {
                     !matches!(ty, Type::I1 | Type::I8 | Type::I16 | Type::I32 | Type::I64)
                         && !address(ty)
                 }) {
                     return Err(LowerError::Unsupported(format!(
-                        "extern function `{symbol}` requires bool and integer ABI values of at most 64 bits on WebAssembly"
+                        "extern function {} requires bool and integer ABI values of at most 64 bits on WebAssembly",
+                        self.format_symbol_for_diagnostic(&symbol),
                     )));
                 }
             } else if !self.is_native_target()
@@ -732,7 +865,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                     .any(|ty| !is_c_abi_value(ty, &self.builder.ctx))
             {
                 return Err(LowerError::Unsupported(format!(
-                    "extern function `{symbol}` requires a native target and i32/i64 or raw-pointer ABI values"
+                    "extern function `{effective_name}` requires a native target and i32/i64 or raw-pointer ABI values"
                 )));
             }
         }
@@ -921,6 +1054,74 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         gv
     }
 
+    fn line_col_for_byte(&mut self, file: common::file::File, byte: u32) -> (u32, u32) {
+        let text = file.text(self.db);
+        let starts = self.file_line_starts.entry(file).or_insert_with(|| {
+            std::iter::once(0)
+                .chain(
+                    text.char_indices()
+                        .filter(|(_, ch)| *ch == '\n')
+                        .map(|(idx, _)| idx as u32 + 1),
+                )
+                .collect()
+        });
+        let line_index = starts
+            .partition_point(|start| *start <= byte)
+            .saturating_sub(1);
+        let line_start = starts.get(line_index).copied().unwrap_or(0);
+        let column = text
+            .get(line_start as usize..byte as usize)
+            .map_or(0, |prefix| prefix.chars().count()) as u32
+            + 1;
+        (line_index as u32 + 1, column)
+    }
+
+    fn panic_file_display(&self, file: common::file::File) -> String {
+        let rel = file.path(self.db);
+        if let Some(ingot) = file.containing_ingot(self.db) {
+            match ingot.kind(self.db) {
+                IngotKind::Core => {
+                    return rel
+                        .as_ref()
+                        .map_or_else(|| "core".to_string(), |rel| format!("core/{rel}"));
+                }
+                IngotKind::Std => {
+                    return rel
+                        .as_ref()
+                        .map_or_else(|| "std".to_string(), |rel| format!("std/{rel}"));
+                }
+                IngotKind::StandAlone | IngotKind::Local | IngotKind::External => {
+                    if ingot.standalone_file(self.db).is_some() {
+                        if let Some(rel) = rel {
+                            return rel.to_string();
+                        }
+                    } else if let Some(rel) = rel {
+                        if let Some(name) = ingot
+                            .config(self.db)
+                            .as_ref()
+                            .and_then(|config| config.metadata.name.as_ref())
+                        {
+                            return format!("{name}/{rel}");
+                        }
+                        return rel.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(rel) = rel {
+            return rel.to_string();
+        }
+        file.url(self.db)
+            .map(|url| {
+                url.path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| url.to_string())
+            })
+            .unwrap_or_else(|| "<unknown>".to_string())
+    }
+
     fn declare_bytes_global(&mut self, name: String, bytes: &[u8]) -> GlobalVariableRef {
         let ty = self.builder.declare_array_type(Type::I8, bytes.len());
         let init = sonatina_ir::global_variable::GvInitializer::make_array(
@@ -958,9 +1159,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         for &function in self.package.functions(self.db) {
             if function.linkage(self.db) == RuntimeLinkage::External {
                 let instance = function.instance(self.db);
-                if self.is_native_target()
-                    && let Some(state) = HostState::from_accessor(&self.function_symbol(instance))
-                {
+                if let Some(&state) = self.host_state_accessors.get(&instance) {
                     let func = self.func_ref(instance)?;
                     self.define_host_state_accessor(func, state)?;
                 }
@@ -1046,6 +1245,11 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
                 self.builder.declare_array_type(elem, data.len as usize)
             }
             Layout::Enum(data) => {
+                if data.variants.is_empty() {
+                    return Err(LowerError::Internal(
+                        "cannot lower empty enum layout to Sonatina".to_string(),
+                    ));
+                }
                 let variants = data
                     .variants
                     .iter()
@@ -1245,12 +1449,126 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
     }
 }
 
+struct ExternImportTarget {
+    explicit_module: Option<String>,
+    effective_name: String,
+    is_bare: bool,
+}
+
+fn extern_import_target<'db>(
+    db: &'db DriverDataBase,
+    function: RuntimeFunction<'db>,
+) -> Option<ExternImportTarget> {
+    let func = semantic_func(db, function)?;
+    if !func.is_extern(db) {
+        return None;
+    }
+    let fe_name = func.name(db).to_opt()?.data(db).to_string();
+    let imp = func.extern_import(db);
+    let explicit_module = imp.and_then(|i| i.module).map(|s| s.data(db).to_string());
+    let explicit_name = imp.and_then(|i| i.name).map(|s| s.data(db).to_string());
+    let is_bare = explicit_module.is_none() && explicit_name.is_none();
+    let effective_name = explicit_name.unwrap_or(fe_name);
+    Some(ExternImportTarget {
+        explicit_module,
+        effective_name,
+        is_bare,
+    })
+}
+
+fn is_wasm_builtin_runtime_routine<'db>(
+    db: &'db DriverDataBase,
+    function: RuntimeFunction<'db>,
+    target: &ExternImportTarget,
+) -> bool {
+    target.is_bare
+        && WASM_RUNTIME_ROUTINES.contains(&target.effective_name.as_str())
+        && semantic_func(db, function)
+            .is_some_and(|func| func.top_mod(db).ingot(db).kind(db) == IngotKind::Core)
+}
+
 fn assign_sonatina_function_symbols<'db>(
     db: &'db DriverDataBase,
     package: &RuntimePackage<'db>,
     fixed_symbols: &[(RuntimeInstance<'db>, &str)],
-) -> FxHashMap<mir::RuntimeInstance<'db>, String> {
+    adapters: &[WasmAdapter<'db>],
+    wasm: bool,
+) -> (
+    FxHashMap<mir::RuntimeInstance<'db>, String>,
+    WasmImportOverrides,
+) {
     let functions = package.functions(db);
+    let mut wasm_import_overrides = BTreeMap::new();
+    let mut wasm_import_symbols: FxHashMap<RuntimeInstance<'db>, String> = FxHashMap::default();
+
+    if wasm {
+        // Reserve built-in runtime routine names, exported names, adapter
+        // names, and any bare `"env"` import names before picking synthetic
+        // IR symbols for explicit `#[import(...)]` declarations.
+        let mut reserved: FxHashSet<String> = WASM_RUNTIME_ROUTINES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        for (_, sym) in fixed_symbols {
+            reserved.insert((*sym).to_string());
+        }
+        for adapter in adapters {
+            reserved.insert(adapter.name.clone());
+            reserved.insert(format!("{}$export", adapter.name));
+        }
+
+        // Group Wasm host imports by resolved `(module, name)`.
+        let mut groups: BTreeMap<(String, String), (bool, Vec<RuntimeInstance<'db>>)> =
+            BTreeMap::new();
+        for &function in functions {
+            if function.linkage(db) != RuntimeLinkage::External {
+                continue;
+            }
+            let Some(target) = extern_import_target(db, function) else {
+                continue;
+            };
+            if is_wasm_builtin_runtime_routine(db, function, &target) {
+                continue;
+            }
+            let module = target.explicit_module.unwrap_or_else(|| "env".to_string());
+            let key = (module, target.effective_name);
+            let entry = groups.entry(key).or_insert((false, Vec::new()));
+            entry.0 |= target.is_bare;
+            entry.1.push(function.instance(db));
+        }
+
+        for ((module, name), (any_bare, _)) in &groups {
+            if module == "env" && *any_bare && !WASM_RUNTIME_ROUTINES.contains(&name.as_str()) {
+                reserved.insert(name.clone());
+            }
+        }
+
+        for ((module, name), (any_bare, instances)) in groups {
+            let symbol =
+                if module == "env" && any_bare && !WASM_RUNTIME_ROUTINES.contains(&name.as_str()) {
+                    name
+                } else {
+                    let base = format!(
+                        "wasm_import__{}__{}",
+                        sanitize_ident_segment(&module),
+                        sanitize_ident_segment(&name)
+                    );
+                    let mut candidate = base.clone();
+                    let mut suffix = 1u32;
+                    while reserved.contains(&candidate) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    reserved.insert(candidate.clone());
+                    wasm_import_overrides.insert(candidate.clone(), (module, name));
+                    candidate
+                };
+            for instance in instances {
+                wasm_import_symbols.insert(instance, symbol.clone());
+            }
+        }
+    }
+
     let inputs = functions
         .iter()
         .map(|function| FunctionSymbolInput {
@@ -1259,33 +1577,34 @@ fn assign_sonatina_function_symbols<'db>(
                 .iter()
                 .find(|(instance, _)| *instance == function.instance(db))
                 .map(|(_, symbol)| symbol.to_string())
+                .or_else(|| wasm_import_symbols.get(&function.instance(db)).cloned())
                 .or_else(|| {
                     let semantic = function.instance(db).key(db).semantic(db)?;
                     let BodyOwner::Func(func, _) = semantic.key(db).owner(db) else {
                         return None;
                     };
-                    // A host calls an exported function and resolves an
-                    // extern one by its source name.
-                    (func.is_extern(db) || function.linkage(db) == RuntimeLinkage::Internal).then(
-                        || {
-                            func.name(db)
-                                .to_opt()
-                                .expect("function name")
-                                .data(db)
-                                .to_string()
-                        },
-                    )
+                    if func.is_extern(db) {
+                        return extern_import_target(db, *function).map(|t| t.effective_name);
+                    }
+                    (function.linkage(db) == RuntimeLinkage::Internal).then(|| {
+                        func.name(db)
+                            .to_opt()
+                            .expect("function name")
+                            .data(db)
+                            .to_string()
+                    })
                 }),
             fallback_symbol: function.symbol(db).clone(),
             variant_suffix: String::new(),
             disambiguator: mir::runtime_instance_symbol_key(db, function.instance(db)),
         })
         .collect::<Vec<_>>();
-    functions
+    let symbols = functions
         .iter()
         .zip(assign_function_symbols(db, &inputs))
         .map(|(function, symbol)| (function.instance(db), symbol))
-        .collect()
+        .collect();
+    (symbols, wasm_import_overrides)
 }
 
 /// The function `function` lowers, unless it is synthetic or another body.
@@ -1337,7 +1656,9 @@ fn describe_runtime_instance<'db>(
                     |name| format!("func {}", name.data(db)),
                 ),
                 BodyOwner::Const(const_) => format!("const {const_:?}"),
-                BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => format!("{owner:?}"),
+                BodyOwner::ModGenerate { .. }
+                | BodyOwner::AnonConstBody { .. }
+                | BodyOwner::Closure { .. } => format!("{owner:?}"),
                 BodyOwner::ContractInit { contract } => contract.name(db).to_opt().map_or_else(
                     || format!("{owner:?}"),
                     |name| format!("contract-init {}", name.data(db)),
@@ -1482,6 +1803,8 @@ struct FunctionLowerer<'ctx, 'db, 'a, I: 'static> {
     /// Whether the block being lowered ends by returning or reverting with
     /// memory data.
     block_ends_with_payload: bool,
+    /// Origin of the runtime statement or terminator currently being lowered.
+    current_origin: SemOrigin<'db>,
 }
 
 /// A bounds check of a runtime index: `block` ends with the branch to the
@@ -1501,9 +1824,15 @@ struct SharedHelperBlock {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PanicLocation {
+    gv: GlobalVariableRef,
+    len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SharedHelperKind {
-    EmptyRevert,
-    Panic(u64),
+    EmptyRevert(Option<PanicLocation>),
+    Panic(u64, Option<PanicLocation>),
 }
 
 #[derive(Clone, Copy)]
@@ -1530,7 +1859,21 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         let reachable_blocks = compute_reachable_blocks(&body);
         let block_map = reachable_blocks
             .iter()
-            .map(|reachable| reachable.then(|| fb.append_block()))
+            .enumerate()
+            .map(|(idx, &reachable)| {
+                reachable.then(|| {
+                    let block = fb.append_block();
+                    if let Some(unroll) = body.blocks[idx].unroll_hint {
+                        let hint = if unroll {
+                            sonatina_ir::LoopUnrollHint::Always
+                        } else {
+                            sonatina_ir::LoopUnrollHint::Never
+                        };
+                        fb.func.set_loop_unroll_hint(block, hint);
+                    }
+                    block
+                })
+            })
             .collect::<Vec<_>>();
         let vars = body
             .locals
@@ -1570,6 +1913,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             shared_helper_index_by_block: FxHashMap::default(),
             pending_shared_helpers: Vec::new(),
             block_ends_with_payload: false,
+            current_origin: SemOrigin::Synthetic,
         })
     }
 
@@ -1604,13 +1948,25 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             self.fb
                 .switch_to_block(self.block_id(RBlockId::from_u32(idx as u32))?);
             let mut terminated = false;
+            let constant_revert = (!self.module.traps_on_panic() && self.module.is_native_target())
+                .then(|| constant_revert_payload(block))
+                .flatten();
             let lowered_stmts = if self.module.traps_on_panic() {
                 &block.stmts[..revert_payload_start(block)]
+            } else if let Some((payload_start, _)) = &constant_revert {
+                &block.stmts[..*payload_start]
             } else {
                 &block.stmts[..]
             };
             for (stmt_idx, stmt) in lowered_stmts.iter().enumerate() {
                 let block_id = RBlockId::from_u32(idx as u32);
+                self.current_origin = self
+                    .body
+                    .stmt_origins
+                    .get(idx)
+                    .and_then(|origins| origins.get(stmt_idx))
+                    .copied()
+                    .unwrap_or(SemOrigin::Synthetic);
                 let watermark = self.inst_watermark();
                 let lowered = self.lower_stmt(stmt).map_err(|err| {
                     self.with_body_context(
@@ -1623,10 +1979,12 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     )
                     .wrap(err)
                 })?;
-                self.attach_origin_to_new_insts(
-                    watermark,
-                    self.runtime_stmt_origin(block_id, stmt_idx),
-                );
+                if self.module.origins {
+                    self.attach_origin_to_new_insts(
+                        watermark,
+                        self.runtime_stmt_origin(block_id, stmt_idx),
+                    );
+                }
                 if matches!(lowered, Lowered::Terminated) {
                     self.pending_enum_proof = None;
                     terminated = true;
@@ -1638,8 +1996,18 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             }
             self.pending_enum_proof = None;
             let block_id = RBlockId::from_u32(idx as u32);
+            self.current_origin = self
+                .body
+                .terminator_origins
+                .get(idx)
+                .copied()
+                .unwrap_or(SemOrigin::Synthetic);
             let watermark = self.inst_watermark();
-            self.lower_terminator(&block.terminator).map_err(|err| {
+            self.lower_terminator(
+                &block.terminator,
+                constant_revert.as_ref().map(|(_, bytes)| bytes.as_slice()),
+            )
+            .map_err(|err| {
                 self.with_body_context(
                     format!(
                         "while lowering `{}` terminator at bb{idx}",
@@ -1650,9 +2018,16 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 )
                 .wrap(err)
             })?;
-            self.attach_origin_to_new_insts(watermark, self.runtime_terminator_origin(block_id));
+            if self.module.origins {
+                self.attach_origin_to_new_insts(
+                    watermark,
+                    self.runtime_terminator_origin(block_id),
+                );
+            }
         }
-        self.attribute_single_user_shared_helpers();
+        if self.module.origins {
+            self.attribute_single_user_shared_helpers();
+        }
         self.fb.seal_all();
         self.drop_dead_index_accesses();
         self.fb.finish();
@@ -1683,7 +2058,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         if dead.is_empty() {
             return;
         }
-        let mut editor = CfgEditor::new(func, CleanupMode::Strict);
+        let mut editor = CfgEditor::new(func);
         for block in dead {
             // The branch takes its first edge, to the revert, out of bounds.
             editor.retain_out_edges(block, &[true, false]);
@@ -1717,6 +2092,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         &mut self,
         build: impl FnOnce(&mut Self) -> Result<BlockId, LowerError>,
     ) -> Result<BlockId, LowerError> {
+        // A helper's instructions are tracked only to attribute them.
+        if !self.module.origins {
+            return build(self);
+        }
         let watermark = self.inst_watermark();
         let block = build(self)?;
         let insts = (watermark..self.fb.func.dfg.num_insts())
@@ -1737,6 +2116,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
 
     /// Record that the statement currently being lowered jumps to `block`.
     fn request_shared_helper(&mut self, block: BlockId) {
+        if !self.module.origins {
+            return;
+        }
         let &index = self
             .shared_helper_index_by_block
             .get(&block)
@@ -2148,9 +2530,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 self.module
                     .immediate_for_const(value, dst.and_then(|dst| self.body.value_class(dst)))?,
             ),
-            RExpr::Placeholder { class } => {
-                zero_for_type(&mut self.fb, self.module.ty_for_class(class)?)
-            }
+            RExpr::Placeholder { class } => self.unread_value(class)?,
             RExpr::Builtin(builtin) => {
                 let value = self.lower_builtin(builtin)?;
                 self.coerce_to_dst(value, dst)?
@@ -2269,19 +2649,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         // Const views have no mutable object identity. Realize their
                         // immutable value in native storage when a stored reference
                         // first needs a numeric address; scalar projections work too.
-                        let ty = self.module.ty_for_class(&pointee)?;
-                        let object_ty = self.fb.module_builder.objref_type(ty);
-                        let object = self
-                            .fb
-                            .insert_inst(ObjAlloc::new(self.module.inst_set(), ty), object_ty);
-                        self.copy_source_into_object(
-                            CopySource::Const {
-                                value,
-                                class: (*pointee).clone(),
-                            },
-                            &pointee,
-                            object,
-                        )?;
+                        let (object, _) = self.materialize_const_object(value, &pointee)?;
                         self.export_object_reference(object)?
                     }
                     RuntimeClass::Ref {
@@ -2355,6 +2723,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             }
             RExpr::AggregateMake { layout, fields } => {
                 self.make_aggregate_value(*layout, fields)?
+            }
+            RExpr::ZeroAggregate { layout } => {
+                let ty = self.module.ty_for_layout(*layout)?;
+                zero_for_type(&mut self.fb, ty)
             }
             RExpr::Call { callee, args } => {
                 let callee_ref = self.module.func_ref(*callee)?;
@@ -2741,6 +3113,20 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let ptr = self.local_value(*ptr)?;
                 let len = self.local_value(*len)?;
                 let inst_set = self.module.inst_set();
+                // On EVM a constant length picks its read here, so no
+                // `evm_mload_bytes` of more than 32 bytes is emitted even on a
+                // path the length rules out.
+                if !self.module.is_native_target()
+                    && let Some(imm) = self.fb.func.dfg.value_imm(len)
+                {
+                    return if imm.as_i256() < I256::from(32u64) {
+                        self.read_short_word(ptr, len)
+                    } else {
+                        Ok(self
+                            .fb
+                            .insert_inst(Mload::new(inst_set, ptr, Type::I256), Type::I256))
+                    };
+                }
                 let word_len = self.fb.make_imm_value(Immediate::from_i256(
                     I256::from(32u64),
                     self.fb.type_of(len),
@@ -2791,32 +3177,24 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     self.fb.insert_inst_no_result(Jump::new(inst_set, done));
                     smallvec![(word, full), (zero, partial), (copied, copy)]
                 } else {
-                    // EVM reads past an allocation are defined: read the whole
-                    // word and clear the bytes from `len` on.
-                    let word = self
-                        .fb
-                        .insert_inst(Mload::new(inst_set, ptr, Type::I256), Type::I256);
+                    // On EVM, read only `len` bytes when `len < 32` via
+                    // `evm_mload_bytes` so short/empty reads never touch bytes
+                    // past `ptr + len`, then left-align into the high bytes.
+                    let full = self.fb.append_block();
                     let short = self
                         .fb
                         .insert_inst(Lt::new(inst_set, len, word_len), Type::I1);
-                    let entry = self.fb.current_block().expect("read requires a block");
                     self.fb
-                        .insert_inst_no_result(Br::new(inst_set, short, partial, done));
-                    self.fb.switch_to_block(partial);
-                    let three = self.fb.make_imm_value(I256::from(3u64));
-                    let bits = self
+                        .insert_inst_no_result(Br::new(inst_set, short, partial, full));
+                    self.fb.switch_to_block(full);
+                    let word = self
                         .fb
-                        .insert_inst(Shl::new(inst_set, three, len), Type::I256);
-                    let ones = self.fb.make_imm_value(Immediate::all_one(Type::I256));
-                    let tail = self
-                        .fb
-                        .insert_inst(Shr::new(inst_set, bits, ones), Type::I256);
-                    let mask = self.fb.insert_inst(Not::new(inst_set, tail), Type::I256);
-                    let masked = self
-                        .fb
-                        .insert_inst(And::new(inst_set, word, mask), Type::I256);
+                        .insert_inst(Mload::new(inst_set, ptr, Type::I256), Type::I256);
                     self.fb.insert_inst_no_result(Jump::new(inst_set, done));
-                    smallvec![(word, entry), (masked, partial)]
+                    self.fb.switch_to_block(partial);
+                    let aligned = self.read_short_word(ptr, len)?;
+                    self.fb.insert_inst_no_result(Jump::new(inst_set, done));
+                    smallvec![(word, full), (aligned, partial)]
                 };
                 self.fb.switch_to_block(done);
                 self.fb
@@ -2841,6 +3219,40 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     slot,
                     value,
                 ));
+                zero_for_type(&mut self.fb, Type::Unit)
+            }
+            RuntimeBuiltin::ZeroState { space, slot, len } => {
+                let inst_set = self.module.inst_set();
+                let slot = self.local_value(*slot)?;
+                let len = self.local_value(*len)?;
+                // The slots wrap around the slot space like the stores of an
+                // unrolled clear, so the loop stops at `slot + len` exactly.
+                let end = self
+                    .fb
+                    .insert_inst(Add::new(inst_set, slot, len), Type::I256);
+                let entry = self
+                    .fb
+                    .current_block()
+                    .expect("a state clear requires a block");
+                let header = self.fb.append_block();
+                let body = self.fb.append_block();
+                let done = self.fb.append_block();
+                self.fb.insert_inst_no_result(Jump::new(inst_set, header));
+                self.fb.switch_to_block(header);
+                let at = self
+                    .fb
+                    .insert_inst(Phi::new(inst_set, smallvec![(slot, entry)]), Type::I256);
+                let more = self.fb.insert_inst(Ne::new(inst_set, at, end), Type::I1);
+                self.fb
+                    .insert_inst_no_result(Br::new(inst_set, more, body, done));
+                self.fb.switch_to_block(body);
+                let zero = self.fb.make_imm_value(I256::zero());
+                self.store_word(at, *space, zero)?;
+                let one = self.fb.make_imm_value(I256::one());
+                let next = self.fb.insert_inst(Add::new(inst_set, at, one), Type::I256);
+                self.fb.append_phi_arg(at, next, body);
+                self.fb.insert_inst_no_result(Jump::new(inst_set, header));
+                self.fb.switch_to_block(done);
                 zero_for_type(&mut self.fb, Type::Unit)
             }
             RuntimeBuiltin::CallValue => self.fb.insert_inst(
@@ -3068,13 +3480,38 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let rhs = self.cast_scalar(rhs, scalar_ty(class))?;
                 let signed = class.is_signed_int();
                 match (op, signed) {
-                    (SaturatingBinOp::Add, true) => self.fb.insert_saddsat(lhs, rhs),
-                    (SaturatingBinOp::Add, false) => self.fb.insert_uaddsat(lhs, rhs),
-                    (SaturatingBinOp::Sub, true) => self.fb.insert_ssubsat(lhs, rhs),
-                    (SaturatingBinOp::Sub, false) => self.fb.insert_usubsat(lhs, rhs),
-                    (SaturatingBinOp::Mul, true) => self.fb.insert_smulsat(lhs, rhs),
-                    (SaturatingBinOp::Mul, false) => self.fb.insert_umulsat(lhs, rhs),
+                    (OverflowBinOp::Add, true) => self.fb.insert_saddsat(lhs, rhs),
+                    (OverflowBinOp::Add, false) => self.fb.insert_uaddsat(lhs, rhs),
+                    (OverflowBinOp::Sub, true) => self.fb.insert_ssubsat(lhs, rhs),
+                    (OverflowBinOp::Sub, false) => self.fb.insert_usubsat(lhs, rhs),
+                    (OverflowBinOp::Mul, true) => self.fb.insert_smulsat(lhs, rhs),
+                    (OverflowBinOp::Mul, false) => self.fb.insert_umulsat(lhs, rhs),
                 }
+            }
+            RuntimeBuiltin::Overflowing {
+                op,
+                lhs,
+                rhs,
+                class,
+                layout,
+            } => {
+                let lhs = self.local_value(*lhs)?;
+                let rhs = self.local_value(*rhs)?;
+                let lhs = self.cast_scalar(lhs, scalar_ty(class))?;
+                let rhs = self.cast_scalar(rhs, scalar_ty(class))?;
+                let [value, overflow] = match (op, class.is_signed_int()) {
+                    (OverflowBinOp::Add, true) => self.fb.insert_saddo(lhs, rhs),
+                    (OverflowBinOp::Add, false) => self.fb.insert_uaddo(lhs, rhs),
+                    (OverflowBinOp::Sub, true) => self.fb.insert_ssubo(lhs, rhs),
+                    (OverflowBinOp::Sub, false) => self.fb.insert_usubo(lhs, rhs),
+                    (OverflowBinOp::Mul, true) => self.fb.insert_smulo(lhs, rhs),
+                    (OverflowBinOp::Mul, false) => self.fb.insert_umulo(lhs, rhs),
+                };
+                let ty = self.module.ty_for_layout(*layout)?;
+                self.fb.insert_inst(
+                    AggMake::new(self.module.inst_set(), ty, smallvec![value, overflow]),
+                    ty,
+                )
             }
             RuntimeBuiltin::Address => self.fb.insert_inst(
                 EvmAddress::new(self.module.required_inst::<EvmAddress>()?),
@@ -3233,6 +3670,65 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let ptr = self.local_value(*ptr)?;
                 let offset = self.local_value(*offset)?;
                 self.offset_address(ptr, offset)?
+            }
+            RuntimeBuiltin::BytesPtr { value, mutable } => {
+                let name = if *mutable {
+                    "bytes_mut_ptr"
+                } else {
+                    "bytes_ptr"
+                };
+                if !self.module.is_native_target() {
+                    return Err(LowerError::Unsupported(format!(
+                        "core::ptr::{name} is only supported on native and wasm targets"
+                    )));
+                }
+                let class = self.body.value_class(*value).cloned().ok_or_else(|| {
+                    LowerError::Internal(format!("{name} requires a source runtime class"))
+                })?;
+                let val = self.local_value(*value)?;
+                let mem_addr_ty = self.module.address_ty(AddressSpace::Memory);
+                match class {
+                    RuntimeClass::Ref {
+                        pointee,
+                        kind:
+                            RefKind::Object
+                            | RefKind::Provider {
+                                space: AddressSpace::Memory,
+                                ..
+                            },
+                        ..
+                    } => {
+                        let pointee_ty = self.module.ty_for_class(&pointee)?;
+                        self.materialize_object_stack_addr(val, pointee_ty, mem_addr_ty)?
+                    }
+                    RuntimeClass::Ref {
+                        kind: RefKind::Native,
+                        ..
+                    } => {
+                        let addr = self.load_memory_reference(val)?.addr;
+                        self.coerce_value_to_ty(addr, mem_addr_ty)?
+                    }
+                    // A constant has no storage of its own to write: a read-only
+                    // address is that of a fresh copy, and a mutable one would
+                    // lose its writes, so the verifier rejects it.
+                    RuntimeClass::Ref {
+                        kind: RefKind::Const,
+                        pointee,
+                        ..
+                    } if !*mutable => {
+                        let (object, pointee_ty) = self.materialize_const_object(val, &pointee)?;
+                        self.materialize_object_stack_addr(object, pointee_ty, mem_addr_ty)?
+                    }
+                    RuntimeClass::RawAddr {
+                        space: AddressSpace::Memory,
+                        ..
+                    } => self.coerce_value_to_ty(val, mem_addr_ty)?,
+                    other => {
+                        return Err(LowerError::Internal(format!(
+                            "{name} expected addressable memory byte-array storage, found {other:?}"
+                        )));
+                    }
+                }
             }
             RuntimeBuiltin::Call {
                 gas,
@@ -3544,7 +4040,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         }
     }
 
-    fn lower_terminator(&mut self, terminator: &RTerminator<'db>) -> Result<(), LowerError> {
+    fn lower_terminator(
+        &mut self,
+        terminator: &RTerminator<'db>,
+        constant_revert: Option<&[u8]>,
+    ) -> Result<(), LowerError> {
         match terminator {
             RTerminator::Yield { .. } => {
                 return Err(LowerError::Internal(
@@ -3612,6 +4112,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         ))
                     })
                     .collect::<Result<Vec<_>, LowerError>>()?;
+                if table.is_empty() && default.is_none() {
+                    return Err(LowerError::Internal(
+                        "cannot lower MatchEnumTag with no cases and no default".to_string(),
+                    ));
+                }
                 self.fb.insert_inst_no_result(BrTable::new(
                     self.module.inst_set(),
                     tag,
@@ -3645,14 +4150,41 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     len,
                 ));
             }
+            RTerminator::ReturnCode { offset, len } => {
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                self.fb.insert_inst_no_result(EvmReturnCode::new(
+                    self.module.required_inst::<EvmReturnCode>()?,
+                    offset,
+                    len,
+                ));
+            }
             RTerminator::Revert { offset, len } => {
                 if self.module.traps_on_panic() {
                     // The statements that compute the data are not lowered.
                     self.insert_native_panic(NativePanic::Revert, &[])?;
                 } else if self.module.is_native_target() {
-                    let offset = self.local_value(*offset)?;
-                    let len = self.local_value(*len)?;
-                    self.insert_native_panic(NativePanic::Revert, &[offset, len])?;
+                    let (data_ptr, data_len) = if let Some(payload) = constant_revert {
+                        let gv = self.module.const_bytes_global(payload);
+                        let ptr = self.fb.insert_inst(
+                            SymAddr::new(self.module.inst_set(), SymbolRef::Global(gv)),
+                            self.fb.module_builder.ctx.type_layout.pointer_repl(),
+                        );
+                        let len = self.fb.make_imm_value(payload.len() as i64);
+                        (ptr, len)
+                    } else {
+                        (self.local_value(*offset)?, self.local_value(*len)?)
+                    };
+                    if self.module.panics.reports_location() {
+                        let loc = self.current_panic_location(false);
+                        let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                        self.insert_native_panic(
+                            NativePanic::Revert,
+                            &[data_ptr, data_len, loc_ptr, loc_len],
+                        )?;
+                    } else {
+                        self.insert_native_panic(NativePanic::Revert, &[data_ptr, data_len])?;
+                    }
                 } else {
                     let offset = self.local_value(*offset)?;
                     let len = self.local_value(*len)?;
@@ -3663,10 +4195,14 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ));
                 }
             }
-            RTerminator::RevertEmpty => self.insert_empty_revert()?,
+            RTerminator::RevertEmpty => {
+                let loc = self.current_panic_location(false);
+                self.insert_empty_revert_at(loc)?;
+            }
             RTerminator::Panic { code } => {
                 let code = self.local_value(*code)?;
-                self.insert_panic_revert(code)?;
+                let loc = self.current_panic_location(false);
+                self.insert_panic_revert_at(code, loc)?;
             }
             RTerminator::SelfDestruct { beneficiary } => {
                 let beneficiary = self.local_value(*beneficiary)?;
@@ -3675,9 +4211,12 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     beneficiary,
                 ));
             }
-            RTerminator::Trap => {
+            RTerminator::Trap(kind) => {
                 if self.module.is_native_target() {
-                    self.insert_native_panic(NativePanic::Trap, &[])?;
+                    let kind_code = self.fb.make_imm_value(trap_kind_code(*kind) as i8);
+                    let loc = self.current_panic_location(true);
+                    let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                    self.insert_native_panic(NativePanic::Trap, &[kind_code, loc_ptr, loc_len])?;
                 } else {
                     self.fb.insert_inst_no_result(EvmInvalid::new(
                         self.module.required_inst::<EvmInvalid>()?,
@@ -4469,6 +5008,41 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         self.copy_aggregate_source_into_object(source, class, object)
     }
 
+    fn materialize_const_object(
+        &mut self,
+        value: ValueId,
+        pointee: &RuntimeClass<'db>,
+    ) -> Result<(ValueId, Type), LowerError> {
+        let pointee_ty = self.module.ty_for_class(pointee)?;
+        let object_ty = self.fb.module_builder.objref_type(pointee_ty);
+        let object = self
+            .fb
+            .insert_inst(ObjAlloc::new(self.module.inst_set(), pointee_ty), object_ty);
+        self.copy_source_into_object(
+            CopySource::Const {
+                value,
+                class: pointee.clone(),
+            },
+            pointee,
+            object,
+        )?;
+        Ok((object, pointee_ty))
+    }
+
+    fn materialize_object_stack_addr(
+        &mut self,
+        object: ValueId,
+        pointee_ty: Type,
+        mem_addr_ty: Type,
+    ) -> Result<ValueId, LowerError> {
+        let ptr_ty = self.fb.ptr_type(pointee_ty);
+        let ptr = self.fb.insert_inst(
+            ObjMaterializeStack::new(self.module.inst_set(), object),
+            ptr_ty,
+        );
+        self.coerce_value_to_ty(ptr, mem_addr_ty)
+    }
+
     fn load_copy_source_leaf(
         &mut self,
         source: &CopySource<'db>,
@@ -4684,6 +5258,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 "enum copy source layout must be an enum".to_string(),
             ));
         };
+        if dst_variants.is_empty() {
+            return Err(LowerError::Internal(
+                "cannot copy empty enum layout into object".to_string(),
+            ));
+        }
         if src_enum.variants.len() != dst_variants.len() {
             return Err(LowerError::Internal(format!(
                 "enum copy source/destination variant count mismatch: src={} dst={}",
@@ -5178,6 +5757,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         data: &mir::runtime::EnumLayout<'db>,
         src: ValueId,
     ) -> Result<(), LowerError> {
+        if data.variants.is_empty() {
+            return Err(LowerError::Internal(
+                "cannot copy empty enum layout to pointer".to_string(),
+            ));
+        }
         let tag = self.fb.insert_inst(
             EnumTag::new(self.module.inst_set(), src),
             self.module.enum_tag_ty(layout)?,
@@ -5350,10 +5934,8 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 };
                 let field = self.lane_value(&fields[0], scalar)?;
                 let ty = self.module.ty_for_layout(*layout)?;
-                let undef = self.fb.make_undef_value(ty);
-                let idx = self.index_value(0);
                 Ok(self.fb.insert_inst(
-                    InsertValue::new(self.module.inst_set(), undef, idx, field),
+                    AggMake::new(self.module.inst_set(), ty, smallvec![field]),
                     ty,
                 ))
             }
@@ -5633,7 +6215,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         match layout.data(self.module.db) {
             Layout::Struct(data) => {
                 let ty = self.module.ty_for_layout(layout)?;
-                let mut value = self.fb.make_undef_value(ty);
+                let mut values = SmallVec::new();
                 // Packed fields of one word share a single load.
                 let mut packed: Option<(u64, ValueId)> = None;
                 for (idx, field) in data.fields.iter().enumerate() {
@@ -5675,17 +6257,15 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                             "aggregate ptr load field type mismatch: layout={layout:?} idx={idx} class={field:?} expected_ty={expected_ty:?} actual_ty={actual_ty:?}"
                         )));
                     }
-                    let idx = self.index_value(idx as u64);
-                    value = self.fb.insert_inst(
-                        InsertValue::new(self.module.inst_set(), value, idx, field_value),
-                        ty,
-                    );
+                    values.push(field_value);
                 }
-                Ok(value)
+                Ok(self
+                    .fb
+                    .insert_inst(AggMake::new(self.module.inst_set(), ty, values), ty))
             }
             Layout::Array(data) => {
                 let ty = self.module.ty_for_layout(layout)?;
-                let mut value = self.fb.make_undef_value(ty);
+                let mut values = SmallVec::new();
                 for idx in 0..data.len as usize {
                     let elem_addr = self.referent_field_address(addr, memory, &class, idx)?;
                     let elem = self.load_memory_value(elem_addr, memory, &data.elem)?;
@@ -5697,13 +6277,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                             data.elem
                         )));
                     }
-                    let idx = self.index_value(idx as u64);
-                    value = self.fb.insert_inst(
-                        InsertValue::new(self.module.inst_set(), value, idx, elem),
-                        ty,
-                    );
+                    values.push(elem);
                 }
-                Ok(value)
+                Ok(self
+                    .fb
+                    .insert_inst(AggMake::new(self.module.inst_set(), ty, values), ty))
             }
             Layout::Enum(data) => {
                 self.load_enum_from_ptr(addr, memory, layout, &data, EnumLoad::Value)
@@ -5719,6 +6297,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         data: &mir::runtime::EnumLayout<'db>,
         load: EnumLoad,
     ) -> Result<ValueId, LowerError> {
+        if data.variants.is_empty() {
+            return Err(LowerError::Internal(
+                "cannot load empty enum layout from pointer".to_string(),
+            ));
+        }
         let ty = match load {
             EnumLoad::Value => self.module.ty_for_layout(layout)?,
             EnumLoad::Tag => self.module.enum_tag_ty(layout)?,
@@ -5799,8 +6382,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         // object was written from a valid enum.
         self.fb.switch_to_block(invalid);
         if let ReferentLayout::Raw(_) = memory {
-            let panic =
-                self.get_or_build_shared_helper(SharedHelperKind::Panic(PANIC_INVALID_ENUM_TAG))?;
+            let loc = self.current_panic_location(false);
+            let panic = self
+                .get_or_build_shared_helper(SharedHelperKind::Panic(PANIC_INVALID_ENUM_TAG, loc))?;
             self.fb
                 .insert_inst_no_result(Jump::new(self.module.inst_set(), panic));
         } else {
@@ -5845,11 +6429,26 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         space: AddressSpace,
         scalar: &ScalarClass<'db>,
     ) -> Result<ValueId, LowerError> {
-        if self.module.is_native_target() && matches!(space, AddressSpace::Memory) {
-            let ty = self.native_memory_ty(&RuntimeClass::Scalar(scalar.clone()))?;
-            return Ok(self
-                .fb
-                .insert_inst(Mload::new(self.module.inst_set(), addr, ty), ty));
+        if matches!(space, AddressSpace::Memory) {
+            if self.module.is_native_target() {
+                let ty = self.native_memory_ty(&RuntimeClass::Scalar(scalar.clone()))?;
+                return Ok(self
+                    .fb
+                    .insert_inst(Mload::new(self.module.inst_set(), addr, ty), ty));
+            }
+            let width = scalar_raw_memory_size_bytes(Target::Evm, scalar);
+            if width < 32 {
+                let len = self.index_value(width);
+                let value = self.fb.insert_inst(
+                    EvmMloadBytes::new(self.module.required_inst::<EvmMloadBytes>()?, addr, len),
+                    Type::I256,
+                );
+                return self.cast_scalar_with_signedness(
+                    value,
+                    scalar_ty(scalar),
+                    scalar.is_signed_int(),
+                );
+            }
         }
         let word = self.load_word(addr, space)?;
         let value = if space.is_byte_addressed() {
@@ -6048,12 +6647,14 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     )));
                 }
                 let ty = self.module.ty_for_layout(layout)?;
-                let mut value = self.fb.make_undef_value(ty);
-                for (idx, (field, class)) in fields.iter().zip(data.fields.iter()).enumerate() {
-                    let field_value = self.aggregate_make_field_value(*field, class)?;
-                    value = self.insert_aggregate_field(value, ty, idx, field_value);
-                }
-                Ok(value)
+                let values = fields
+                    .iter()
+                    .zip(data.fields.iter())
+                    .map(|(field, class)| self.aggregate_make_field_value(*field, class))
+                    .collect::<Result<_, _>>()?;
+                Ok(self
+                    .fb
+                    .insert_inst(AggMake::new(self.module.inst_set(), ty, values), ty))
             }
             Layout::Array(data) => {
                 if data.len as usize != fields.len() {
@@ -6064,12 +6665,13 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     )));
                 }
                 let ty = self.module.ty_for_layout(layout)?;
-                let mut value = self.fb.make_undef_value(ty);
-                for (idx, field) in fields.iter().enumerate() {
-                    let elem = self.aggregate_make_field_value(*field, &data.elem)?;
-                    value = self.insert_aggregate_field(value, ty, idx, elem);
-                }
-                Ok(value)
+                let values = fields
+                    .iter()
+                    .map(|field| self.aggregate_make_field_value(*field, &data.elem))
+                    .collect::<Result<_, _>>()?;
+                Ok(self
+                    .fb
+                    .insert_inst(AggMake::new(self.module.inst_set(), ty, values), ty))
             }
             Layout::Enum(_) => Err(LowerError::Internal(
                 "aggregate make should not build enum layouts".to_string(),
@@ -6082,26 +6684,20 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         field: RLocalId,
         class: &RuntimeClass<'db>,
     ) -> Result<ValueId, LowerError> {
-        let ty = self.module.ty_for_class(class)?;
+        // An erased field has no runtime value to read.
         if self.body.value_class(field).is_none() {
-            return Ok(zero_for_type(&mut self.fb, ty));
+            return self.unread_value(class);
         }
+        let ty = self.module.ty_for_class(class)?;
         let value = self.local_value(field)?;
         self.coerce_value_to_ty(value, ty)
     }
 
-    fn insert_aggregate_field(
-        &mut self,
-        value: ValueId,
-        ty: Type,
-        idx: usize,
-        field: ValueId,
-    ) -> ValueId {
-        let idx = self.index_value(idx as u64);
-        self.fb.insert_inst(
-            InsertValue::new(self.module.inst_set(), value, idx, field),
-            ty,
-        )
+    /// A value of `class` where nothing reads it, as for a MIR placeholder:
+    /// the zero value of `class`'s lowered Sonatina type.
+    fn unread_value(&mut self, class: &RuntimeClass<'db>) -> Result<ValueId, LowerError> {
+        let ty = self.module.ty_for_class(class)?;
+        Ok(zero_for_type(&mut self.fb, ty))
     }
 
     fn retype_value_for_class(
@@ -6170,19 +6766,20 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         "struct retype field count mismatch: source={source_layout:?} target={target_layout:?}"
                     )));
                 }
-                let mut retyped = self.fb.make_undef_value(target_ty);
-                for (idx, (source_field, target_field)) in
-                    source.fields.iter().zip(target.fields.iter()).enumerate()
-                {
-                    let field = self.extract_aggregate_field(value, idx, source_field)?;
-                    let field = self.retype_value_for_class(field, source_field, target_field)?;
-                    let idx = self.index_value(idx as u64);
-                    retyped = self.fb.insert_inst(
-                        InsertValue::new(self.module.inst_set(), retyped, idx, field),
-                        target_ty,
-                    );
-                }
-                Ok(retyped)
+                let fields = source
+                    .fields
+                    .iter()
+                    .zip(target.fields.iter())
+                    .enumerate()
+                    .map(|(idx, (source_field, target_field))| {
+                        let field = self.extract_aggregate_field(value, idx, source_field)?;
+                        self.retype_value_for_class(field, source_field, target_field)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(self.fb.insert_inst(
+                    AggMake::new(self.module.inst_set(), target_ty, fields),
+                    target_ty,
+                ))
             }
             (Layout::Array(source), Layout::Array(target)) => {
                 if source.len != target.len {
@@ -6190,17 +6787,16 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         "array retype length mismatch: source={source_layout:?} target={target_layout:?}"
                     )));
                 }
-                let mut retyped = self.fb.make_undef_value(target_ty);
-                for idx in 0..source.len as usize {
-                    let elem = self.extract_aggregate_field(value, idx, &source.elem)?;
-                    let elem = self.retype_value_for_class(elem, &source.elem, &target.elem)?;
-                    let idx = self.index_value(idx as u64);
-                    retyped = self.fb.insert_inst(
-                        InsertValue::new(self.module.inst_set(), retyped, idx, elem),
-                        target_ty,
-                    );
-                }
-                Ok(retyped)
+                let elems = (0..source.len as usize)
+                    .map(|idx| {
+                        let elem = self.extract_aggregate_field(value, idx, &source.elem)?;
+                        self.retype_value_for_class(elem, &source.elem, &target.elem)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(self.fb.insert_inst(
+                    AggMake::new(self.module.inst_set(), target_ty, elems),
+                    target_ty,
+                ))
             }
             (Layout::Enum(source), Layout::Enum(target)) => {
                 self.retype_enum_value(value, source_layout, &source, target_layout, &target)
@@ -6219,6 +6815,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         target_layout: LayoutId<'db>,
         target: &mir::runtime::EnumLayout<'db>,
     ) -> Result<ValueId, LowerError> {
+        if source.variants.is_empty() {
+            return Err(LowerError::Internal(
+                "cannot retype empty enum layout".to_string(),
+            ));
+        }
         if source.variants.len() != target.variants.len() {
             return Err(LowerError::Internal(format!(
                 "enum retype variant count mismatch: source={source_layout:?} target={target_layout:?}"
@@ -6851,10 +7452,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 .expect("shared helper requires current block");
             this.fb.switch_to_block(block);
             match kind {
-                SharedHelperKind::EmptyRevert => this.insert_empty_revert()?,
-                SharedHelperKind::Panic(code) => {
+                SharedHelperKind::EmptyRevert(loc) => this.insert_empty_revert_at(loc)?,
+                SharedHelperKind::Panic(code, loc) => {
                     let code = this.fb.make_imm_value(I256::from(code));
-                    this.insert_panic_revert(code)?;
+                    this.insert_panic_revert_at(code, loc)?;
                 }
             }
             this.fb.switch_to_block(current);
@@ -6865,14 +7466,69 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         Ok(block)
     }
 
+    fn current_panic_location(&mut self, for_trap: bool) -> Option<PanicLocation> {
+        let active = if for_trap {
+            self.module.panics.reports_trap_location()
+        } else {
+            self.module.panics.reports_location()
+        };
+        if !active {
+            return None;
+        }
+        let db = self.module.db;
+        let semantic = self.body.owner.key(db).semantic(db)?;
+        let body = semantic.key(db).owner(db).body(db)?;
+        let span = match self.current_origin {
+            SemOrigin::Expr(expr) => LazyExprSpan::new(body, expr).resolve(db)?,
+            SemOrigin::Stmt(stmt) => LazyStmtSpan::new(body, stmt).resolve(db)?,
+            SemOrigin::Synthetic | SemOrigin::Body(_) | SemOrigin::Pat(_) => return None,
+        };
+        if matches!(span.kind, SpanKind::NotFound) {
+            return None;
+        }
+        let (line, col) = self
+            .module
+            .line_col_for_byte(span.file, span.range.start().into());
+        let file = self.module.panic_file_display(span.file);
+        let formatted = format!("{file}:{line}:{col}");
+        let gv = self.module.const_bytes_global(formatted.as_bytes());
+        Some(PanicLocation {
+            gv,
+            len: formatted.len(),
+        })
+    }
+
+    fn panic_location_args(&mut self, loc: Option<PanicLocation>) -> [ValueId; 2] {
+        let ptr_ty = self.fb.module_builder.ctx.type_layout.pointer_repl();
+        match loc {
+            Some(PanicLocation { gv, len }) => {
+                let ptr = self.fb.insert_inst(
+                    SymAddr::new(self.module.inst_set(), SymbolRef::Global(gv)),
+                    ptr_ty,
+                );
+                let len = self.fb.make_imm_value(len as i64);
+                [ptr, len]
+            }
+            None => {
+                let null = self.fb.make_imm_value(Immediate::zero(ptr_ty));
+                let zero = self.fb.make_imm_value(0i64);
+                [null, zero]
+            }
+        }
+    }
+
     /// Ends the block at a revert without data.
-    fn insert_empty_revert(&mut self) -> Result<(), LowerError> {
+    fn insert_empty_revert_at(&mut self, loc: Option<PanicLocation>) -> Result<(), LowerError> {
         let inst_set = self.module.inst_set();
         if let Some(has_revert) = EvmRevert::belongs_to(inst_set) {
             let zero = zero_for_type(&mut self.fb, Type::I256);
             self.fb
                 .insert_inst_no_result(EvmRevert::new(has_revert, zero, zero));
             Ok(())
+        } else if self.module.panics.reports_location() {
+            let zero = self.fb.make_imm_value(0i64);
+            let [loc_ptr, loc_len] = self.panic_location_args(loc);
+            self.insert_native_panic(NativePanic::Revert, &[zero, zero, loc_ptr, loc_len])
         } else {
             let zero = self.fb.make_imm_value(0i64);
             self.insert_native_panic(NativePanic::Revert, &[zero, zero])
@@ -6884,7 +7540,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     /// that passes revert data to the host passes that of a constant code from
     /// a constant global, so the check that panics allocates nothing and makes
     /// a call of two arguments.
-    fn insert_panic_revert(&mut self, code: ValueId) -> Result<(), LowerError> {
+    fn insert_panic_revert_at(
+        &mut self,
+        code: ValueId,
+        loc: Option<PanicLocation>,
+    ) -> Result<(), LowerError> {
         let Some(has_revert) = EvmRevert::belongs_to(self.module.inst_set()) else {
             if self.module.panics.reverts_to_host()
                 && let Value::Immediate { imm, .. } = self.fb.func.dfg.value(code)
@@ -6902,6 +7562,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 );
                 let len = self.fb.make_imm_value(data.len() as i64);
                 return self.insert_native_panic(NativePanic::Revert, &[address, len]);
+            }
+            if self.module.panics.reports_location() {
+                let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                return self.insert_native_panic(NativePanic::Code, &[code, loc_ptr, loc_len]);
             }
             return self.insert_native_panic(NativePanic::Code, &[code]);
         };
@@ -6968,7 +7632,8 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     }
 
     fn emit_empty_revert(&mut self, overflow_flag: ValueId) -> Result<(), LowerError> {
-        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::EmptyRevert)?;
+        let loc = self.current_panic_location(false);
+        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::EmptyRevert(loc))?;
         let continue_block = self.fb.append_block();
         self.fb.insert_inst_no_result(Br::new(
             self.module.inst_set(),
@@ -6981,7 +7646,8 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     }
 
     fn emit_panic_revert(&mut self, overflow_flag: ValueId, code: u64) -> Result<(), LowerError> {
-        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::Panic(code))?;
+        let loc = self.current_panic_location(false);
+        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::Panic(code, loc))?;
         let continue_block = self.fb.append_block();
         self.fb.insert_inst_no_result(Br::new(
             self.module.inst_set(),
@@ -7009,11 +7675,15 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         signed: bool,
     ) -> Result<ValueId, LowerError> {
         Ok(if self.module.is_native_target() && signed {
-            self.fb
-                .insert_inst(Sdiv::new(self.module.inst_set(), lhs, rhs), ty)
+            self.fb.insert_inst(
+                Sdiv::new(self.module.required_inst::<Sdiv>()?, lhs, rhs),
+                ty,
+            )
         } else if self.module.is_native_target() {
-            self.fb
-                .insert_inst(Udiv::new(self.module.inst_set(), lhs, rhs), ty)
+            self.fb.insert_inst(
+                Udiv::new(self.module.required_inst::<Udiv>()?, lhs, rhs),
+                ty,
+            )
         } else if signed {
             self.fb.insert_inst(
                 EvmSdiv::new(self.module.required_inst::<EvmSdiv>()?, lhs, rhs),
@@ -7035,11 +7705,15 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         signed: bool,
     ) -> Result<ValueId, LowerError> {
         Ok(if self.module.is_native_target() && signed {
-            self.fb
-                .insert_inst(Smod::new(self.module.inst_set(), lhs, rhs), ty)
+            self.fb.insert_inst(
+                Smod::new(self.module.required_inst::<Smod>()?, lhs, rhs),
+                ty,
+            )
         } else if self.module.is_native_target() {
-            self.fb
-                .insert_inst(Umod::new(self.module.inst_set(), lhs, rhs), ty)
+            self.fb.insert_inst(
+                Umod::new(self.module.required_inst::<Umod>()?, lhs, rhs),
+                ty,
+            )
         } else if signed {
             self.fb.insert_inst(
                 EvmSmod::new(self.module.required_inst::<EvmSmod>()?, lhs, rhs),
@@ -7172,6 +7846,27 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             .ctx
             .with_ty_store(|_store| EnumVariantRef::new(compound, variant.index as u32))
             .pipe(Ok)
+    }
+
+    /// The `len < 32` bytes at `ptr` in the high bytes of a word, the rest
+    /// zero, read with `evm_mload_bytes` so no byte past `ptr + len` is read.
+    fn read_short_word(&mut self, ptr: ValueId, len: ValueId) -> Result<ValueId, LowerError> {
+        let inst_set = self.module.inst_set();
+        let raw = self.fb.insert_inst(
+            EvmMloadBytes::new(self.module.required_inst::<EvmMloadBytes>()?, ptr, len),
+            Type::I256,
+        );
+        let three = self.fb.make_imm_value(I256::from(3u64));
+        let bits = self
+            .fb
+            .insert_inst(Shl::new(inst_set, three, len), Type::I256);
+        let word_bits = self.fb.make_imm_value(I256::from(256u64));
+        let shift = self
+            .fb
+            .insert_inst(Sub::new(inst_set, word_bits, bits), Type::I256);
+        Ok(self
+            .fb
+            .insert_inst(Shl::new(inst_set, shift, raw), Type::I256))
     }
 
     fn index_value(&mut self, value: u64) -> ValueId {
@@ -7377,6 +8072,66 @@ fn revert_payload_start(block: &RBlock<'_>) -> usize {
     }
 }
 
+fn trap_kind_code(kind: TrapKind) -> u8 {
+    match kind {
+        TrapKind::Panic => 0,
+        TrapKind::Todo => 1,
+        TrapKind::UnwrapErr => 2,
+        TrapKind::IndexOutOfBounds => 3,
+        TrapKind::Unreachable => 4,
+    }
+}
+
+fn constant_revert_payload(block: &RBlock<'_>) -> Option<(usize, Vec<u8>)> {
+    let RTerminator::Revert { offset, len } = block.terminator else {
+        return None;
+    };
+    let start = block.stmts.len().checked_sub(4)?;
+    let [s_len, s_alloc, s_malloc, s_store] = &block.stmts[start..] else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: len_dst,
+        expr: RExpr::ConstScalar(ConstScalar::Int { words, .. }),
+    } = s_len
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: alloc_dst,
+        expr: RExpr::ConstScalar(_),
+    } = s_alloc
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: malloc_dst,
+        expr: RExpr::Builtin(RuntimeBuiltin::Malloc { size }),
+    } = s_malloc
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        expr: RExpr::Builtin(RuntimeBuiltin::StoreConstBytes { dst, bytes }),
+        ..
+    } = s_store
+    else {
+        return None;
+    };
+    if *len_dst != len
+        || *malloc_dst != offset
+        || *size != *alloc_dst
+        || *dst != offset
+        || bytes_to_i256(words, false).to_u256() != sonatina_ir::U256::from(bytes.len())
+    {
+        return None;
+    }
+    if *len_dst == *alloc_dst || *len_dst == *malloc_dst || *alloc_dst == *malloc_dst {
+        return None;
+    }
+    Some((start, bytes.to_vec()))
+}
+
 fn linkage_for_runtime(linkage: RuntimeLinkage) -> Linkage {
     match linkage {
         RuntimeLinkage::Private => Linkage::Private,
@@ -7508,13 +8263,13 @@ fn panic_selector_immediate() -> Immediate {
     Immediate::from_i256(bytes_to_i256(&bytes, false), Type::I256)
 }
 
+/// The value of `ty` whose bits are all zero: an immediate for an integer or
+/// enum tag, `zero.T` for the unit value and compound types.
 fn zero_for_type(fb: &mut FunctionBuilder<InstInserter>, ty: Type) -> ValueId {
-    if ty.is_unit() || ty.is_compound() {
-        fb.make_undef_value(ty)
-    } else if ty.is_integral() || ty.is_enum_tag() {
+    if ty.is_integral() || ty.is_enum_tag() {
         fb.make_imm_value(Immediate::zero(ty))
     } else {
-        fb.make_undef_value(ty)
+        fb.make_zero_value(ty)
     }
 }
 

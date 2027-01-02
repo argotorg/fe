@@ -1,0 +1,69 @@
+trait StarMarker {}
+trait HktMarker
+where
+    Self: * -> *,
+{}
+
+trait ContradictStarThenArrow {
+    type Out: * + * -> *
+}
+
+trait ContradictArrowThenStar {
+    type Out: * -> * + *
+}
+
+trait ContradictThree {
+    type Out: * + (* -> *) + ((* -> *) -> *)
+}
+
+trait ContradictWithDefault {
+    type Out: * + * -> * = u8
+}
+
+trait TraitKindMismatchStarTraitOnArrow {
+    type Out: StarMarker + * -> *
+}
+
+trait TraitKindMismatchHktTraitOnStar {
+    type Out: HktMarker
+}
+
+trait TraitKindMismatchHktTraitWithExplicitStar {
+    type Out: HktMarker + *
+}
+
+trait Driver {
+    shape Step
+}
+
+trait TakesShape<shape T> {}
+
+trait ShapeWithoutModeBound<D: Driver> {
+    type FnParam: Fn(D::Step) -> bool
+    type TraitArg: TakesShape<D::Step>
+}
+
+trait SelfShapeWithoutModeBound {
+    shape Step
+    type FnParam: Fn(Self::Step) -> bool
+}
+
+trait DupTypeThenShape {
+    type Out
+    shape Out
+}
+
+trait DupStarThenShape {
+    type Out: *
+    shape Out
+}
+
+trait ValidBounds<D: Driver> {
+    type Plain: * + StarMarker
+    type Higher: (* -> *) + HktMarker
+    type RepeatedStar: * + *
+    type RepeatedArrow: (* -> *) + (* -> *)
+    type ModedFn: Fn(D::Step<ref>) -> bool
+    type ModedTraitArg: TakesShape<D::Step<ref>>
+    shape Step
+}

@@ -1,0 +1,171 @@
+// The Rust dispatcher of `Disp32` and a hand-written `match` on the same 32 selectors
+// (`Twin32`) reach the backend as the same `br_table`.
+use core::ptr
+use core::abi::store_word
+use std::evm::{Evm, RawOps}
+
+fn abi_encode_u256(value: u256) -> ! uses (ops: mut RawOps) {
+    let data = ptr::MemBuffer::new(32)
+    unsafe { store_word(ptr: data.ptr(), value) }
+    ops.return_data(data: data.span())
+}
+
+msg M {
+    #[selector = 0xa9059cbb]
+    A0 -> u256,
+    #[selector = 0x095ea7b3]
+    A1 -> u256,
+    #[selector = 0x23b872dd]
+    A2 -> u256,
+    #[selector = 0x70a08231]
+    A3 -> u256,
+    #[selector = 0x18160ddd]
+    A4 -> u256,
+    #[selector = 0xdd62ed3e]
+    A5 -> u256,
+    #[selector = 0x06fdde03]
+    A6 -> u256,
+    #[selector = 0x95d89b41]
+    A7 -> u256,
+    #[selector = 0x313ce567]
+    A8 -> u256,
+    #[selector = 0x40c10f19]
+    A9 -> u256,
+    #[selector = 0x42966c68]
+    A10 -> u256,
+    #[selector = 0x79cc6790]
+    A11 -> u256,
+    #[selector = 0x8da5cb5b]
+    A12 -> u256,
+    #[selector = 0xf2fde38b]
+    A13 -> u256,
+    #[selector = 0x715018a6]
+    A14 -> u256,
+    #[selector = 0x3659cfe6]
+    A15 -> u256,
+    #[selector = 0x4f1ef286]
+    A16 -> u256,
+    #[selector = 0x5c60da1b]
+    A17 -> u256,
+    #[selector = 0x8456cb59]
+    A18 -> u256,
+    #[selector = 0x3f4ba83a]
+    A19 -> u256,
+    #[selector = 0x5c975abb]
+    A20 -> u256,
+    #[selector = 0xd505accf]
+    A21 -> u256,
+    #[selector = 0x7ecebe00]
+    A22 -> u256,
+    #[selector = 0x3644e515]
+    A23 -> u256,
+    #[selector = 0x2e1a7d4d]
+    A24 -> u256,
+    #[selector = 0xd0e30db0]
+    A25 -> u256,
+    #[selector = 0xb6b55f25]
+    A26 -> u256,
+    #[selector = 0x1249c58b]
+    A27 -> u256,
+    #[selector = 0x6352211e]
+    A28 -> u256,
+    #[selector = 0xe985e9c5]
+    A29 -> u256,
+    #[selector = 0xa22cb465]
+    A30 -> u256,
+    #[selector = 0x42842e0e]
+    A31 -> u256,
+}
+
+pub contract Disp32 {
+    recv M {
+        A0 -> u256 { 100 }
+        A1 -> u256 { 101 }
+        A2 -> u256 { 102 }
+        A3 -> u256 { 103 }
+        A4 -> u256 { 104 }
+        A5 -> u256 { 105 }
+        A6 -> u256 { 106 }
+        A7 -> u256 { 107 }
+        A8 -> u256 { 108 }
+        A9 -> u256 { 109 }
+        A10 -> u256 { 110 }
+        A11 -> u256 { 111 }
+        A12 -> u256 { 112 }
+        A13 -> u256 { 113 }
+        A14 -> u256 { 114 }
+        A15 -> u256 { 115 }
+        A16 -> u256 { 116 }
+        A17 -> u256 { 117 }
+        A18 -> u256 { 118 }
+        A19 -> u256 { 119 }
+        A20 -> u256 { 120 }
+        A21 -> u256 { 121 }
+        A22 -> u256 { 122 }
+        A23 -> u256 { 123 }
+        A24 -> u256 { 124 }
+        A25 -> u256 { 125 }
+        A26 -> u256 { 126 }
+        A27 -> u256 { 127 }
+        A28 -> u256 { 128 }
+        A29 -> u256 { 129 }
+        A30 -> u256 { 130 }
+        A31 -> u256 { 131 }
+    }
+}
+
+#[contract_runtime(Twin32)]
+fn runtime() uses (evm: mut Evm) {
+    let selector = (evm.calldataload(0) >> 224) as u32
+    with (RawOps = evm) {
+        match selector {
+            0xa9059cbb => abi_encode_u256(value: 100)
+            0x095ea7b3 => abi_encode_u256(value: 101)
+            0x23b872dd => abi_encode_u256(value: 102)
+            0x70a08231 => abi_encode_u256(value: 103)
+            0x18160ddd => abi_encode_u256(value: 104)
+            0xdd62ed3e => abi_encode_u256(value: 105)
+            0x06fdde03 => abi_encode_u256(value: 106)
+            0x95d89b41 => abi_encode_u256(value: 107)
+            0x313ce567 => abi_encode_u256(value: 108)
+            0x40c10f19 => abi_encode_u256(value: 109)
+            0x42966c68 => abi_encode_u256(value: 110)
+            0x79cc6790 => abi_encode_u256(value: 111)
+            0x8da5cb5b => abi_encode_u256(value: 112)
+            0xf2fde38b => abi_encode_u256(value: 113)
+            0x715018a6 => abi_encode_u256(value: 114)
+            0x3659cfe6 => abi_encode_u256(value: 115)
+            0x4f1ef286 => abi_encode_u256(value: 116)
+            0x5c60da1b => abi_encode_u256(value: 117)
+            0x8456cb59 => abi_encode_u256(value: 118)
+            0x3f4ba83a => abi_encode_u256(value: 119)
+            0x5c975abb => abi_encode_u256(value: 120)
+            0xd505accf => abi_encode_u256(value: 121)
+            0x7ecebe00 => abi_encode_u256(value: 122)
+            0x3644e515 => abi_encode_u256(value: 123)
+            0x2e1a7d4d => abi_encode_u256(value: 124)
+            0xd0e30db0 => abi_encode_u256(value: 125)
+            0xb6b55f25 => abi_encode_u256(value: 126)
+            0x1249c58b => abi_encode_u256(value: 127)
+            0x6352211e => abi_encode_u256(value: 128)
+            0xe985e9c5 => abi_encode_u256(value: 129)
+            0xa22cb465 => abi_encode_u256(value: 130)
+            0x42842e0e => abi_encode_u256(value: 131)
+            _ => evm.revert(data: ptr::MemSpan::empty())
+        }
+    }
+}
+
+#[contract_init(Twin32)]
+fn init() uses (evm: mut Evm) {
+    let len = evm.code_region_len(runtime)
+    let offset = evm.code_region_offset(runtime)
+    var dest = ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(
+        dest: mut dest,
+        dest_offset: 0,
+        src_offset: offset,
+        len,
+    )
+    evm.return_data(data: dest.span())
+}

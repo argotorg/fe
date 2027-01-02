@@ -35,3 +35,19 @@ impl fmt::Display for OptLevel {
         }
     }
 }
+
+pub use sonatina_codegen::RunsTarget;
+
+/// Code generation settings. Without an explicit runs target, the backend
+/// uses the selected optimization level's normal policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Optimization {
+    pub level: OptLevel,
+    pub runs: Option<RunsTarget>,
+}
+
+impl From<OptLevel> for Optimization {
+    fn from(level: OptLevel) -> Self {
+        Self { level, runs: None }
+    }
+}

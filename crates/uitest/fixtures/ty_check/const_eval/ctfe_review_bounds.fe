@@ -1,0 +1,34 @@
+struct Bounded<const N: usize>
+where
+    N > 0,
+{
+    data: [u8; N],
+}
+
+fn discard(_ n: usize) -> Type {
+    let t: Type = Bounded<n>
+    u8
+}
+
+type Invalid = discard(0)
+
+trait Allowed {}
+impl Allowed for u8 {}
+
+struct Restricted<T: Allowed> {
+    value: T,
+}
+
+fn discard_type(_ t: Type) -> Type {
+    let unused: Type = Restricted<t>
+    u8
+}
+
+type Rejected = discard_type(u16)
+
+fn discard_literal() -> Type {
+    let t: Type = Bounded<0>
+    u8
+}
+
+type InvalidLiteral = discard_literal()

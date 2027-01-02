@@ -27,8 +27,8 @@ error[8-0036]: missing effect `Store` required by `bump`
 51 │     bump(mut sc)
    │     ^^^^^^^^^^^^ `bump` requires effect `Store` to be in scope
    │
-   = require it in this function's signature with `uses Store`, so that its callers provide it
-   = or provide it to a block of this function with `with (Store = value) { .. }`
+   = require `mut Store` in the enclosing `uses` clause
+   = or provide `mut Store` locally in a `with` block
 
 error[8-0051]: unresolved effect
    ┌─ effect_rows.fe:46:45
@@ -45,4 +45,4 @@ error[8-0106]: missing effect row `C::E` required by `bump`
 42 │     c.bump()
    │     ^^^^^^^^ `bump` requires the row `C::E`
    │
-   = a row whose implementation is not known here is forwarded: require it via `uses C::E`
+   = a row whose implementation is not known here is forwarded: require `C::E` in the enclosing `uses` clause

@@ -4,7 +4,7 @@ use common::indexmap::IndexMap;
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind, resolve_imports,
+        NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind, resolve_imports_raw,
     },
 };
 
@@ -46,7 +46,7 @@ fn items_in_scope_impl<'db>(
     let scope = i_scope.scope(db);
     let domain = i_scope.domain(db);
 
-    let imports = &resolve_imports(db, scope.ingot(db)).1;
+    let imports = &resolve_imports_raw(db, scope.ingot_view(db)).1;
 
     // Collect direct child items first (highest precedence: Def)
     for child in scope.child_items(db) {

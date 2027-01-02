@@ -401,8 +401,9 @@ fn storage_map_root_effect_reports_runtime_root_error(fixture: Fixture<&str>) {
     });
     let message = err.to_string();
     assert!(
-        message.contains("standalone root")
-            && message.contains("no caller to supply ordinary effect parameters")
+        message.contains("function `main` cannot be used as a standalone runtime root")
+            && message.contains("nothing provides its effect `balances`")
+            && message.contains("no caller to provide effects")
             && message.contains("with (...)"),
         "unexpected error message:\n{message}"
     );
@@ -602,5 +603,290 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
     assert_eq!(
         notes, 1,
         "both bodies of `slot` should call one instance of `note`:\n{ir}"
+    );
+}
+
+#[test]
+fn unroll_hints_control_sonatina_loop_unrolling() {
+    let source = r#"
+msg LoopMsg {
+    #[selector = 0x01]
+    Unrolled { x: u256 } -> u256,
+    #[selector = 0x02]
+    KeptRolled { x: u256 } -> u256,
+    #[selector = 0x03]
+    AutoUnrolled { x: u256 } -> u256,
+}
+
+pub contract LoopProbe {
+    recv LoopMsg {
+        Unrolled { x } -> u256 {
+            unrolled(x)
+        }
+        KeptRolled { x } -> u256 {
+            kept_rolled(x)
+        }
+        AutoUnrolled { x } -> u256 {
+            auto_unrolled(x)
+        }
+    }
+}
+
+#[inline(never)]
+fn unrolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    #[unroll]
+    for i in 0..5 {
+        if (acc & 1) == 0 {
+            acc = acc ^ (i as u256)
+        } else {
+            acc = acc + 3
+        }
+    }
+    acc
+}
+
+#[inline(never)]
+fn kept_rolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    #[unroll(never)]
+    for i in 0..3 {
+        acc = acc ^ (i as u256)
+    }
+    acc
+}
+
+#[inline(never)]
+fn auto_unrolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    for i in 0..3 {
+        acc = acc ^ (i as u256)
+    }
+    acc
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let file_url = Url::parse("file:///unroll_hints_test.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, file_url, Some(source.to_string()));
+    let top_mod = db.top_mod(file);
+    let ir = emit_module_sonatina_ir_optimized(&db, top_mod, OptLevel::O2, None)
+        .expect("optimized Sonatina IR should emit");
+
+    let mut sections = ir.split("\nfunc ");
+    let _ = sections.next();
+    let mut unrolled_body = None;
+    let mut kept_rolled_body = None;
+    let mut auto_unrolled_body = None;
+    for sec in sections {
+        let header = sec.lines().next().unwrap_or("");
+        if header.contains("%unrolled(") {
+            unrolled_body = Some(sec);
+        } else if header.contains("%kept_rolled(") {
+            kept_rolled_body = Some(sec);
+        } else if header.contains("%auto_unrolled(") {
+            auto_unrolled_body = Some(sec);
+        }
+    }
+    let unrolled_body = unrolled_body.unwrap_or_else(|| panic!("missing unrolled fn:\n{ir}"));
+    let kept_rolled_body =
+        kept_rolled_body.unwrap_or_else(|| panic!("missing kept_rolled fn:\n{ir}"));
+    let auto_unrolled_body =
+        auto_unrolled_body.unwrap_or_else(|| panic!("missing auto_unrolled fn:\n{ir}"));
+
+    // `unrolled` has internal branches (`if`) so only the hinted generalized
+    // unroller handles it; its loop induction variable (`= lt ... 5.i256`)
+    // should be completely gone.
+    assert!(
+        !unrolled_body.contains(" = lt ") && !unrolled_body.contains(" 5.i256"),
+        "expected #[unroll] loop to be fully unrolled:\n{unrolled_body}"
+    );
+    // The unannotated control loop (`auto_unrolled`) proves the tiny 3-trip
+    // loop normally auto-unrolls, while `#[unroll(never)]` (`kept_rolled`)
+    // keeps its loop backedge intact.
+    assert!(
+        !auto_unrolled_body.contains("phi "),
+        "expected unannotated 3-trip loop to auto-unroll:\n{auto_unrolled_body}"
+    );
+    assert!(
+        kept_rolled_body.contains("phi "),
+        "expected #[unroll(never)] loop to stay rolled:\n{kept_rolled_body}"
+    );
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures", glob: "match_int_switch.fe")]
+fn integer_matches_are_switches(fixture: Fixture<&str>) {
+    let ir = with_top_mod_for_source(&fixture, |db, top_mod| {
+        emit_module_sonatina_ir(db, top_mod).expect("Sonatina IR should emit")
+    });
+    for name in [
+        "dense",
+        "sparse",
+        "signed_i8",
+        "signed_i256",
+        "wide",
+        "bytes",
+        "either",
+        "pair",
+        "by_usize",
+        "by_isize",
+        "single",
+        "is_seven",
+        "route",
+    ] {
+        let body = sonatina_function_body(&ir, &format!("%{name}("))
+            .unwrap_or_else(|| panic!("missing function `{name}`:\n{ir}"));
+        assert_eq!(
+            body.matches("br_table").count(),
+            1,
+            "`{name}` should switch once:\n{body}"
+        );
+        // `pair` still compares its `bool` component; no integer key is
+        // tested with `eq`.
+        let allowed_eq = usize::from(name == "pair");
+        assert_eq!(
+            body.matches(" = eq ").count(),
+            allowed_eq,
+            "`{name}` should not test its keys one by one:\n{body}"
+        );
+    }
+
+    // Keys are written at the width and signedness of the scrutinee.
+    let signed = sonatina_function_body(&ir, "%signed_i8(").expect("signed_i8");
+    for key in ["-3.i8", "-1.i8", "0.i8", "5.i8", "127.i8"] {
+        assert!(signed.contains(key), "missing key {key}:\n{signed}");
+    }
+    let bytes = sonatina_function_body(&ir, "%bytes(").expect("bytes");
+    for key in ["0.i8", "-1.i8"] {
+        assert!(bytes.contains(key), "missing key {key}:\n{bytes}");
+    }
+    let single = sonatina_function_body(&ir, "%single(").expect("single");
+    assert!(single.contains("7.i8"), "missing key 7:\n{single}");
+}
+
+/// The keys of a `br_table` line, `br_table v7 block3 (1.i32 block6) ...`, and
+/// the type of its keys.
+fn br_table_keys(line: &str) -> (String, Vec<String>) {
+    let mut ty = String::new();
+    let keys = line
+        .split('(')
+        .skip(1)
+        .map(|case| {
+            let key = case.split_whitespace().next().expect("a key");
+            let (value, key_ty) = key.rsplit_once('.').expect("a typed key");
+            ty = key_ty.to_string();
+            value.to_string()
+        })
+        .collect();
+    (ty, keys)
+}
+
+/// The EVM opcodes of `code` as tokens. Push immediates are kept, except the
+/// destination pushed for a jump, which depends on the layout of the code.
+fn evm_tokens(code: &[u8]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut pc = 0;
+    while pc < code.len() {
+        let op = code[pc];
+        if (0x60..=0x7f).contains(&op) {
+            let len = usize::from(op - 0x5f);
+            let end = (pc + 1 + len).min(code.len());
+            let is_destination = matches!(code.get(end), Some(0x56 | 0x57));
+            tokens.push(if is_destination {
+                "PUSH destination".to_string()
+            } else {
+                let immediate: String = code[pc + 1..end]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                format!("PUSH{len} {immediate}")
+            });
+            pc = end;
+        } else {
+            tokens.push(format!("{op:02x}"));
+            pc += 1;
+        }
+    }
+    tokens
+}
+
+/// The comparisons that choose an arm: each push of one of `keys` followed by
+/// its comparison and branch (`PUSH4 key; [DUP]; LT or EQ; PUSH destination; JUMPI`),
+/// in code order. The code of the arms between the tests is not included.
+fn key_tests(tokens: &[String], keys: &[String]) -> Vec<Vec<String>> {
+    let is_key = |token: &String| {
+        token
+            .strip_prefix("PUSH4 ")
+            .is_some_and(|immediate| keys.iter().any(|key| key == immediate))
+    };
+    let mut tests = Vec::new();
+    for i in 0..tokens.len() {
+        if !is_key(&tokens[i]) {
+            continue;
+        }
+        if let Some(window) = tokens.get(i..i + 5)
+            && matches!(window[2].as_str(), "10" | "14")
+            && window[3] == "PUSH destination"
+            && window[4] == "57"
+        {
+            tests.push(window.to_vec());
+        } else if let Some(window) = tokens.get(i..i + 4)
+            && matches!(window[1].as_str(), "10" | "14")
+            && window[2] == "PUSH destination"
+            && window[3] == "57"
+        {
+            tests.push(window.to_vec());
+        }
+    }
+    for key in keys {
+        let push = format!("PUSH4 {key}");
+        assert!(
+            tests.iter().any(|test| test[0] == push),
+            "missing comparison for selector {key}"
+        );
+    }
+    tests
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "dispatch_match_twin.fe")]
+fn dispatch_match_twin(fixture: Fixture<&str>) {
+    let (ir, bytecode) = with_top_mod_for_source(&fixture, |db, top_mod| {
+        (
+            emit_module_sonatina_ir_optimized(db, top_mod, OptLevel::O1, None)
+                .expect("optimized Sonatina IR should emit"),
+            fe_codegen::emit_module_sonatina_bytecode(db, top_mod, OptLevel::O1, None)
+                .expect("bytecode should emit"),
+        )
+    });
+
+    // Both runtime roots switch once over the 32 selectors, typed `i32`.
+    let tables: Vec<(String, Vec<String>)> = ir
+        .lines()
+        .filter(|line| line.contains("br_table"))
+        .map(br_table_keys)
+        .filter(|(_, keys)| keys.len() == 32)
+        .collect();
+    assert_eq!(tables.len(), 2, "one 32-key switch per contract:\n{ir}");
+    assert_eq!(tables[0].0, "i32");
+    assert_eq!(tables[1].0, "i32");
+    let mut keys: Vec<Vec<String>> = tables.into_iter().map(|(_, keys)| keys).collect();
+    keys.iter_mut().for_each(|keys| keys.sort());
+    assert_eq!(keys[0], keys[1], "the two switches have the same keys");
+
+    // The comparison trees are the same code, apart from jump destinations.
+    let selectors: Vec<String> = fixture
+        .content()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#[selector = 0x"))
+        .map(|rest| rest.trim_end_matches(']').to_string())
+        .collect();
+    assert_eq!(selectors.len(), 32);
+    let rust = evm_tokens(&bytecode["Disp32"].runtime);
+    let written = evm_tokens(&bytecode["Twin32"].runtime);
+    assert_eq!(
+        key_tests(&rust, &selectors),
+        key_tests(&written, &selectors),
+        "the Fe match and the Rust dispatcher should search alike"
     );
 }

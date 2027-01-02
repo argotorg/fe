@@ -1,0 +1,125 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/duplicate_trait_and_impl_members.fe
+---
+error[5-0007]: duplicate definition of `Out`
+  ┌─ duplicate_trait_and_impl_members.fe:6:10
+  │
+5 │     type Out
+  │          --- conflicts with this definition
+6 │     type Out
+  │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+   ┌─ duplicate_trait_and_impl_members.fe:16:11
+   │
+15 │     shape Out
+   │           --- conflicts with this definition
+16 │     shape Out
+   │           ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `N`
+   ┌─ duplicate_trait_and_impl_members.fe:21:11
+   │
+20 │     const N: u8
+   │           - conflicts with this definition
+21 │     const N: u8
+   │           ^ `N` is defined more than once
+
+error[5-0007]: duplicate definition of `f`
+   ┌─ duplicate_trait_and_impl_members.fe:26:8
+   │
+25 │     fn f(self)
+   │        - conflicts with this definition
+26 │     fn f(self)
+   │        ^ `f` is defined more than once
+
+error[5-0007]: duplicate definition of `X`
+   ┌─ duplicate_trait_and_impl_members.fe:31:8
+   │
+30 │     const X: u8
+   │           - conflicts with this definition
+31 │     fn X(self)
+   │        ^ `X` is defined more than once
+
+error[5-0007]: duplicate definition of `E`
+   ┌─ duplicate_trait_and_impl_members.fe:36:10
+   │
+35 │     uses E
+   │          - conflicts with this definition
+36 │     uses E
+   │          ^ `E` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+   ┌─ duplicate_trait_and_impl_members.fe:41:10
+   │
+40 │     type Out
+   │          --- conflicts with this definition
+41 │     type Out
+   │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+   ┌─ duplicate_trait_and_impl_members.fe:42:10
+   │
+40 │     type Out
+   │          --- conflicts with this definition
+41 │     type Out
+42 │     type Out
+   │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+   ┌─ duplicate_trait_and_impl_members.fe:65:10
+   │
+64 │     type Out = u8
+   │          --- conflicts with this definition
+65 │     type Out = u16
+   │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+   ┌─ duplicate_trait_and_impl_members.fe:70:11
+   │
+69 │     shape Out = (u8,)
+   │           --- conflicts with this definition
+70 │     shape Out = (u16,)
+   │           ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `N`
+   ┌─ duplicate_trait_and_impl_members.fe:75:11
+   │
+74 │     const N: u8 = 1
+   │           - conflicts with this definition
+75 │     const N: u8 = 2
+   │           ^ `N` is defined more than once
+
+error[5-0007]: duplicate definition of `E`
+   ┌─ duplicate_trait_and_impl_members.fe:80:10
+   │
+79 │     uses E = (A)
+   │          - conflicts with this definition
+80 │     uses E = (B)
+   │          ^ `E` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+    ┌─ duplicate_trait_and_impl_members.fe:108:10
+    │
+107 │ impl Fn(own u256) -> u256 for ConflictingResult {
+    │                      ---- conflicts with this definition
+108 │     type Out = bool
+    │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+    ┌─ duplicate_trait_and_impl_members.fe:114:10
+    │
+113 │ impl Fn(own u256) -> u256 for MatchingResult {
+    │                      ---- conflicts with this definition
+114 │     type Out = u256
+    │          ^^^ `Out` is defined more than once
+
+error[5-0007]: duplicate definition of `Out`
+    ┌─ duplicate_trait_and_impl_members.fe:138:10
+    │
+137 │     type Out = u256
+    │          --- conflicts with this definition
+138 │     type Out = u256
+    │          ^^^ `Out` is defined more than once

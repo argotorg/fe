@@ -1,0 +1,115 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_closed_const_param_errors.fe
+---
+error[2-0003]: `PrivEnum` is not visible
+   ┌─ trait_family_closed_const_param_errors.fe:46:36
+   │
+21 │     enum PrivEnum {
+   │          -------- `PrivEnum` is defined here
+   ·
+46 │ trait BadPrivEnum<const N: hidden::PrivEnum> {}
+   │                                    ^^^^^^^^ `PrivEnum` is not visible
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:36:26
+   │
+36 │ trait BadStruct<const N: NotConst> {}
+   │                          ^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:37:29
+   │
+37 │ trait BadStructDef<const N: NotConst = 1> {}
+   │                             ^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:38:33
+   │
+38 │ trait BadStructPart<T, const N: NotConst = 1> {}
+   │                                 ^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:39:29
+   │
+39 │ trait BadModStruct<const N: hidden::PrivStruct> {}
+   │                             ^^^^^^^^^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:40:31
+   │
+40 │ trait BadPayloadEnum<const N: BadEnum = 1> {}
+   │                               ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:41:29
+   │
+41 │ trait BadEmptyEnum<const N: Empty = 1> {}
+   │                             ^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:42:26
+   │
+42 │ trait BadString<const N: String = 1> {}
+   │                          ^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:43:31
+   │
+43 │ trait BadStructAlias<const N: StructAlias = 1> {}
+   │                               ^^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:44:36
+   │
+44 │ trait BadPayloadEnumAlias<const N: BadEnumAlias = 1> {}
+   │                                    ^^^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_closed_const_param_errors.fe:45:31
+   │
+45 │ trait BadStringAlias<const N: StringAlias = 1> {}
+   │                               ^^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_closed_const_param_errors.fe:64:36
+   │
+64 │ type WrongType = Fam<trait PlainU8<true>>
+   │                                    ^^^^ expected `u8` type here, but `bool` is given
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_closed_const_param_errors.fe:65:38
+   │
+65 │ type WrongBool = Fam<trait PlainBool<1>>
+   │                                      ^ expected `bool` type here, but `{integer}` is given
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_closed_const_param_errors.fe:66:38
+   │
+66 │ type WrongMode = Fam<trait PlainMode<1>>
+   │                                      ^ expected `Mode` type here, but `{integer}` is given
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_closed_const_param_errors.fe:68:35
+   │
+68 │ type WeirdBad = Fam<trait TrWeird<1>>
+   │                                   ^ expected `Weird` type here, but `{integer}` is given
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_closed_const_param_errors.fe:72:46
+   │
+72 │ type InvalidPrivEnum = Fam<trait BadPrivEnum<1>>
+   │                                              ^ expected `PrivEnum` type here, but `{integer}` is given
+
+error[3-0087]: integer literal out of range
+   ┌─ trait_family_closed_const_param_errors.fe:63:37
+   │
+63 │ type OutOfRange = Fam<trait PlainU8<300>>
+   │                                     ^^^ `300` is not representable in `u8`
+
+error[6-0005]: trait bound for concrete type is not allowed
+   ┌─ trait_family_closed_const_param_errors.fe:51:18
+   │
+51 │ enum Weird where One: TrWeird<Weird::A> {
+   │                  ^^^ `One` is a concrete type

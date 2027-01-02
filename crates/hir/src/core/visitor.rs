@@ -1433,6 +1433,12 @@ pub fn walk_expr<'db, V>(
             }
             visit_node_in_body!(visitor, ctxt, body_expr, expr);
         }
+
+        Expr::ItemQuote { holes, .. } => {
+            for (hole, _) in holes {
+                visit_node_in_body!(visitor, ctxt, hole, expr);
+            }
+        }
     }
 }
 
@@ -1646,10 +1652,10 @@ pub fn walk_generic_param_list<'db, V>(
     V: Visitor<'db> + ?Sized,
 {
     let parent_item = ctxt.scope().item();
-    for (i, param) in params.data(ctxt.db).iter().enumerate() {
+    for (i, (ast_idx, param)) in params.iter_with_ast_indices(ctxt.db).enumerate() {
         ctxt.with_new_scoped_ctxt(
             ScopeId::GenericParam(parent_item, i as u16),
-            |span| span.param(i),
+            |span| span.param(ast_idx),
             |ctxt| {
                 visitor.visit_generic_param(ctxt, param);
             },
@@ -1748,7 +1754,7 @@ pub fn walk_generic_arg<'db, V>(
             }
         }
 
-        GenericArg::Mode(_) | GenericArg::Infer => {}
+        GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {}
     }
 }
 
@@ -1962,7 +1968,7 @@ where
         0
     };
     match path.kind(ctxt.db) {
-        PathKind::Ident { .. } => {
+        PathKind::Ident { .. } | PathKind::BoundItem { .. } => {
             if let Some(ident) = path.ident(ctxt.db).to_opt() {
                 ctxt.with_new_ctxt(
                     |span| span.segment(idx).into_atom(),
@@ -1978,6 +1984,12 @@ where
             ctxt.with_new_ctxt(
                 |span| span.segment(idx).qualified_type().trait_qualifier(),
                 |ctxt| visitor.visit_trait_ref(ctxt, trait_),
+            );
+        }
+        PathKind::Type(type_) => {
+            ctxt.with_new_ctxt(
+                |span| span.segment(idx).ty(),
+                |ctxt| visitor.visit_ty(ctxt, type_),
             );
         }
     }
@@ -2060,6 +2072,26 @@ pub fn walk_type<'db, V>(
             },
         ),
 
+        TypeKind::Expr(body, generic_args) => {
+            if let Some(body) = body.to_opt() {
+                visitor.visit_body(&mut VisitorCtxt::with_body(ctxt.db, body), body);
+            }
+            if !generic_args.data(ctxt.db).is_empty() {
+                ctxt.with_new_ctxt(
+                    |span| span.into_call_type().generic_args(),
+                    |ctxt| visitor.visit_generic_arg_list(ctxt, *generic_args),
+                );
+            }
+        }
+
+        TypeKind::TraitFamily(reference) => {
+            if let Some(reference) = reference.to_opt() {
+                ctxt.with_new_ctxt(
+                    |span| span.into_trait_family_type().trait_ref(),
+                    |ctxt| visitor.visit_trait_ref(ctxt, reference),
+                );
+            }
+        }
         TypeKind::Never => {}
     }
 }

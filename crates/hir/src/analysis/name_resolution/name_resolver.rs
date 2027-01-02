@@ -3,7 +3,7 @@ use std::{cmp, fmt, mem};
 use crate::{
     core::{
         hir_def::{
-            Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
+            Enum, EnumVariant, GenericParam, GenericParamOwner, IdentId, ItemKind, Mod,
             TopLevelMod, Trait, Use, Visibility,
             prim_ty::PrimTy,
             scope_graph::{
@@ -34,22 +34,29 @@ pub struct EarlyNameQueryId<'db> {
     name: IdentId<'db>,
     /// The scope where the name is resolved.
     #[returns(copy)]
-    scope: ScopeId<'db>,
+    pub(crate) scope: ScopeId<'db>,
     #[returns(copy)]
     directive: QueryDirective,
+}
+
+/// Controls how far a name lookup propagates beyond the queried scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LookupDepth {
+    /// Only definitions and imports in the queried scope itself.
+    CurrentScope,
+    /// The queried scope and enclosing lexical scopes, excluding external
+    /// ingots and builtin primitive types.
+    Lexical,
+    /// The queried scope, enclosing lexical scopes, external ingots, and
+    /// builtin primitive types.
+    Full,
 }
 
 /// The query directive is used to control the name resolution behavior, such as
 /// whether to lookup the name in the lexical scope or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryDirective {
-    /// If `allow_lex` is `true`, then the query will be propagated to the
-    /// lexical scope if the name is not found in the current scope.
-    allow_lex: bool,
-
-    /// If `allow_external` is `true`, then the query will be propagated to the
-    /// external ingot and builtin types as well.
-    allow_external: bool,
+    depth: LookupDepth,
 
     /// If `allow_assoc_fn` is `false`, functions defined in an `impl`,
     /// `impl trait` or `trait` scope are not visible. This is the case for
@@ -71,26 +78,38 @@ impl QueryDirective {
     /// imports and external ingots.
     pub fn new() -> Self {
         Self {
-            allow_lex: true,
-            allow_external: true,
+            depth: LookupDepth::Full,
             allow_assoc_fn: true,
         }
     }
 
-    /// Disallow lexical scope lookup.
+    /// Restrict lookup to definitions and imports in the queried scope itself.
+    ///
+    /// External ingots and builtin primitive types have lower precedence than
+    /// lexical scopes, so disallowing lexical lookup disallows them too.
     pub fn disallow_lex(mut self) -> Self {
-        self.allow_lex = false;
+        self.depth = LookupDepth::CurrentScope;
         self
     }
 
     pub(super) fn disallow_external(mut self) -> Self {
-        self.allow_external = false;
+        if self.depth == LookupDepth::Full {
+            self.depth = LookupDepth::Lexical;
+        }
         self
     }
 
     fn disallow_assoc_fn(mut self) -> Self {
         self.allow_assoc_fn = false;
         self
+    }
+
+    fn allow_lex(self) -> bool {
+        self.depth != LookupDepth::CurrentScope
+    }
+
+    fn allow_external(self) -> bool {
+        self.depth == LookupDepth::Full
     }
 }
 
@@ -374,7 +393,7 @@ impl<'db> NameRes<'db> {
         matches!(self.domain, NameDomain::TYPE | NameDomain::VALUE)
     }
 
-    fn new_prim(prim: PrimTy) -> Self {
+    pub(super) fn new_prim(prim: PrimTy) -> Self {
         Self {
             kind: prim.into(),
             derivation: NameDerivation::Prim,
@@ -454,7 +473,7 @@ impl<'db> NameDerivation<'db> {
     /// scope, a definition shadows a named import, which shadows a glob
     /// import, and those shadow the names of lexical parents, external ingots
     /// and builtin types, in that order.
-    pub(super) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
+    pub(crate) fn cmp_precedence(&self, other: &Self) -> cmp::Ordering {
         let rank = |derivation: &Self| match derivation {
             NameDerivation::Prim => 0,
             NameDerivation::External => 1,
@@ -481,6 +500,14 @@ impl<'db, 'a> NameResolver<'db, 'a> {
     }
 
     pub(crate) fn resolve_query(&mut self, query: EarlyNameQueryId<'db>) -> NameResBucket<'db> {
+        self.walk(query, None).expect("closed lookup cannot wait")
+    }
+
+    pub(super) fn walk(
+        &mut self,
+        query: EarlyNameQueryId<'db>,
+        mut open: Option<(&mut crate::core::meta_pending::CheckCx<'db>, NameDomain)>,
+    ) -> Result<NameResBucket<'db>, crate::hir_def::Mod<'db>> {
         let mut bucket = NameResBucket::default();
 
         // The shadowing rule is
@@ -497,7 +524,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
-            let allow_lex = query.directive(self.db).allow_lex;
+            let allow_lex = query.directive(self.db).allow_lex();
             let mut process_edge =
                 |edge: &ScopeEdge<'db>| match edge.kind.propagate(self.db, name, allow_lex) {
                     PropagationResult::Terminated => {
@@ -548,6 +575,12 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             }
         }
 
+        if let Some((cx, domain)) = open.as_mut()
+            && !cx.layer_absent(self.db, scope, query.name(self.db), *domain, &bucket)?
+        {
+            open = None;
+        }
+
         // 4. Look for the name in the lexical scope if it exists.
         if let Some(parent) = parent {
             let directive = query
@@ -557,30 +590,30 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             let query_for_parent =
                 EarlyNameQueryId::new(self.db, query.name(self.db), parent, directive);
 
-            let mut resolved = self.resolve_query(query_for_parent);
+            let mut resolved = self.walk(query_for_parent, open)?;
             resolved.set_lexed_derivation();
             bucket.merge(self.db, &resolved);
         }
 
-        if !query.directive(self.db).allow_external {
-            return bucket;
+        if !query.directive(self.db).allow_external() {
+            return Ok(bucket);
         }
 
         // 5. Look for the name in the external ingots.
         query
             .scope(self.db)
             .top_mod(self.db)
-            .ingot(self.db)
-            .resolved_external_ingots(self.db)
+            .ingot_view(self.db)
+            .resolved_external_ingots_at(self.db)
             .iter()
-            .for_each(|(name, ingot)| {
+            .for_each(|(name, ext_view)| {
                 if *name == query.name(self.db) {
                     // We don't care about the result of `push` because we assume ingots are
                     // guaranteed to be unique.
                     bucket.push(
                         self.db,
                         &NameRes::new_from_scope(
-                            ScopeId::from_item((ingot.root_mod(self.db)).into()),
+                            ScopeId::from_item((ext_view.root_mod_at(self.db)).into()),
                             NameDomain::TYPE,
                             NameDerivation::External,
                         ),
@@ -595,7 +628,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             bucket.push(self.db, &NameRes::new_prim(prim));
         }
 
-        bucket
+        Ok(bucket)
     }
 
     /// Collect all visible resolutions in the given `target` scope.
@@ -781,7 +814,7 @@ bitflags! {
 
 #[allow(non_upper_case_globals)]
 impl NameDomain {
-    pub(super) fn from_scope(db: &dyn HirAnalysisDb, scope: ScopeId) -> Self {
+    pub(crate) fn from_scope(db: &dyn HirAnalysisDb, scope: ScopeId) -> Self {
         match scope {
             ScopeId::Item(ItemKind::Func(_) | ItemKind::Const(_))
             | ScopeId::FuncParam(..)
@@ -810,7 +843,7 @@ impl Default for NameDomain {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum PropagationResult {
+pub(crate) enum PropagationResult {
     /// The query is resolved to the next scope(edge's destination).
     Terminated,
     /// The query resolution should be continued, i.e., the query is propagated
@@ -822,7 +855,7 @@ enum PropagationResult {
 
 impl<'db> EdgeKind<'db> {
     /// Returns how a query for `name` propagates along an edge of this kind.
-    fn propagate(
+    pub(crate) fn propagate(
         self,
         db: &'db dyn HirAnalysisDb,
         name: IdentId<'db>,

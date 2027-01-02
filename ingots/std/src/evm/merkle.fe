@@ -17,8 +17,10 @@
 /// `hash_pair_sorted` uses the compiler's pure word-hashing intrinsic.
 ///
 /// Proofs are read in place from any `ProofNodes` source: `MemSlice<u256>`,
-/// or an ABI `bytes32[]` / `uint256[]` (`DynArray<Bytes32>` /
-/// `DynArray<u256>`, e.g. a decoded message field). Nothing is copied.
+/// an ABI `bytes32[]` / `uint256[]` (`DynArray<Bytes32>` / `DynArray<u256>`),
+/// a lazy calldata `ArrayView<I, Bytes32>` / `ArrayView<I, u256>`, or a
+/// validated 32-byte-aligned `PackedNodes<I>` over `BytesView<I>`. Nothing is
+/// copied.
 ///
 /// ```ignore
 /// use std::evm::merkle
@@ -28,43 +30,145 @@
 ///     merkle::verify(proof, root: store.root, leaf)
 /// }
 /// ```
-use ingot::abi::DynArray
+use core::Copy
+use core::Option
+use core::abi::{ByteInput, BytesView}
 use core::ptr::{self, FixedMemBuffer, MemSlice}
-use ingot::abi::Bytes32
+use ingot::abi::{ArrayView, Bytes32, DynArray}
 use super::ops
 
 /// A sequence of 32-byte Merkle proof nodes, ordered from the leaf's
 /// sibling up to the child of the root.
 pub trait ProofNodes {
-    /// The nodes as a word slice over the source's own memory.
-    fn nodes(self) -> ref MemSlice<u256>
+    /// Number of sibling nodes in the proof.
+    fn len(self) -> usize
+
+    /// Returns node `index`. The caller ensures `index < len()`.
+    unsafe fn node_unchecked(self, _ index: usize) -> u256
 }
 
 impl ProofNodes for MemSlice<u256> {
-    fn nodes(self) -> ref MemSlice<u256> {
-        ref self
+    #[inline(always)]
+    fn len(self) -> usize {
+        MemSlice::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        ops::mload(ptr::offset_bytes(ptr::cast<u256, u8>(self.ptr()), index * 32))
     }
 }
 
 impl ProofNodes for DynArray<u256> {
-    fn nodes(self) -> ref MemSlice<u256> {
-        unsafe { dyn_array_words(self.encoded_span().ptr(), len: self.len()) }
+    #[inline(always)]
+    fn len(self) -> usize {
+        DynArray::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        let words = ptr::offset_bytes(self.encoded_span().ptr(), 32)
+        ops::mload(ptr::offset_bytes(words, index * 32))
     }
 }
 
 /// `Bytes32` elements are used as raw 32-byte words, exactly as Solidity's
 /// `bytes32[]`; no per-element decoding happens.
 impl ProofNodes for DynArray<Bytes32> {
-    fn nodes(self) -> ref MemSlice<u256> {
-        unsafe { dyn_array_words(self.encoded_span().ptr(), len: self.len()) }
+    #[inline(always)]
+    fn len(self) -> usize {
+        DynArray::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        let words = ptr::offset_bytes(self.encoded_span().ptr(), 32)
+        ops::mload(ptr::offset_bytes(words, index * 32))
     }
 }
 
-// Static-element DynArray tails are the length word followed by `len`
-// element words, validated when the array is constructed or decoded.
-#[inline(always)]
-unsafe fn dyn_array_words(_ data: *u8, len: usize) -> ref MemSlice<u256> {
-    MemSlice::from_raw_parts(ptr: ptr::cast<u8, u256>(ptr::offset_bytes(data, 32)), len)
+/// Stream 32-byte nodes directly from a lazy `ArrayView<I, u256>` (such as
+/// calldata) without copying the proof into memory.
+impl<I: ByteInput + Copy> ProofNodes for ArrayView<I, u256> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        ArrayView::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.input().word_at(self.heads_pos() + (index as u256) * 32)
+    }
+}
+
+/// Stream 32-byte nodes directly from a lazy `ArrayView<I, Bytes32>` (such as
+/// calldata) without copying the proof into memory.
+impl<I: ByteInput + Copy> ProofNodes for ArrayView<I, Bytes32> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        ArrayView::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.input().word_at(self.heads_pos() + (index as u256) * 32)
+    }
+}
+
+/// A validated sequence of tightly packed 32-byte Merkle proof nodes backed by
+/// a `BytesView<I>` (for example from a borrowed `CalldataBytesView`).
+///
+/// Construct with `PackedNodes::try_from`, which rejects views whose byte
+/// length is not a multiple of 32 instead of silently truncating.
+pub struct PackedNodes<I> {
+    view: BytesView<I>,
+    len: usize,
+}
+
+impl<I> Copy for PackedNodes<I>
+    where I: Copy
+{}
+
+impl<I> PackedNodes<I>
+    where I: ByteInput + Copy
+{
+    /// Returns `Some` when `view.len()` is a multiple of 32 bytes, or `None`
+    /// otherwise.
+    #[inline(always)]
+    pub fn try_from(_ view: BytesView<I>) -> Option<Self> {
+        if view.len() % 32 != 0 {
+            return Option::None
+        }
+        Option::Some(Self { view, len: view.len() / 32 })
+    }
+
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<I: ByteInput + Copy> ProofNodes for PackedNodes<I> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.len
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.view.input().word_at(self.view.start() + (index as u256) * 32)
+    }
 }
 
 /// `keccak256(abi.encode(min(a, b), max(a, b)))`: OpenZeppelin's
@@ -86,15 +190,13 @@ pub fn hash_pair_sorted(_ a: u256, _ b: u256) -> u256 {
 /// Same as OpenZeppelin `MerkleProof.processProof`.
 #[arithmetic(unchecked)]
 pub fn process_proof<P: ProofNodes>(proof: P, leaf: u256) -> u256 {
-    let nodes = proof.nodes()
-    let len = nodes.len() as u256
-    let base = ptr::cast<u256, u8>(nodes.ptr())
+    let len = proof.len()
     let buffer = unsafe { FixedMemBuffer<64>::alloc_uninit() }
     let scratch = buffer.ptr()
     var node = leaf
-    var i: u256 = 0
+    var i: usize = 0
     while i < len {
-        unsafe { node = sorted_into(scratch, node, ops::mload(ptr::offset_bytes(base, (i * 32).downcast_unchecked()))) }
+        unsafe { node = sorted_into(scratch, node, proof.node_unchecked(i)) }
         i += 1
     }
     node
@@ -123,17 +225,15 @@ pub fn verify<P: ProofNodes>(proof: P, root: u256, leaf: u256) -> bool {
 /// with the 3-byte key as `index`), before its final typehash step.
 #[arithmetic(unchecked)]
 pub fn process_indexed_proof<P: ProofNodes>(proof: P, leaf: u256, index: u256) -> u256 {
-    let nodes = proof.nodes()
-    let len = nodes.len() as u256
-    let base = ptr::cast<u256, u8>(nodes.ptr())
+    let len = proof.len()
     let buffer = unsafe { FixedMemBuffer<64>::alloc_uninit() }
     let scratch = buffer.ptr()
     let right_at = ptr::offset_bytes(scratch, 32)
     var node = leaf
-    var i: u256 = 0
+    var i: usize = 0
     while i < len {
-        let sibling = unsafe { ops::mload(ptr::offset_bytes(base, (i * 32).downcast_unchecked())) }
-        if (index >> i) & 1 == 1 {
+        let sibling = unsafe { proof.node_unchecked(i) }
+        if (index >> (i as u256)) & 1 == 1 {
             unsafe {
                 ops::mstore(addr: scratch, value: sibling)
                 ops::mstore(addr: right_at, value: node)

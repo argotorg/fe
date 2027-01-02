@@ -1,0 +1,508 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/impl_private_target_diags.fe
+---
+error[2-0002]: `UnknownTr` is not found
+   ┌─ impl_private_target_diags.fe:39:6
+   │
+39 │ impl UnknownTr for m::Priv {}
+   │      ^^^^^^^^^ `UnknownTr` is not found
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:38:41
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+38 │ impl<const N: NotConstTy> Marker for m::Priv {}
+   │                                         ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:39:23
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+39 │ impl UnknownTr for m::Priv {}
+   │                       ^^^^ `Priv` is not visible
+
+error[2-0003]: `PrivTr` is not visible
+   ┌─ impl_private_target_diags.fe:40:9
+   │
+ 3 │     trait PrivTr {}
+   │           ------ `PrivTr` is defined here
+   ·
+40 │ impl m::PrivTr for m::Priv {}
+   │         ^^^^^^ `PrivTr` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:40:23
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+40 │ impl m::PrivTr for m::Priv {}
+   │                       ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:41:17
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+41 │ impl Hkt for m::Priv {}
+   │                 ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:42:24
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+42 │ impl NeedMethod for m::Priv {}
+   │                        ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:43:22
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+43 │ impl HasAssoc for m::Priv {
+   │                      ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:46:28
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+46 │ impl NeedMethod for Box<m::Priv> {}
+   │                            ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:47:45
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+47 │ impl<const N: NotConstTy> Marker for Box<m::Priv> {}
+   │                                             ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:50:20
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+50 │ impl Marker for m::Priv {}
+   │                    ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:54:10
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+54 │ impl (m::Priv, u8) {}
+   │          ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:98:26
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+98 │ impl NeedMethod for (<m::Priv as Grow>::Next, u8) {}
+   │                          ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ impl_private_target_diags.fe:99:11
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+99 │ impl (<m::Priv as Grow>::Next, u8) {}
+   │           ^^^^ `Priv` is not visible
+
+error[2-0003]: `PrivNorm` is not visible
+    ┌─ impl_private_target_diags.fe:100:25
+    │
+ 13 │     type PrivNorm = <super::GrowSeed as super::Grow>::Next
+    │          -------- `PrivNorm` is defined here
+    ·
+100 │ impl NeedMethod for (m::PrivNorm, u8) {}
+    │                         ^^^^^^^^ `PrivNorm` is not visible
+
+error[2-0003]: `PrivNorm` is not visible
+    ┌─ impl_private_target_diags.fe:101:10
+    │
+ 13 │     type PrivNorm = <super::GrowSeed as super::Grow>::Next
+    │          -------- `PrivNorm` is defined here
+    ·
+101 │ impl (m::PrivNorm, u8) {}
+    │          ^^^^^^^^ `PrivNorm` is not visible
+
+error[2-0003]: `PrivGrow` is not visible
+    ┌─ impl_private_target_diags.fe:102:38
+    │
+  4 │     trait PrivGrow {
+    │           -------- `PrivGrow` is defined here
+    ·
+102 │ impl NeedMethod for (<GrowSeed as m::PrivGrow>::Next, u8) {}
+    │                                      ^^^^^^^^ `PrivGrow` is not visible
+
+error[2-0003]: `PrivGrow` is not visible
+    ┌─ impl_private_target_diags.fe:103:23
+    │
+  4 │     trait PrivGrow {
+    │           -------- `PrivGrow` is defined here
+    ·
+103 │ impl (<GrowSeed as m::PrivGrow>::Next, u8) {}
+    │                       ^^^^^^^^ `PrivGrow` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:104:29
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+104 │ impl NeedMethod for Box<<m::Priv as Grow>::Next> {}
+    │                             ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:105:32
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+105 │ impl NeedMethod for DropFn<<m::Priv as Grow>::Next> {}
+    │                                ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:106:17
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+106 │ impl DropFn<<m::Priv as Grow>::Next> {}
+    │                 ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:109:42
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+109 │ impl NormConflict for NeedAliasLocal<<m::Priv as Grow>::Next> {}
+    │                                          ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:117:39
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+117 │ impl NeedMethod for NeedAliasLocal<m::Priv> {}
+    │                                       ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:118:24
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+118 │ impl NeedAliasLocal<m::Priv> {}
+    │                        ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:119:21
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+119 │ impl NeedAliasU8<m::Priv> {}
+    │                     ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:125:40
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+125 │ impl LocalMarker for NeedAliasLocal<m::Priv> {}
+    │                                        ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:127:36
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+127 │ impl NeedMethod for Box<Bounded<m::Priv>> {}
+    │                                    ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ impl_private_target_diags.fe:128:21
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+128 │ impl Box<Bounded<m::Priv>> {}
+    │                     ^^^^ `Priv` is not visible
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:64:17
+   │
+64 │ impl Marker for fn_item {}
+   │                 ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:65:6
+   │
+65 │ impl fn_item {}
+   │      ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:66:25
+   │
+66 │ impl NeedMethod for Box<fn_item> {}
+   │                         ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:67:7
+   │
+67 │ impl (fn_item, u8) {}
+   │       ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:68:25
+   │
+68 │ impl Marker for Bounded<fn_item> {}
+   │                         ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:69:14
+   │
+69 │ impl Bounded<fn_item> {}
+   │              ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:70:28
+   │
+70 │ impl NeedMethod for DropFn<fn_item> {}
+   │                            ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[2-0006]: expected type item here
+   ┌─ impl_private_target_diags.fe:71:13
+   │
+71 │ impl DropFn<fn_item> {}
+   │             ^^^^^^^ expected type here, but found fn `fn_item`
+
+error[3-0009]: invalid const parameter type
+   ┌─ impl_private_target_diags.fe:38:15
+   │
+38 │ impl<const N: NotConstTy> Marker for m::Priv {}
+   │               ^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+   ┌─ impl_private_target_diags.fe:47:15
+   │
+47 │ impl<const N: NotConstTy> Marker for Box<m::Priv> {}
+   │               ^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ impl_private_target_diags.fe:44:16
+   │
+44 │     type Out = String<32>
+   │                ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ impl_private_target_diags.fe:72:21
+   │
+72 │ impl NeedMethod for String<32> {}
+   │                     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ impl_private_target_diags.fe:73:6
+   │
+73 │ impl String<32> {}
+   │      ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:11:21
+   │
+11 │         type Next = <super::GrowWrap<T> as PrivGrow>::Next
+   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:13:21
+   │
+13 │     type PrivNorm = <super::GrowSeed as super::Grow>::Next
+   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:88:17
+   │
+88 │     type Next = <GrowWrap<T> as Grow>::Next
+   │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:90:18
+   │
+90 │ type NormLimit = <GrowSeed as Grow>::Next
+   │                  ^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:92:22
+   │
+92 │ impl NeedMethod for (NormLimit, u8) {}
+   │                      ^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:93:7
+   │
+93 │ impl (NormLimit, u8) {}
+   │       ^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:98:22
+   │
+98 │ impl NeedMethod for (<m::Priv as Grow>::Next, u8) {}
+   │                      ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+   ┌─ impl_private_target_diags.fe:99:7
+   │
+99 │ impl (<m::Priv as Grow>::Next, u8) {}
+   │       ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:100:22
+    │
+100 │ impl NeedMethod for (m::PrivNorm, u8) {}
+    │                      ^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:101:7
+    │
+101 │ impl (m::PrivNorm, u8) {}
+    │       ^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:102:22
+    │
+102 │ impl NeedMethod for (<GrowSeed as m::PrivGrow>::Next, u8) {}
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:103:7
+    │
+103 │ impl (<GrowSeed as m::PrivGrow>::Next, u8) {}
+    │       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:104:25
+    │
+104 │ impl NeedMethod for Box<<m::Priv as Grow>::Next> {}
+    │                         ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:105:28
+    │
+105 │ impl NeedMethod for DropFn<<m::Priv as Grow>::Next> {}
+    │                            ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:106:13
+    │
+106 │ impl DropFn<<m::Priv as Grow>::Next> {}
+    │             ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:108:38
+    │
+108 │ impl NormConflict for NeedAliasLocal<<GrowSeed as Grow>::Next> {}
+    │                                      ^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ impl_private_target_diags.fe:109:38
+    │
+109 │ impl NormConflict for NeedAliasLocal<<m::Priv as Grow>::Next> {}
+    │                                      ^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[5-0001]: conflicting trait implementations
+   ┌─ impl_private_target_diags.fe:38:38
+   │
+38 │ impl<const N: NotConstTy> Marker for m::Priv {}
+   │                                      ^^^^^^^ this trait implementation
+   ·
+50 │ impl Marker for m::Priv {}
+   │                 ------- conflicts with this trait implementation
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ impl_private_target_diags.fe:41:6
+   │
+41 │ impl Hkt for m::Priv {}
+   │      ^^^ expected `(* -> *)` kind, but `Priv` has `*` kind
+
+error[6-0002]: not all trait methods are implemented
+   ┌─ impl_private_target_diags.fe:42:21
+   │
+42 │ impl NeedMethod for m::Priv {}
+   │                     ^^^^^^^ missing implementations: req
+
+error[6-0002]: not all trait methods are implemented
+   ┌─ impl_private_target_diags.fe:46:21
+   │
+46 │ impl NeedMethod for Box<m::Priv> {}
+   │                     ^^^^^^^^^^^^ missing implementations: req
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:117:21
+    │
+117 │ impl NeedMethod for NeedAliasLocal<m::Priv> {}
+    │                     ^^^^^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:118:6
+    │
+118 │ impl NeedAliasLocal<m::Priv> {}
+    │      ^^^^^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:119:6
+    │
+119 │ impl NeedAliasU8<m::Priv> {}
+    │      ^^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:125:22
+    │
+125 │ impl LocalMarker for NeedAliasLocal<m::Priv> {}
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:127:25
+    │
+127 │ impl NeedMethod for Box<Bounded<m::Priv>> {}
+    │                         ^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ impl_private_target_diags.fe:128:10
+    │
+128 │ impl Box<Bounded<m::Priv>> {}
+    │          ^^^^^^^^^^^^^^^^ `Priv` doesn't implement `NeedBound`
+
+error[6-0011]: invalid inherent implementation
+   ┌─ impl_private_target_diags.fe:54:6
+   │
+54 │ impl (m::Priv, u8) {}
+   │      ^^^^^^^^^^^^^ inherent impl is not allowed for foreign type `()`

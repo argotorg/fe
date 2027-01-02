@@ -1,0 +1,35 @@
+// A name that is not found inside a family written in the key of an impl's row
+// is reported directly at the unknown name, matching the ordinary key
+// `Tr<NoSuch>`. A missing family argument is reported at the family trait's
+// name. The impl row reports it once when several methods use the row.
+
+trait Tr<A> {}
+trait Rel<A> {}
+trait NoDef<A> {}
+trait Derive<P: * -> Constraint> {}
+struct Fam<P: * -> Constraint> {}
+struct S {}
+trait Row {
+    uses E
+    fn run() uses E
+    fn run_again() uses E
+}
+impl Row for S {
+    uses E = (
+        a: Derive<trait Rel<NoSuch>>,
+        b: Fam<trait Rel<NoSuch>>,
+        c: Derive<trait NoDef>,
+    )
+    fn run() uses E {}
+    fn run_again() uses E {}
+}
+trait OrdinaryRow {
+    uses E
+    fn run() uses E
+}
+impl OrdinaryRow for S {
+    uses E = (
+        a: Tr<NoSuch>,
+    )
+    fn run() uses E {}
+}

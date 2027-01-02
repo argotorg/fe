@@ -91,11 +91,141 @@ impl ModuleAnalysisPass for ParsingPass {
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher>> {
-        parse_file_impl(db, top_mod)
+        parse_file_impl(db, top_mod.file(db))
             .errors
             .iter()
             .map(|d| Box::new(d.clone()) as _)
             .collect::<Vec<_>>()
+    }
+}
+
+pub use crate::core::generation::GenerationDiag;
+
+impl DiagnosticVoucher for GenerationDiag<'_> {
+    fn to_complete(
+        &self,
+        db: &dyn crate::analysis::diagnostics::SpannedHirAnalysisDb,
+    ) -> common::diagnostics::CompleteDiagnostic {
+        let diag = match self {
+            Self::Request(diag) => diag,
+            Self::Reported { key, report } => {
+                return report.for_request(db, key);
+            }
+            Self::Semantic { diagnostic, .. } => {
+                return diagnostic.diag(db).to_complete(db);
+            }
+            Self::AlreadyDiagnosed { key } => {
+                let span = db.workspace().get(db, &key.file).map(|file| {
+                    common::diagnostics::Span::new(
+                        file,
+                        key.range,
+                        common::diagnostics::SpanKind::Original,
+                    )
+                });
+                let message = "module generator expression failed checks".to_string();
+                return common::diagnostics::CompleteDiagnostic::new(
+                    common::diagnostics::Severity::Error,
+                    message.clone(),
+                    vec![common::diagnostics::SubDiagnostic::new(
+                        common::diagnostics::LabelStyle::Primary,
+                        message,
+                        span,
+                    )],
+                    Vec::new(),
+                    common::diagnostics::GlobalErrorCode::new(
+                        common::diagnostics::DiagnosticPass::TyCheck,
+                        90,
+                    ),
+                );
+            }
+        };
+        let span = db.workspace().get(db, &diag.file).map(|file| {
+            common::diagnostics::Span::new(
+                file,
+                diag.range,
+                common::diagnostics::SpanKind::Original,
+            )
+        });
+        let mut subs = vec![common::diagnostics::SubDiagnostic::new(
+            common::diagnostics::LabelStyle::Primary,
+            diag.message.clone(),
+            span,
+        )];
+        for label in &diag.secondary_labels {
+            let sec_span = db.workspace().get(db, &label.file).map(|file| {
+                common::diagnostics::Span::new(
+                    file,
+                    label.range,
+                    common::diagnostics::SpanKind::Original,
+                )
+            });
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                label.message.clone(),
+                sec_span,
+            ));
+        }
+        let code = if diag.is_pending_dependency {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::Generation,
+                0,
+            )
+        } else {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::TyCheck,
+                90,
+            )
+        };
+        common::diagnostics::CompleteDiagnostic::new(
+            common::diagnostics::Severity::Error,
+            diag.message.clone(),
+            subs,
+            Vec::new(),
+            code,
+        )
+    }
+}
+
+/// Analysis pass that collects compile-time `Derive` and `Generate` diagnostics.
+#[derive(Clone, Copy)]
+pub struct GenerationAnalysisPass {}
+
+impl ModuleAnalysisPass for GenerationAnalysisPass {
+    fn run_on_module<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let Some(file_url) = top_mod.file(db).url(db) else {
+            return Vec::new();
+        };
+        let ingot = top_mod.ingot(db);
+        let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
+            crate::core::generation::ingot_generation_diagnostics(db, ingot)
+                .iter()
+                .filter(|issue| {
+                    issue.requesting_file() == &file_url && !issue.is_already_diagnosed()
+                })
+                .map(|diag| Box::new(diag.clone()) as _)
+                .collect();
+
+        // Nested request errors inside `derive_items` are only lowered at
+        // `Stage::Prepared` once `ingot_generation_gate` succeeds.
+        if top_mod.stage(db) == common::ingot::Stage::Prepared
+            && crate::core::generation::ingot_generation_gate(db, ingot)
+        {
+            for (_, range, err) in &top_mod.scope_graph(db).generation_errors {
+                let diag = common::generation::FrozenGenerationDiag {
+                    message: err.clone(),
+                    file: file_url.clone(),
+                    range: *range,
+                    is_pending_dependency: false,
+                    secondary_labels: Vec::new(),
+                };
+                out.push(Box::new(GenerationDiag::from(diag)));
+            }
+        }
+        out
     }
 }
 
@@ -311,6 +441,11 @@ fn semantic_field_type_errors<'db>(
             }
 
             let resolved_ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+            if resolved_ty.runtime_shape(db, assumptions)
+                != crate::analysis::ty::adt_def::RuntimeShape::Representable
+            {
+                continue;
+            }
             // Only a type with an ABI encoding lacks just its Solidity name;
             // the generated code reports types that cannot be encoded.
             let kind = if resolved_ty.is_tuple(db) {
@@ -450,7 +585,7 @@ impl ModuleAnalysisPass for AttrMisusePass {
         &mut self,
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
-    ) -> Vec<Box<dyn DiagnosticVoucher>> {
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
         // Loop attributes in a function body are checked when the body is
         // lowered, which may happen apart from the module.
         let func_body_diagnostics = top_mod.all_funcs(db).iter().flat_map(|&func| {
@@ -470,6 +605,27 @@ impl ModuleAnalysisPass for AttrMisusePass {
             LowerDiagnostic::FieldModifier(d) => Some(Box::new(d.clone()) as _),
             _ => None,
         }));
+        diags.extend(
+            top_mod
+                .all_funcs(db)
+                .iter()
+                .copied()
+                .filter(|func| func.top_mod(db) == top_mod)
+                .filter_map(|func| {
+                    let info = func.manual_contract_root_attr_error(db)?;
+                    if info.reported_by_lower {
+                        return None;
+                    }
+                    Some(
+                        Box::new(crate::analysis::diagnostics::ManualContractRootAttrDiag {
+                            func,
+                            kind: info.kind,
+                            attr_name: info.attr_name,
+                            source_idx: info.source_idx,
+                        }) as _,
+                    )
+                }),
+        );
         diags
     }
 }

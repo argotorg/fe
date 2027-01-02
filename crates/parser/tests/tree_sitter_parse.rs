@@ -610,10 +610,14 @@ const TREE_SITTER_UNREADABLE: &[&str] = &[
 fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
     let mut parser = new_parser();
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let const_where_fixtures = manifest.join("../uitest/fixtures/ty_check/const_where");
+    let malformed_condition =
+        const_where_fixtures.join("unparsable_condition_reports_only_the_parse_error.fe");
+    let mut checked_malformed_condition = false;
     let dirs = [
         manifest.join("test_files/syntax_node/items"),
         manifest.join("../fmt/tests/fixtures"),
-        manifest.join("../uitest/fixtures/ty_check/const_where"),
+        const_where_fixtures,
         manifest.join("../../ingots/core/src"),
         manifest.join("../../ingots/std/src"),
     ];
@@ -632,6 +636,17 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
                 .replace("\r\n", "\n");
+            if path == malformed_condition {
+                let (_, native_errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+                let tree_sitter_errors = parse_errors(&mut parser, &source);
+                assert!(!native_errors.is_empty(), "native parser accepted {source}");
+                assert!(
+                    !tree_sitter_errors.is_empty(),
+                    "tree-sitter accepted {source}"
+                );
+                checked_malformed_condition = true;
+                continue;
+            }
             let expected = parser_item_shapes(&source);
             let found = tree_sitter_item_shapes(&mut parser, &source);
             compared.extend(
@@ -648,9 +663,576 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             }
         }
     }
+    assert!(
+        checked_malformed_condition,
+        "missing malformed condition fixture"
+    );
     assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
     assert_eq!(
         compared.into_iter().collect::<Vec<_>>(),
         ["enum", "function", "impl", "impl trait", "struct", "trait"],
     );
+}
+
+/// A record initializer's `{` has to follow the path on the same line, in the
+/// compiler's parser and in the grammar alike. On a later line the braces are
+/// a block, with or without a comment in between.
+#[test]
+fn tree_sitter_agrees_on_record_initializer_brace_line() {
+    fn parser_records(source: &str) -> usize {
+        use fe_parser::{SyntaxKind, SyntaxNode};
+        let (green, _) = parse_source_file(source, RecoveryMode::NoRecover);
+        SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .count()
+    }
+
+    fn tree_sitter_records(parser: &mut Parser, source: &str) -> usize {
+        fn walk(node: tree_sitter::Node) -> usize {
+            let mut cursor = node.walk();
+            usize::from(node.kind() == "record_expression")
+                + node.children(&mut cursor).map(walk).sum::<usize>()
+        }
+        let tree = parser.parse(source, None).expect("parser returned None");
+        walk(tree.root_node())
+    }
+
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "brace_on_next_line",
+            "fn f() {\n    let p = Point\n    { x: 1, y: 2 }\n}\n",
+            0,
+        ),
+        (
+            "comment_then_brace_on_next_line",
+            "fn f() {\n    let p = Point // note\n    { x: 1 }\n}\n",
+            0,
+        ),
+        (
+            "block_statement_after_a_path",
+            "fn f() {\n    var s = a\n    { s = s + 1 }\n}\n",
+            0,
+        ),
+        (
+            "brace_on_the_paths_line",
+            "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    }\n}\n",
+            1,
+        ),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(parser_records(source), expected, "parser: {name}");
+        assert_eq!(
+            tree_sitter_records(&mut parser, source),
+            expected,
+            "tree-sitter: {name}",
+        );
+    }
+}
+
+/// What a parser made of a source: a rejection, or the number of record
+/// initializers in an accepted tree.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Rejected,
+    Records(usize),
+}
+
+fn parser_outcome(source: &str) -> Outcome {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+    if !errors.is_empty() {
+        return Outcome::Rejected;
+    }
+    Outcome::Records(
+        SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .count(),
+    )
+}
+
+/// The number of record expressions in the tree, errors or not.
+fn tree_sitter_record_nodes(parser: &mut Parser, source: &str) -> (usize, bool) {
+    fn walk(node: tree_sitter::Node) -> usize {
+        let mut cursor = node.walk();
+        usize::from(node.kind() == "record_expression")
+            + node.children(&mut cursor).map(walk).sum::<usize>()
+    }
+    let tree = parser.parse(source, None).expect("parser returned None");
+    (walk(tree.root_node()), tree.root_node().has_error())
+}
+
+fn tree_sitter_outcome(parser: &mut Parser, source: &str) -> Outcome {
+    match tree_sitter_record_nodes(parser, source) {
+        (_, true) => Outcome::Rejected,
+        (records, false) => Outcome::Records(records),
+    }
+}
+
+/// The same-line rule for a record initializer's `{` holds inside delimiters
+/// and operators as well, where the grammar's automatic semicolon cannot
+/// separate the path from the braces. Each context is written with the brace
+/// on the path's line, and with something between the path and the brace that
+/// the compiler's parser does not read through: a line break, a line comment,
+/// a block comment (which it does not have: `/` and `*` are operators there),
+/// and combinations, including a line break hidden inside a block comment.
+/// Both parsers reject all of those sources: none is read as a record
+/// initializer in either of them.
+#[test]
+fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
+    // `@` marks the spot between a path and its brace. The last column is
+    // what both parsers make of the source when the brace is on the path's
+    // line: `None` where a record initializer is not allowed (a condition or
+    // a scrutinee).
+    const CONTEXTS: &[(&str, &str, Option<usize>)] = &[
+        ("argument", "consume(Point@{ x: 1 })", Some(1)),
+        ("named_argument", "consume(p: Point@{ x: 1 })", Some(1)),
+        ("parentheses", "let a = (Point@{ x: 1 })", Some(1)),
+        ("array", "let a = [Point@{ x: 1 }]", Some(1)),
+        ("tuple", "let a = (Point@{ x: 1 }, 2)", Some(1)),
+        ("index", "let a = b[Point@{ x: 1 }]", Some(1)),
+        ("match_scrutinee", "match Point@{ x: 1 } { _ => 0 }", None),
+        ("if_condition", "if Point@{ x: 1 } { 0 }", None),
+        ("return_operand", "return Point@{ x: 1 }", Some(1)),
+        ("binary_right_side", "let a = b + Point@{ x: 1 }", Some(1)),
+        (
+            "field_value",
+            "let a = Outer@{ inner: Point@{ x: 1 } }",
+            Some(2),
+        ),
+        (
+            "generic_path_argument",
+            "consume(Point<u8>@{ x: 1 })",
+            Some(1),
+        ),
+        (
+            "generic_path_statement",
+            "let a = Point<u8>@{ x: 1 }",
+            Some(1),
+        ),
+    ];
+    const NOT_ON_THE_PATHS_LINE: &[(&str, &str)] = &[
+        ("next_line", "\n    "),
+        ("comment_then_next_line", " // note\n    "),
+        ("block_comment_on_next_line", "\n    /* note */ "),
+        ("line_then_block_comment", " // note\n    /* note */ "),
+        ("block_comment_with_a_line_break", " /* note\n    */ "),
+        ("block_comment_then_next_line", " /* note */\n    "),
+        ("block_comment_on_the_same_line", " /* note */ "),
+    ];
+
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for (context, template, same_line_records) in CONTEXTS {
+        let mut layouts = vec![(
+            "same_line",
+            " ",
+            same_line_records.map_or(Outcome::Rejected, Outcome::Records),
+        )];
+        layouts.extend(
+            NOT_ON_THE_PATHS_LINE
+                .iter()
+                .map(|(layout, separator)| (*layout, *separator, Outcome::Rejected)),
+        );
+        for (layout, separator, expected) in layouts {
+            // Not compared: the compiler's parser never reads a record
+            // initializer as the right operand of a binary operator, whatever
+            // the layout, while the grammar does. Unrelated to the brace line.
+            if *context == "binary_right_side" && layout == "same_line" {
+                continue;
+            }
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', separator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let ok = from_parser == expected && from_grammar == expected;
+            rows.push(format!(
+                "{} {context}/{layout}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+                if ok { "ok      " } else { "MISMATCH" },
+            ));
+            if !ok {
+                failures.push(format!("{context}/{layout}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}
+
+/// A block after an operator is that operator's operand, never a record
+/// body: the scanner that looks for a brace after a path may have consumed
+/// the operator's first character when it decides. Every operator that can
+/// stand between a path and a block on the same line, in a statement and
+/// inside delimiters, is read the same way by both parsers, and in neither
+/// is the block a record initializer.
+#[test]
+fn tree_sitter_agrees_that_a_block_after_an_operator_is_not_a_record_body() {
+    const OPERATORS: &[&str] = &[
+        "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", ">", "<=", ">=", "&&",
+        "||", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "**", "..", "..=",
+        "as", ".",
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for operator in OPERATORS {
+        for template in [
+            "let x = a @ { 2 }",
+            "consume(a @ { 2 })",
+            "let x = [a @ { 2 }]",
+            "x = a @ { 2 }",
+        ] {
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', operator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let (records, _) = tree_sitter_record_nodes(&mut parser, &source);
+            let ok = from_parser == from_grammar && records == 0;
+            rows.push(format!(
+                "{} `{}`: parser {from_parser:?}, tree-sitter {from_grammar:?}, {records} record expressions",
+                if ok { "ok      " } else { "MISMATCH" },
+                source.lines().nth(1).unwrap_or_default().trim(),
+            ));
+            if !ok {
+                failures.push(source);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}
+
+/// Inside the head of an `if`, `while`, `match` or `for`, a `{` after a path
+/// opens the body, not a record initializer, and the compiler's parser reads
+/// no record initializer there. It does read one where an assignment's right
+/// side starts, even in a condition or a scrutinee, because that operand is
+/// parsed as a full expression. The grammar reads both the same way, and a
+/// block after a condition on a later line stays a block.
+#[test]
+fn tree_sitter_agrees_on_record_initializers_in_conditions() {
+    let cases: &[(&str, Outcome)] = &[
+        // An assignment operand may be a record initializer.
+        (
+            "fn f() { match a = Point { x: 1 } { _ => 0 } }",
+            Outcome::Records(1),
+        ),
+        ("fn f() { if a = Point { x: 1 } { } }", Outcome::Records(1)),
+        (
+            "fn f() { while a = Point { x: 1 } { } }",
+            Outcome::Records(1),
+        ),
+        (
+            "fn f() { if a = (Point { x: 1 }) { } }",
+            Outcome::Records(1),
+        ),
+        // Elsewhere in a condition the braces are the body.
+        // (Not compared: a record initializer after a unary operator or after a
+        // compound assignment in a condition, which the compiler's parser refuses
+        // and the grammar still reads, as it did before.)
+        ("fn f() { if Point { x: 1 } { } }", Outcome::Rejected),
+        ("fn f() { if a == Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { if let p = Point { x: 1 } { } }",
+            Outcome::Rejected,
+        ),
+        ("fn f() { for x in Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { match Point { x: 1 } { _ => 0 } }",
+            Outcome::Rejected,
+        ),
+        // Plain conditions keep their blocks, also on the next line.
+        ("fn f() { if a || b || c { } }", Outcome::Records(0)),
+        ("fn f() { if c\n    { } }", Outcome::Records(0)),
+        ("fn f() { while c // note\n    { } }", Outcome::Records(0)),
+        ("fn f() { for x in xs { } }", Outcome::Records(0)),
+        ("fn f() { match x { _ => 0 } }", Outcome::Records(0)),
+        ("struct S where FLAG { value: u256 }", Outcome::Records(0)),
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = 0;
+    for (source, expected) in cases {
+        let from_parser = parser_outcome(source);
+        let from_grammar = tree_sitter_outcome(&mut parser, source);
+        let ok = from_parser == *expected && from_grammar == *expected;
+        failures += usize::from(!ok);
+        rows.push(format!(
+            "{} {source:?}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+            if ok { "ok      " } else { "MISMATCH" },
+        ));
+    }
+    assert_eq!(failures, 0, "\n{}", rows.join("\n"));
+}
+
+#[test]
+fn tree_sitter_agrees_on_computed_type_receivers() {
+    let mut parser = new_parser();
+    for (expr, valid) in [
+        ("(lift()::First)::make()", true),
+        ("((lift(), A))::make()", true),
+        ("([lift()::First; 2])::make()", true),
+        ("(ref *lift())::make()", true),
+        (
+            "((if cond { A } else { B }, match x { _ => A }))::make()",
+            true,
+        ),
+        ("lift<Choice>()::First", true),
+        ("lift<Choice>()<u256>::make()", true),
+        ("(lift<Choice>())::First", true),
+        ("(if cond { A } else { B })::make()", true),
+        ("(match x { _ => A })::make()", true),
+        ("(x + 1)::make()", false),
+        ("(42)::make()", false),
+    ] {
+        let source = format!("fn f() {{ {expr} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), valid, "compiler: {source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert_eq!(
+            errors.is_empty(),
+            valid,
+            "tree-sitter: {source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_parses_kind_and_conditional_arguments() {
+    let mut parser = new_parser();
+    for source in [
+        "fn f(_ h: Type<* -> *>) {}",
+        "fn f(_ h: Type<*>) {}",
+        "fn f(_ h: Type<(* -> *) -> * -> *>) {}",
+        "fn f(_ h: Option<*u8>) {}",
+        "type WrappedCond = Leaf<if BIG { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if A && B { u256 } else { u64 }>",
+        "type Wrapped = Leaf<if check(Box<{1}>::FLAG) && B { u256 } else { u64 }>",
+        "type Wrapped = Outer<Leaf<if Box<{1}>::FLAG && B { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if Box<if C { u8 } else { u16 }>::FLAG && B { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if C { u8 } else if Box<if D { u8 } else { u16 }>::FLAG { u256 } else { u64 }>>",
+        "type Wrapped = Outer<Leaf<if a < b && B { u256 } else { u64 }>>",
+        "type WrappedOr = Leaf<if A || B { u256 } else { u64 }>",
+        "type WrappedLt = Leaf<if A < B { u256 } else { u64 }>",
+        "type WrappedGt = Leaf<if A > B { u256 } else { u64 }>",
+        "type WrappedNested = Leaf<if Box<T>::FLAG { u256 } else if A && B { u128 } else { u64 }>",
+        "type WrappedShift = Leaf<if A << 2 <= B { u256 } else { u64 }>",
+        "type WrappedMatch = Leaf<match X { 0 => u8, _ => u16 }>",
+        "type Nested = Outer<Leaf<match X { 0 => u8, _ => u16 }>>",
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        assert_eq!(
+            root.to_sexp().contains("kind_generic_arg"),
+            source.contains("Type<"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_keeps_comparisons_before_control_flow_bodies() {
+    let mut parser = new_parser();
+    for (source, comparisons) in [
+        ("fn f() { if a < b { } }", 1),
+        ("fn f() { if a < b { }\nif a > b { } }", 2),
+        ("fn f() { match a < b { _ => 0 } }", 1),
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let sexp = root.to_sexp();
+        assert!(!root.has_error(), "{source}: {sexp}");
+        assert_eq!(
+            sexp.matches("binary_expression").count(),
+            comparisons,
+            "{source}: {sexp}"
+        );
+        assert!(!sexp.contains("generic_arg_list"), "{source}: {sexp}");
+    }
+}
+
+#[test]
+fn tree_sitter_parses_computed_pattern_paths() {
+    let mut parser = new_parser();
+    for source in [
+        r#"fn f() {
+    let pick(1)::Pair { a, b } = value
+    match value {
+        (if true { Choice } else { Choice })::One => 1,
+        pick(1)::One => 2,
+        pick(1)::Pair(x, y) => x,
+        Choice::Pair(x, ..) => pick(x),
+        ((x, y), Some(z)) => y,
+        name => name,
+    }
+}"#,
+        include_str!("../../uitest/fixtures/ty_check/const_eval/ctfe_computed_receiver.fe"),
+    ] {
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+}
+
+#[test]
+fn contextual_identifiers_in_kind_expressions() {
+    let source = "trait D<kind Fn, P: (Fn)> {}\ntrait E<kind FnMut, P: * -> FnMut> {}\ntrait F<kind Fn, P: (Fn) -> Constraint> {}\n";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = parse_errors(&mut new_parser(), source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn tree_sitter_parses_kind_generic_params_and_ordinary_kind_params() {
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "fn_kind_domain",
+            "trait D<kind Fn, P: Fn -> Constraint> {}\n",
+        ),
+        (
+            "fn_mut_kind_domain",
+            "trait D<kind FnMut, P: FnMut -> Constraint> {}\n",
+        ),
+        (
+            "kind_param_and_arrow_bound",
+            "trait D<kind K, P: K -> Constraint> {\n    fn probe<X: (K)>()\n}\n",
+        ),
+        (
+            "impl_kind_param",
+            "impl<kind K, P: K -> Constraint> D<P> for Forward {}\n",
+        ),
+        (
+            "ordinary_param_named_kind",
+            "struct Boxed<kind, T> {\n    x: kind,\n    y: T,\n}\n",
+        ),
+        (
+            "ordinary_param_named_kind_with_default",
+            "fn f<kind = u8>(_ x: kind) -> kind {\n    x\n}\n",
+        ),
+        (
+            "ordinary_closure_parameter_named_kind",
+            "fn f() -> u8 {\n    let id = |kind: u8| kind\n    id(1)\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let errors = parse_errors(&mut parser, source);
+        assert!(
+            errors.is_empty(),
+            "unexpected tree-sitter parse errors for {name}:\n{}",
+            errors.join("\n"),
+        );
+    }
+}
+
+#[test]
+fn a_named_kind_requires_its_arrow_on_the_same_line() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        ("trait T<kind K, F: K->*> {}", true),
+        ("trait T<kind K, F:\n K \t-> *> {}", true),
+        ("trait T<F: Display> {}", true),
+        ("trait T<kind K, F: K\n -> *> {}", false),
+        ("trait T<kind Fn, F: Fn\n -> *> {}", false),
+        ("trait T<kind FnMut, F: FnMut\n -> *> {}", false),
+        ("trait T<F: Constraint\n -> *> {}", false),
+        ("trait T<kind K, F: K // comment\n -> *> {}", false),
+        ("trait T<kind K, F: K /* comment */ -> *> {}", false),
+        ("trait T<kind K, F: K\n /* comment */ -> *> {}", false),
+        ("trait T<kind K, F: K\r-> *> {}", false),
+        ("trait T<kind K, F: K ->\n*> {}", false),
+        ("trait T<kind K, F: K ->\r*> {}", false),
+        ("trait T<kind K, F: K -> // comment\n*> {}", false),
+        ("trait T<kind K, F: K -> /* comment */ *> {}", false),
+        ("trait T<kind K, F: K -> K ->\n*> {}", false),
+        ("trait T<kind K, F: K ->\t(K -> *)> {}", true),
+        ("trait T<kind K, F: (K) -> (* -> K)> {}", true),
+        ("trait T<kind K, F: *\n-> K> {}", false),
+        ("trait T<kind K, F: * ->\nK> {}", false),
+        ("trait T<kind K, F: K -> * ->\nK> {}", false),
+        ("trait T<kind K, F: K -> (\nK)> {}", false),
+        ("trait T<kind K, F: (K\n) -> *> {}", false),
+        ("trait T<kind K, F: (/* gap */ K)> {}", false),
+        ("trait T<kind K, F: (K /* gap */)> {}", false),
+        ("trait T<kind K, F: (K) /* gap */ -> *> {}", false),
+        ("trait T<kind K, F: * /* gap */ -> K> {}", false),
+        ("trait T<kind K, F: K -> (K) // done\n> {}", true),
+        ("trait T<kind K, F: (K) ->\n*> {}", false),
+        ("fn f(_ x: Type<Constraint ->\n*>) {}", false),
+        ("fn f(_ x: Type<(* -> K\n)>) {}", false),
+        ("fn f(_ x: Type<(* -> K /* gap */)>) {}", false),
+        ("fn f(_ x: Type<(\n* -> K)>) {}", false),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn named_kind_arrow_bounds_and_generic_arguments_are_distinct() {
+    let mut parser = new_parser();
+    for (source, accepted) in [
+        // Named arrows are valid type bounds when the arrow stays on the line.
+        ("trait T<kind K, F: K -> *> {}", true),
+        // The generic argument parser accepts structural kinds and the
+        // built-in kind arrows, but treats another name as a type.
+        ("fn f(_ x: Type<* -> *>) {}", true),
+        ("fn f(_ x: Type<Constraint -> *>) {}", true),
+        ("fn f(_ x: Type<shape -> *>) {}", true),
+        ("fn f(_ x: Type<(shape) -> *>) {}", true),
+        ("fn f(_ x: Type<* -> shape>) {}", true),
+        ("fn f(_ x: Type<shape\n-> *>) {}", false),
+        ("fn f(_ x: Type<shaped -> *>) {}", false),
+        ("fn f(_ x: A<shape>) {}", true),
+        ("fn f(_ x: Type<(Constraint) -> *>) {}", true),
+        ("fn f(_ x: Type<((Constraint)) -> *>) {}", true),
+        ("fn f(_ x: Type<(Constraint)>) {}", true),
+        ("fn f(_ x: Type<(*u8)>) {}", true),
+        ("fn f(_ x: Type<((u8))>) {}", true),
+        ("fn f(_ x: Type<(Constraint -> *)>) {}", true),
+        ("fn f(_ x: Type<K -> *>) {}", false),
+        ("fn f(_ x: Type<(K -> *)>) {}", false),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn kind_names_follow_the_compiler_identifier_rule() {
+    let mut parser = new_parser();
+    for (name, accepted) in [
+        ("_", false),
+        ("fn", false),
+        ("Self", false),
+        ("static_assert", false),
+        ("_K", true),
+        ("FnMut", true),
+        ("static_assertion", true),
+    ] {
+        for source in [
+            format!("trait T<kind {name}> {{}}"),
+            format!("trait T<P: {name} -> *> {{}}"),
+            format!("trait T<P: * -> {name}> {{}}"),
+        ] {
+            let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+            assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+            let errors = parse_errors(&mut parser, &source);
+            assert_eq!(errors.is_empty(), accepted, "{source}\n{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn kind_binder_requires_contextual_keyword() {
+    let source = "trait Example<bogus K, P: K -> Constraint> { fn probe() }";
+    assert!(
+        !parse_source_file(source, RecoveryMode::Recover)
+            .1
+            .is_empty()
+    );
+    assert!(!parse_errors(&mut new_parser(), source).is_empty());
 }

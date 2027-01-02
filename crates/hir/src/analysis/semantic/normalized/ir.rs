@@ -5,9 +5,9 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{
-            BinaryOp, CallSiteId, FailReason, FieldIndex, Mutability, SConst, SStmtId,
+            BinaryOp, CallSiteId, FailReason, FieldIndex, Mutability, SConst, SStmtId, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef,
-            SemanticCodeRegionTarget, SemanticInstance, UnaryOp, VariantIndex,
+            SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey, UnaryOp, VariantIndex,
         },
         ty::{
             provider::AddressSpace,
@@ -339,7 +339,8 @@ impl<'db> NormalizedBody<'db> {
             }
             let direct_use = match &block.terminator.kind {
                 NTerminatorKind::Branch { cond, .. } => cond.value == target,
-                NTerminatorKind::MatchEnum { value, .. } => value.value == target,
+                NTerminatorKind::MatchEnum { value, .. }
+                | NTerminatorKind::SwitchInt { value, .. } => value.value == target,
                 NTerminatorKind::Return(Some(value)) | NTerminatorKind::Yield { value, .. } => {
                     value.value == target
                 }
@@ -636,6 +637,14 @@ pub enum NExpr<'db> {
         args: Box<[NOperand]>,
         effect_args: Box<[NEffectArg<'db>]>,
     },
+    ConstructType {
+        op: crate::analysis::semantic::TypeConstructOp<'db>,
+        args: Box<[NOperand]>,
+    },
+    ItemQuote {
+        expression: crate::hir_def::ExprId,
+        holes: Box<[NOperand]>,
+    },
 }
 
 impl<'db> NExpr<'db> {
@@ -657,7 +666,9 @@ impl<'db> NExpr<'db> {
             Self::AggregateMake { fields, .. } | Self::EnumMake { fields, .. } => {
                 fields.iter().copied().for_each(f);
             }
-            Self::Call { args, .. } => args.iter().copied().for_each(f),
+            Self::Call { args, .. }
+            | Self::ConstructType { args, .. }
+            | Self::ItemQuote { holes: args, .. } => args.iter().copied().for_each(f),
             Self::Load { .. }
             | Self::Borrow { .. }
             | Self::MakeView { .. }
@@ -689,7 +700,9 @@ impl<'db> NExpr<'db> {
             | Self::GetEnumTag { .. }
             | Self::IsEnumVariant { .. }
             | Self::CodeRegionOffset { .. }
-            | Self::CodeRegionLen { .. } => {}
+            | Self::CodeRegionLen { .. }
+            | Self::ConstructType { .. }
+            | Self::ItemQuote { .. } => {}
         }
     }
 
@@ -730,6 +743,7 @@ pub struct NBlock<'db> {
     pub params: Box<[NValueId]>,
     pub statements: Vec<NStatement<'db>>,
     pub terminator: NTerminator<'db>,
+    pub unroll_hint: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -778,7 +792,7 @@ pub enum NDropTarget<'db> {
     Place(NPlace<'db>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct NSuccessor {
     pub block: NBlockId,
     pub args: Box<[NOperand]>,
@@ -804,6 +818,15 @@ pub enum NTerminatorKind<'db> {
         cases: Box<[(VariantIndex, NSuccessor)]>,
         default: Option<NSuccessor>,
     },
+    /// Goes to the case whose key equals `value`, else to `default`. `ty` is
+    /// an integer type; every key is an integer constant of `ty`; keys are
+    /// distinct.
+    SwitchInt {
+        value: NOperand,
+        ty: TyId<'db>,
+        cases: Box<[(SemConstId<'db>, NSuccessor)]>,
+        default: NSuccessor,
+    },
     /// Execution fails.
     Fail(FailReason<'db>),
     /// Control never reaches here: the rest of a block after a call that
@@ -828,6 +851,7 @@ impl NTerminatorKind<'_> {
             Self::Goto(_)
             | Self::Branch { .. }
             | Self::MatchEnum { .. }
+            | Self::SwitchInt { .. }
             | Self::Fail(_)
             | Self::Unreachable
             | Self::Return(None) => None,
@@ -846,6 +870,11 @@ impl NTerminatorKind<'_> {
                 .iter()
                 .map(|(_, target)| target)
                 .chain(default.iter())
+                .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter()
+                .map(|(_, target)| target)
+                .chain(std::iter::once(default))
                 .collect(),
             Self::Yield { resume, .. } => vec![resume],
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
@@ -866,10 +895,47 @@ impl NTerminatorKind<'_> {
                 .map(|(_, target)| target)
                 .chain(default.iter_mut())
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter_mut()
+                .map(|(_, target)| target)
+                .chain(std::iter::once(default))
+                .collect(),
             Self::Yield { resume, .. } => vec![resume],
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
     }
+}
+
+/// A reflection parameter observes a constructor at its own kind. Keep
+/// the parameter's passing mode while selecting the exact payload type.
+pub(super) fn call_input_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    callee: SemanticInstanceKey<'db>,
+    index: usize,
+    actual: TyId<'db>,
+    expected: TyId<'db>,
+) -> TyId<'db> {
+    if actual == expected {
+        return expected;
+    }
+    let view = expected.as_view(db);
+    let payload = view.unwrap_or(expected);
+    if payload != TyId::type_ty(db) {
+        return expected;
+    }
+    let supplied = actual.as_view(db).unwrap_or(actual);
+    if supplied != payload
+        && supplied.is_type_val(db).is_some()
+        && let BodyOwner::Func(func, _) = callee.owner(db)
+        && crate::analysis::ty::corelib::reflected_type_input(db, func, index)
+    {
+        return if view.is_some() {
+            TyId::view_of(db, supplied)
+        } else {
+            supplied
+        };
+    }
+    expected
 }
 
 /// Primitive scalars and raw pointers cross ordinary argument boundaries by

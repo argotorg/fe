@@ -1,7 +1,7 @@
 [package]
 name = "tree-sitter-fe"
 description = "Fe language grammar for tree-sitter"
-version = "26.6.0"
+version = "26.7.0"
 authors = ["Fe Language Team"]
 license = "MIT"
 keywords = ["incremental", "parsing", "tree-sitter", "fe"]
@@ -23,4 +23,5 @@ tree-sitter-language = "0.1"
 cc = "1.1.22"
 
 [dev-dependencies]
+streaming-iterator = "0.1"
 tree-sitter = "0.24.5"

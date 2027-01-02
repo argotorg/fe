@@ -1,6 +1,22 @@
 use super::{Body, GenericArg, IdentId, Partial, PathId};
 use crate::HirDb;
 
+/// The root of a lowered type. A captured name is written syntax. A hole
+/// supplying a type value is a splice. A code fragment keeps its root's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeSource<'db> {
+    Written(TypeId<'db>),
+    Spliced(TypeId<'db>),
+}
+
+impl<'db> TypeSource<'db> {
+    pub(crate) fn ty(self) -> TypeId<'db> {
+        match self {
+            Self::Written(ty) | Self::Spliced(ty) => ty,
+        }
+    }
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct TypeId<'db> {
@@ -44,14 +60,15 @@ impl<'db> TypeId<'db> {
                             .any(|arg| match arg {
                                 GenericArg::Type(arg) => mentions(&arg.ty),
                                 GenericArg::AssocType(arg) => mentions(&arg.ty),
-                                GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => {
-                                    false
-                                }
+                                GenericArg::Const(_)
+                                | GenericArg::Mode(_)
+                                | GenericArg::Infer
+                                | GenericArg::Kind(_) => false,
                             })
                     })
                 })
             }),
-            TypeKind::Never => false,
+            TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => false,
         }
     }
 
@@ -113,6 +130,11 @@ impl<'db> TypeId<'db> {
                 format!("[{elem_ty}; {len_str}]")
             }
             TypeKind::Never => "!".into(),
+            TypeKind::Expr(..) => "<type expr>".into(),
+            TypeKind::TraitFamily(reference) => reference.to_opt().map_or_else(
+                || "<missing>".into(),
+                |reference| format!("trait {}", reference.pretty_print(db)),
+            ),
         }
     }
 }
@@ -142,9 +164,14 @@ pub enum TypeKind<'db> {
     Ptr(Partial<TypeId<'db>>),
     Mode(TypeMode, Partial<TypeId<'db>>),
     Path(Partial<PathId<'db>>),
+    TraitFamily(Partial<super::TraitRefId<'db>>),
     Tuple(TupleTypeId<'db>),
     /// The first `TypeId` is the element type, the second `Body` is the length.
     Array(Partial<TypeId<'db>>, Partial<Body<'db>>),
+    /// A compile-time expression producing a `Type` value, with optional
+    /// trailing generic arguments (e.g., `Tree(u256, 3)`, `if BIG { u256 } else { u64 }`,
+    /// or `rpow(Pair, 2)<u32>`).
+    Expr(Partial<Body<'db>>, super::GenericArgListId<'db>),
     Never,
 }
 

@@ -31,11 +31,11 @@ use crate::{
         ty_def::TyId,
     },
     core::semantic::{EffectEnvView, RecvArmView},
+    hir_def::GenericParamOwner,
     hir_def::scope_graph::ScopeId,
     hir_def::{
         Body, Expr, ExprId, FieldIndex, IdentId, ItemKind, Partial, PathId, Use, UsePathSegment,
     },
-    hir_def::{GenericParamOwner, HirIngot},
     span::{
         DynLazySpan, LazySpan,
         lazy_spans::{LazyFieldExprSpan, LazyMethodCallExprSpan, LazyPathSpan, LazyUsePathSpan},
@@ -75,6 +75,13 @@ pub fn typed_body_for_body<'db>(
     // Try function body first (most common case)
     if let Some(func) = body.containing_func(db) {
         return Some(&check_func_body(db, func).1);
+    }
+
+    // Try expression-bodied generated module (`mod name = <expr>`)
+    if let Some(crate::analysis::ty::ty_check::BodyOwner::ModGenerate { mod_, .. }) =
+        crate::analysis::ty::ty_check::BodyOwner::mod_generate_for_body(db, body)
+    {
+        return Some(&crate::analysis::ty::ty_check::check_mod_generate_body(db, mod_).1);
     }
 
     // Try contract bodies (init and recv arms)
@@ -613,7 +620,7 @@ impl<'db> UsePathView<'db> {
             // If name resolution failed and we're in a TopLevelMod scope,
             // check for child file modules in the module tree
             if let ScopeId::Item(ItemKind::TopMod(top_mod)) = current_scope {
-                let module_tree = top_mod.ingot(db).module_tree(db);
+                let module_tree = top_mod.ingot_view(db).module_tree_at(db);
                 if let Some(child) = module_tree
                     .children(top_mod)
                     .find(|child_mod| child_mod.name(db) == ident)

@@ -30,7 +30,7 @@ pub enum BindingMarker {
     Var,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, salsa::SalsaValue)]
 pub struct PatId(u32);
 entity_impl!(PatId);
 

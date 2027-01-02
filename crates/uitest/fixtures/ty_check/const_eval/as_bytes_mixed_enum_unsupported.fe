@@ -17,7 +17,7 @@ const fn unit_enum() -> u256 {
     core::keccak(AddrSpace::Stor)
 }
 const fn integer() -> u256 {
-    core::keccak(26 as u16)
+    core::keccak(26 as usize)
 }
 const fn array() -> u256 {
     let xs: [u16; 2] = [258, 772]

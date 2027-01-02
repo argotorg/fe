@@ -1,0 +1,14 @@
+// A const parameter whose type depends on the trait's own parameter `T` is
+// allowed in ordinary trait bounds (`ok`), but forming a family (`fam`) is
+// refused with 3-0098.
+trait HasTy {
+    type Ty
+}
+struct S {}
+impl HasTy for S {
+    type Ty = u8
+}
+trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+struct Fam<P: * -> Constraint> {}
+fn ok<X: Foo<S, 1>>() {}
+fn fam(_ x: Fam<trait Foo<S, 1>>) {}

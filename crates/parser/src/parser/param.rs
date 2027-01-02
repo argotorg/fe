@@ -7,7 +7,7 @@ use crate::{ExpectedKind, ParseError, SyntaxKind};
 use super::{
     ErrProof, Parser, ProbeKind, Recovery, define_scope,
     expr::{is_expr_start, parse_const_generic_expr, parse_expr, parse_expr_no_struct},
-    expr_atom::{BlockExprScope, LitExprScope},
+    expr_atom::{BlockExprScope, LitExprScope, parse_declaration_list_element},
     parse_list,
     pat::parse_pat_operand,
     path::{PathScope, is_path_segment},
@@ -24,14 +24,39 @@ impl super::Parse for FuncParamListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_list(
+        parse_declared_parameters(
             parser,
-            false,
-            SyntaxKind::FuncParamList,
+            self.allow_self,
             (SyntaxKind::LParen, SyntaxKind::RParen),
-            |parser| parser.parse(FnParamScope::new(self.allow_self, false)),
         )
     }
+}
+
+define_scope! { pub(super) QuoteParamListScope, FuncParamList, (RBrace, Comma) }
+impl super::Parse for QuoteParamListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parse_declared_parameters(parser, false, (SyntaxKind::LBrace, SyntaxKind::RBrace))
+    }
+}
+
+fn parse_declared_parameters<S: TokenStream>(
+    parser: &mut Parser<S>,
+    allow_self: bool,
+    brackets: (SyntaxKind, SyntaxKind),
+) -> Result<(), Recovery<ErrProof>> {
+    parse_list(
+        parser,
+        false,
+        SyntaxKind::FuncParamList,
+        brackets,
+        |parser| {
+            parse_declaration_list_element(parser, |parser| {
+                parser.parse(FnParamScope::new(allow_self, false))
+            })
+        },
+    )
 }
 
 define_scope! {
@@ -101,6 +126,9 @@ fn maybe_mut_param_name_error<S: TokenStream>(parser: &mut Parser<S>) {
 /// `self` alone, may be the parameter's name instead.
 fn is_param_pat_start<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     use SyntaxKind::*;
+    if super::expr_atom::quote_hole_followed_by(parser, &[LParen, LBrace, Colon2, Lt]) {
+        return true;
+    }
     let tokens = parser.peek_n_non_trivia(3);
     let tokens = match tokens.as_slice() {
         [MutKw | MaybeMutKw | RefKw | VarKw, rest @ ..] => rest,
@@ -160,6 +188,15 @@ impl super::Parse for FnParamScope {
                 );
             }
             parse_pat_operand(parser)?;
+            return self.parse_param_ty(parser);
+        }
+        if parser.at_quote_hole() {
+            if has_mut {
+                mut_param_name_error(parser);
+            } else if has_maybe_mut {
+                maybe_mut_param_name_error(parser);
+            }
+            parser.parse_name_hole()?;
             return self.parse_param_ty(parser);
         }
         parser.expect(
@@ -229,11 +266,12 @@ impl super::Parse for FnParamScope {
                 // A closure parameter may be a bare `_` with an inferred type.
                 if is_param_pat_start(parser) {
                     parse_pat_operand(parser)?;
-                } else if !self.allow_inferred_type
-                    || !matches!(
-                        parser.current_kind(),
-                        Some(SyntaxKind::Comma | SyntaxKind::Pipe)
-                    )
+                } else if !parser.parse_name_hole()?
+                    && (!self.allow_inferred_type
+                        || !matches!(
+                            parser.current_kind(),
+                            Some(SyntaxKind::Comma | SyntaxKind::Pipe)
+                        ))
                 {
                     parser.expect(
                         &[SyntaxKind::Ident, SyntaxKind::Underscore, SyntaxKind::Colon],
@@ -252,7 +290,7 @@ impl super::Parse for FnParamScope {
 }
 
 define_scope! {
-    pub(crate) GenericParamListScope {disallow_trait_bound: bool},
+    pub(crate) GenericParamListScope,
     GenericParamList,
     (Comma, Gt)
 }
@@ -266,6 +304,9 @@ impl super::Parse for GenericParamListScope {
             SyntaxKind::GenericParamList,
             (SyntaxKind::Lt, SyntaxKind::Gt),
             |parser| {
+                if parser.at_quote_hole() {
+                    return parser.parse(TypeGenericParamScope::default());
+                }
                 parser.expect(
                     &[SyntaxKind::Ident, SyntaxKind::ConstKw, SyntaxKind::Gt],
                     None,
@@ -273,16 +314,14 @@ impl super::Parse for GenericParamListScope {
                 match parser.current_kind() {
                     Some(SyntaxKind::ConstKw) => parser.parse(ConstGenericParamScope::default()),
                     // `shape` is a keyword only before a parameter's name.
-                    Some(SyntaxKind::Ident)
-                        if parser.is_ident("shape")
-                            && parser.peek_n_non_trivia(2).as_slice()
-                                == [SyntaxKind::Ident, SyntaxKind::Ident] =>
-                    {
+                    Some(SyntaxKind::Ident) if super::expr_atom::at_quoted_shape(parser) => {
                         parser.parse(ShapeGenericParamScope::default())
                     }
-                    Some(SyntaxKind::Ident) => {
-                        parser.parse(TypeGenericParamScope::new(self.disallow_trait_bound))
+                    // `kind` is a keyword only before a kind binder's name.
+                    Some(SyntaxKind::Ident) if at_kind_param(parser) => {
+                        parser.parse(KindGenericParamScope::default())
                     }
+                    Some(SyntaxKind::Ident) => parser.parse(TypeGenericParamScope::default()),
                     Some(SyntaxKind::Gt) => Ok(()),
                     // Recovery may land on a list separator or unexpected token;
                     // treat as empty parameter and let parse_list handle it.
@@ -302,12 +341,7 @@ impl super::Parse for ConstGenericParamScope {
         parser.bump_expected(SyntaxKind::ConstKw);
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Colon]);
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::ConstGenericParam),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::ConstGenericParam)?;
         if parser.find_and_pop(
             SyntaxKind::Colon,
             ExpectedKind::TypeSpecifier(SyntaxKind::ConstGenericParam),
@@ -333,26 +367,50 @@ impl super::Parse for ShapeGenericParamScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parser.set_newline_as_trivia(false);
+        // Match the two-token lookahead in the generic parameter list.
+        parser.set_newline_as_trivia(true);
         parser.bump_expected(SyntaxKind::Ident);
-        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
         Ok(())
     }
 }
 
-define_scope! {
-    TypeGenericParamScope {disallow_trait_bound: bool},
-    TypeGenericParam
+fn at_kind_param<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.is_ident("kind")
+        && matches!(parser.peek_n_non_trivia(2).as_slice(), [SyntaxKind::Ident, next]
+            if *next == SyntaxKind::Ident
+                || (*next == SyntaxKind::Dollar && parser.quote_scope_depth() > 0))
 }
+
+define_scope! { KindGenericParamScope, KindGenericParam }
+impl super::Parse for KindGenericParamScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        // Match the two-token lookahead in the generic parameter list.
+        parser.set_newline_as_trivia(true);
+        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
+        Ok(())
+    }
+}
+
+define_scope! { TypeGenericParamScope, TypeGenericParam }
 impl super::Parse for TypeGenericParamScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
 
         if parser.current_kind() == Some(SyntaxKind::Colon) {
-            parser.parse(TypeBoundListScope::new(self.disallow_trait_bound))?;
+            parser.parse(TypeBoundListScope::new(false))?;
         }
         if parser.bump_if(SyntaxKind::Eq) {
             parse_type(parser, None)?;
@@ -389,10 +447,20 @@ impl super::Parse for TypeBoundScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        let is_type_kind = matches!(
-            parser.current_kind(),
-            Some(SyntaxKind::LParen | SyntaxKind::Star)
-        );
+        // An identifier (`Constraint`, `shape`, or a kind variable `K`) starts
+        // a kind bound only as the argument of an arrow on the same line;
+        // alone, `X: K` names a trait bound while `X: (K)` is a kind bound.
+        let is_ident_arrow = matches!(parser.current_kind(), Some(SyntaxKind::Ident)) && {
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let arrow = parser.peek_n_non_trivia(2).get(1) == Some(&SyntaxKind::Arrow);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            arrow
+        };
+        let is_type_kind = is_ident_arrow
+            || matches!(
+                parser.current_kind(),
+                Some(SyntaxKind::LParen | SyntaxKind::Star)
+            );
 
         if is_type_kind {
             parse_kind_bound(parser)
@@ -410,11 +478,40 @@ impl super::Parse for TypeBoundScope {
     }
 }
 
+// Alone, Constraint and shape can name ordinary types. Only a same-line
+// arrow makes one of these names the domain of a closed kind argument.
+fn starts_builtin_kind_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    let builtin = |p: &mut Parser<S>| p.is_ident("Constraint") || p.is_ident("shape");
+    if !builtin(parser) && parser.current_kind() != Some(SyntaxKind::LParen) {
+        return false;
+    }
+    let previous = parser.set_newline_as_trivia(false);
+    let arrow = parser.dry_run(|p| {
+        let mut depth = 0;
+        while p.bump_if(SyntaxKind::LParen) {
+            depth += 1;
+        }
+        if !builtin(p) {
+            return false;
+        }
+        p.bump();
+        while depth > 0 && p.bump_if(SyntaxKind::RParen) {
+            depth -= 1;
+        }
+        p.current_kind() == Some(SyntaxKind::Arrow)
+    });
+    parser.set_newline_as_trivia(previous);
+    arrow
+}
+
 fn parse_kind_bound<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recovery<ErrProof>> {
     let checkpoint = parser.checkpoint();
     let is_newline_trivia = parser.set_newline_as_trivia(false);
 
-    parser.expect(&[SyntaxKind::Star, SyntaxKind::LParen], None)?;
+    parser.expect(
+        &[SyntaxKind::Star, SyntaxKind::LParen, SyntaxKind::Ident],
+        Some(ExpectedKind::KindBound),
+    )?;
 
     if parser.bump_if(SyntaxKind::LParen) {
         parse_kind_bound(parser)?;
@@ -427,14 +524,10 @@ fn parse_kind_bound<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recove
         )? {
             parser.bump();
         }
-    } else if parser.current_kind() == Some(SyntaxKind::Star) {
+    } else {
         parser
             .parse(KindBoundMonoScope::default())
             .unwrap_infallible();
-    } else {
-        // guaranteed by `expected`, unless other recovery
-        // other tokens are added to the current scope
-        unreachable!();
     }
 
     if parser.current_kind() == Some(SyntaxKind::Arrow) {
@@ -449,7 +542,7 @@ impl super::Parse for KindBoundMonoScope {
     type Error = Infallible;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parser.bump_expected(SyntaxKind::Star);
+        parser.bump();
         Ok(())
     }
 }
@@ -558,10 +651,40 @@ impl super::Parse for GenericArgScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        // `${..ts}` splices type arguments.
+        if super::expr_atom::at_spread_hole(parser) {
+            return parser.parse(super::expr_atom::QuoteHoleTypeScope::new(true));
+        }
+
         // `_` is an argument a call infers.
         if parser.current_kind() == Some(SyntaxKind::Underscore) {
             parser.set_scope_kind(SyntaxKind::InferGenericArg);
             parser.bump();
+            return Ok(());
+        }
+
+        // `*` or `(*...)` is a kind argument, e.g. `Type<*>` or `Type<* -> *>`,
+        // distinct from pointer types like `Option<*u8>` where `*` is followed
+        // by a pointee type rather than `->`, `>`, `,`, or `)`.
+        let starts_kind = matches!(
+            parser.current_kind(),
+            Some(SyntaxKind::Star | SyntaxKind::LParen)
+        ) && {
+            let mut iter = parser
+                .remaining_kinds()
+                .filter(|&kind| !parser.is_trivia(kind))
+                .skip_while(|&kind| kind == SyntaxKind::LParen);
+            iter.next() == Some(SyntaxKind::Star)
+                && matches!(
+                    iter.next(),
+                    Some(
+                        SyntaxKind::Arrow | SyntaxKind::Gt | SyntaxKind::Comma | SyntaxKind::RParen
+                    )
+                )
+        };
+        if starts_kind || starts_builtin_kind_arrow(parser) {
+            parser.set_scope_kind(SyntaxKind::KindGenericArg);
+            parse_kind_bound(parser)?;
             return Ok(());
         }
 
@@ -580,24 +703,27 @@ impl super::Parse for GenericArgScope {
 
         // Check if this is an associated type argument (`Ident = Type`), or
         // an associated shape's at a mode (`Ident<ref> = Shape`).
-        let is_assoc_type = matches!(
-            parser.peek_n_non_trivia(2).as_slice(),
-            [SyntaxKind::Ident, SyntaxKind::Eq]
-        ) || matches!(
-            parser.peek_n_non_trivia(5).as_slice(),
-            [
-                SyntaxKind::Ident,
-                SyntaxKind::Lt,
-                SyntaxKind::RefKw | SyntaxKind::MutKw,
-                SyntaxKind::Gt,
-                SyntaxKind::Eq
-            ]
-        );
+        let is_assoc_type = super::expr_atom::quote_hole_followed_by(parser, &[SyntaxKind::Eq])
+            || matches!(
+                parser.peek_n_non_trivia(2).as_slice(),
+                [SyntaxKind::Ident, SyntaxKind::Eq]
+            )
+            || matches!(
+                parser.peek_n_non_trivia(5).as_slice(),
+                [
+                    SyntaxKind::Ident,
+                    SyntaxKind::Lt,
+                    SyntaxKind::RefKw | SyntaxKind::MutKw,
+                    SyntaxKind::Gt,
+                    SyntaxKind::Eq
+                ]
+            );
 
         if is_assoc_type {
             parser.set_scope_kind(SyntaxKind::AssocTypeGenericArg);
-            // Parse the identifier name
-            parser.bump_expected(SyntaxKind::Ident);
+            if !parser.parse_name_hole()? {
+                parser.bump_expected(SyntaxKind::Ident);
+            }
 
             // The mode an associated shape is bound at
             if parser.current_kind() == Some(SyntaxKind::Lt) {
@@ -611,9 +737,17 @@ impl super::Parse for GenericArgScope {
             parse_type(parser, None)?;
         } else {
             let is_const_call = parser.probe(ProbeKind::ConstCall, |parser| {
-                parser
-                    .parse(PathScope::default())
-                    .is_ok_and(|()| parser.current_kind() == Some(SyntaxKind::LParen))
+                parser.parse(PathScope::default()).is_ok_and(|()| {
+                    if parser.current_kind() != Some(SyntaxKind::LParen) {
+                        return false;
+                    }
+                    // A call followed by `<...>` (e.g. `rpow(Pair, 2)<u256>`)
+                    // is a higher-kinded type-function application, not a const
+                    // expression.
+                    parser
+                        .parse(CallArgListScope::default())
+                        .is_ok_and(|()| parser.current_kind() != Some(SyntaxKind::Lt))
+                })
             });
 
             if is_const_call {
@@ -671,9 +805,14 @@ impl super::Parse for CallArgScope {
             [SyntaxKind::Ident, SyntaxKind::Colon]
         );
 
-        if has_label {
+        if super::expr_atom::quote_field_label_ahead(parser) {
+            parser.parse_name_hole()?;
+            parser.bump_expected(SyntaxKind::Colon);
+        } else if has_label {
             parser.bump_expected(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);
+        } else if super::expr_atom::at_spread_hole(parser) {
+            return parser.parse(super::expr_atom::QuoteHoleExprScope::new(true));
         }
         parse_expr(parser)?;
         Ok(())
@@ -711,15 +850,42 @@ impl super::Parse for WhereClauseScope {
         loop {
             parser.set_newline_as_trivia(true);
             match parser.current_kind() {
+                // `where ${w}` splices predicates; `where ${t}: Tr` bounds a type.
+                // A splice that an expression continues, as in `where ${n} > 0`,
+                // starts a condition.
+                Some(SyntaxKind::Dollar)
+                    if !parser.dry_run(|p| {
+                        parse_type(p, None).is_ok() && p.current_kind() == Some(SyntaxKind::Colon)
+                    }) && splice_ends_predicate(parser) =>
+                {
+                    parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
+                }
                 Some(SyntaxKind::LBrace) if self.brace_opens_predicate(parser, pred_count == 0) => {
                     parser.parse(WhereConstPredicateScope::default())?;
                 }
                 Some(kind) if starts_predicate(kind) => {
                     let type_bound = is_type_start(kind)
                         && parser.dry_run(|p| {
-                            parse_type(p, None).is_ok()
-                                && p.current_kind() == Some(SyntaxKind::Colon)
+                            if parse_type(p, None).is_err()
+                                || p.current_kind() != Some(SyntaxKind::Colon)
+                            {
+                                return false;
+                            }
+                            if kind != SyntaxKind::TraitKw || self.item_block != ItemBlock::Absent {
+                                return true;
+                            }
+                            // A trait item can share the prefix of a family
+                            // bound. A body or where-clause after its bounds
+                            // belongs to the trait item here.
+                            p.parse(TypeBoundListScope::default()).is_ok()
+                                && !matches!(
+                                    p.current_kind(),
+                                    Some(SyntaxKind::LBrace | SyntaxKind::WhereKw)
+                                )
                         });
+                    if pred_count > 0 && kind == SyntaxKind::TraitKw && !type_bound {
+                        break;
+                    }
                     if type_bound {
                         parser.parse(WherePredicateScope::default())?;
                     } else {
@@ -733,14 +899,25 @@ impl super::Parse for WhereClauseScope {
             if parser.bump_if(SyntaxKind::Comma) {
                 continue;
             }
-            if !parser.current_kind().is_some_and(starts_predicate) {
+            if super::item::starts_with_provider(parser) {
                 break;
             }
+            let Some(kind) = parser.current_kind().filter(|kind| starts_predicate(*kind)) else {
+                break;
+            };
             // Another predicate follows without a `,`.
             parser.set_newline_as_trivia(false);
             let newline = parser.current_kind() == Some(SyntaxKind::Newline);
             parser.set_newline_as_trivia(true);
             if newline {
+                if kind == SyntaxKind::TraitKw || self.item_block == ItemBlock::Absent {
+                    break;
+                }
+                // Inside a quotation with no trailing block, a newline ends the
+                // where clause before a following spliced item or member.
+                if self.item_block != ItemBlock::Required && parser.quote_scope_depth() > 0 {
+                    break;
+                }
                 parser.add_error(ParseError::expected(
                     &[SyntaxKind::Comma],
                     None,
@@ -784,8 +961,11 @@ impl WhereClauseScope {
             (ItemBlock::Required | ItemBlock::Optional, _) => parser.dry_run(|parser| {
                 skip_braces(parser)
                     && parser.current_kind().is_some_and(|kind| {
+                        // Treat a following trait declaration as an item
+                        // boundary. A trait-family bound
+                        // after a braced condition starts with a comma.
                         matches!(kind, SyntaxKind::Comma | SyntaxKind::LBrace)
-                            || starts_predicate(kind)
+                            || (kind != SyntaxKind::TraitKw && starts_predicate(kind))
                     })
             }),
         }
@@ -808,6 +988,27 @@ fn skip_braces<S: TokenStream>(parser: &mut Parser<S>) -> bool {
         }
     }
     false
+}
+
+/// Whether the splice `${..}` at the current token is a whole predicate list
+/// and not the start of a condition. Only a `,`, a line break, a `{` or `}`,
+/// or the end of the input follows a list: `where ${w}` splices predicates,
+/// and `where ${n} > 0` is a condition. A splice that does not parse is left to
+/// the rule for a list, which reports it.
+fn splice_ends_predicate<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.dry_run(|p| {
+        p.parse(super::expr_atom::QuoteHoleScope::new(true))
+            .is_err()
+            || matches!(
+                p.current_kind_same_line(),
+                None | Some(
+                    SyntaxKind::Comma
+                        | SyntaxKind::Newline
+                        | SyntaxKind::LBrace
+                        | SyntaxKind::RBrace
+                )
+            )
+    })
 }
 
 /// Whether a `where` predicate can start with `kind`: a type bound starts
@@ -858,10 +1059,9 @@ pub(crate) fn parse_where_clause_opt<S: TokenStream>(
 
 pub(crate) fn parse_generic_params_opt<S: TokenStream>(
     parser: &mut Parser<S>,
-    disallow_trait_bound: bool,
 ) -> Result<(), Recovery<ErrProof>> {
     if parser.current_kind() == Some(SyntaxKind::Lt) {
-        parser.parse(GenericParamListScope::new(disallow_trait_bound))
+        parser.parse(GenericParamListScope::default())
     } else {
         Ok(())
     }

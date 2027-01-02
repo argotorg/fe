@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/ordinary_helper_fault.fe
+---
+error[8-0096]: division by zero in const context
+  ┌─ ordinary_helper_fault.fe:8:5
+  │
+1 │ fn reciprocal(_ n: usize) -> usize { 1 / (n + n) }
+  │                                      ----------- cannot divide by zero
+  ·
+8 │     array<0>()
+  │     ^^^^^^^^^^ in the return type of this call

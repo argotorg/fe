@@ -44,19 +44,8 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
       - name: Generate tree-sitter parser
-        working-directory: crates/tree-sitter-fe
-        run: |
-          # Install only the pinned tree-sitter CLI (skip the root package's
-          # Node-addon build, which the Rust build doesn't use), then generate
-          # parser.c and friends from grammar.js.
-          npm ci --ignore-scripts
-          npm rebuild tree-sitter-cli
-          npx tree-sitter generate --abi=14
+        uses: ./.github/actions/generate-tree-sitter
       - name: Cache Dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -117,22 +106,9 @@ jobs:
         # The checkout makes grammar.js newer than the restored files, which
         # would make the build script try to regenerate them.
         run: touch src/parser.c src/grammar.json src/node-types.json
-      - name: Setup Node
-        if: steps.tree-sitter-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
       - name: Generate tree-sitter parser
         if: steps.tree-sitter-cache.outputs.cache-hit != 'true'
-        working-directory: crates/tree-sitter-fe
-        shell: bash
-        run: |
-          # Install only the pinned tree-sitter CLI (skip the root package's
-          # Node-addon build, which the Rust build doesn't use), then generate
-          # parser.c and friends from grammar.js.
-          npm ci --ignore-scripts
-          npm rebuild tree-sitter-cli
-          npx tree-sitter generate --abi=14
+        uses: ./.github/actions/generate-tree-sitter
       - name: Cache solc
         id: solc-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -202,16 +178,8 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
       - name: Generate tree-sitter parser
-        working-directory: crates/tree-sitter-fe
-        run: |
-          npm ci --ignore-scripts
-          npm rebuild tree-sitter-cli
-          npx tree-sitter generate --abi=14
+        uses: ./.github/actions/generate-tree-sitter
       - name: Install cargo-nextest
         uses: taiki-e/install-action@badb8c3638e0b773c6c17a6025c2306a8f1c4303 # nextest
         with:
@@ -326,18 +294,8 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
       - name: Generate tree-sitter parser
-        working-directory: crates/tree-sitter-fe
-        shell: bash
-        run: |
-          # Install the pinned CLI without building the unused Node addon.
-          npm ci --ignore-scripts
-          npm rebuild tree-sitter-cli
-          npx tree-sitter generate --abi=14
+        uses: ./.github/actions/generate-tree-sitter
       - name: Build
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

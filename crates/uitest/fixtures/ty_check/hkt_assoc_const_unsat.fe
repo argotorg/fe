@@ -1,0 +1,30 @@
+struct Pair<A> {
+    a: A,
+    b: A,
+}
+
+struct Single<A> {
+    a: A,
+}
+
+trait Sized1 where Self: * -> * {
+    const SIZE: usize
+}
+
+impl Sized1 for Pair {
+    const SIZE: usize = 2
+}
+
+fn check<H: * -> * + Sized1, const M: usize>() where { <H as Sized1>::SIZE == M } {}
+
+fn condition_fails() {
+    check<Pair, 3>()
+}
+
+fn no_impl() -> usize {
+    <Single as Sized1>::SIZE
+}
+
+fn no_bound<G: * -> *>() -> usize {
+    <G as Sized1>::SIZE
+}

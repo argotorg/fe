@@ -5,12 +5,12 @@ use super::{
     expr::{is_lshift, is_lt_eq},
     param::{GenericArgListScope, TraitRefScope},
     token_stream::TokenStream,
-    type_::parse_type,
+    type_::{CallTypeScope, PathTypeScope, parse_type},
 };
 
 define_scope! {
     #[doc(hidden)]
-    pub PathScope { is_expr: bool },
+    pub PathScope { is_expr: bool, no_computed_root: bool },
     Path,
     (Colon2)
 }
@@ -19,9 +19,26 @@ impl super::Parse for PathScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parser.parse(PathSegmentScope::new(self.is_expr, self.is_expr))?;
+        let start = parser.parse_cp(
+            PathSegmentScope::new(self.is_expr, self.is_expr, !self.no_computed_root),
+            None,
+        )?;
         while parser.bump_if(SyntaxKind::Colon2) {
-            parser.parse(PathSegmentScope::new(false, self.is_expr))?;
+            parser.parse(PathSegmentScope::new(false, self.is_expr, false))?;
+            if !self.no_computed_root && is_call_type_suffix(parser) {
+                // In a()::b()::Item the path through b is itself the callee
+                // of the next computed root. Reuse its already parsed prefix.
+                parser.enter::<PathScope>(Some(start));
+                parser.leave(start);
+                parser.enter::<PathTypeScope>(Some(start));
+                parser.leave(start);
+                parser.enter::<PathSegmentScope>(Some(start));
+                let call = parser.parse_cp(CallTypeScope::default(), Some(start));
+                parser.leave(start);
+                call.map_err(|_| {
+                    ParseError::expected(&[SyntaxKind::PathSegment], None, parser.end_of_prev_token)
+                })?;
+            }
         }
         Ok(())
     }
@@ -30,7 +47,7 @@ impl super::Parse for PathScope {
 define_scope! {
     /// `is_expr` marks the first segment of an expression's path, and
     /// `expr_path` every segment of it.
-    PathSegmentScope { is_expr: bool, expr_path: bool },
+    PathSegmentScope { is_expr: bool, expr_path: bool, allow_computed_root: bool },
     PathSegment
 }
 impl super::Parse for PathSegmentScope {
@@ -41,8 +58,57 @@ impl super::Parse for PathSegmentScope {
             Some(SyntaxKind::Lt) if is_qualified_type(parser) => {
                 parser.parse(QualifiedTypeScope::default())
             }
-            Some(kind) if is_path_segment(kind) => {
-                parser.bump();
+            Some(SyntaxKind::LParen) if self.allow_computed_root && is_paren_type_path(parser) => {
+                parser.bump_expected(SyntaxKind::LParen);
+                parse_type(parser, None).map_err(|_| {
+                    ParseError::expected(&[SyntaxKind::PathSegment], None, parser.end_of_prev_token)
+                })?;
+                if parser.bump_if(SyntaxKind::RParen) {
+                    Ok(())
+                } else {
+                    Err(ParseError::expected(
+                        &[SyntaxKind::RParen],
+                        None,
+                        parser.end_of_prev_token,
+                    ))
+                }
+            }
+            Some(kind)
+                if self.allow_computed_root
+                    && is_path_segment(kind)
+                    && is_call_type_path(parser) =>
+            {
+                let cp = parser
+                    .parse_cp(PathTypeScope::new(true), None)
+                    .map_err(|_| {
+                        ParseError::expected(
+                            &[SyntaxKind::PathSegment],
+                            None,
+                            parser.end_of_prev_token,
+                        )
+                    })?;
+                parser
+                    .parse_cp(CallTypeScope::default(), Some(cp))
+                    .map(|_| ())
+                    .map_err(|_| {
+                        ParseError::expected(
+                            &[SyntaxKind::PathSegment],
+                            None,
+                            parser.end_of_prev_token,
+                        )
+                    })
+            }
+            Some(kind) if is_path_segment(kind) || kind == SyntaxKind::Dollar => {
+                let pos = parser.end_of_prev_token;
+                if !parser
+                    .parse_name_hole()
+                    .map_err(|_| ParseError::expected(&[SyntaxKind::PathSegment], None, pos))?
+                {
+                    if !is_path_segment(kind) {
+                        return Err(ParseError::expected(&[SyntaxKind::PathSegment], None, pos));
+                    }
+                    parser.bump();
+                }
 
                 if parser.current_kind_same_line() == Some(SyntaxKind::Lt) && is_lshift(parser) {
                     if lshift_opens_generic_args(parser) {
@@ -186,6 +252,31 @@ pub(super) fn is_qualified_type<S: TokenStream>(parser: &mut Parser<S>) -> bool 
             && parse_type(parser, None).is_ok()
             && parser.current_kind() == Some(SyntaxKind::AsKw)
     })
+}
+
+pub(super) fn is_paren_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.probe(ProbeKind::ParenTypePath, |parser| {
+        parser.bump_if(SyntaxKind::LParen)
+            && parse_type(parser, None).is_ok()
+            && parser.bump_if(SyntaxKind::RParen)
+            && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+            && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
+    })
+}
+
+fn is_call_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.probe(ProbeKind::CallTypePath, |parser| {
+        parser.parses_without_error(PathTypeScope::new(true)) && is_call_type_suffix(parser)
+    })
+}
+
+fn is_call_type_suffix<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.current_kind() == Some(SyntaxKind::LParen)
+        && parser.probe(ProbeKind::CallTypeSuffix, |parser| {
+            parser.parses_without_error(CallTypeScope::default())
+                && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+                && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
+        })
 }
 
 pub(super) fn is_path_segment(kind: SyntaxKind) -> bool {

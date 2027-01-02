@@ -1,0 +1,30 @@
+// `f<A>`'s body check evaluates `A::LEN`, which evaluates `f<A>()` again.
+// The check of `f<A>` settles, and its move conflict is reported.
+trait Eval {
+    const LEN: usize
+}
+
+enum Opt<T> {
+    None,
+    Some(T)
+}
+
+struct Token { id: usize }
+const fn take(_ t: own Token) {}
+
+const fn f<T: Eval>() -> usize {
+    let t = Token { id: 1 }
+    take(t)
+    take(t)
+    if false {
+        let _a: Opt<[u8; T::LEN]> = Opt::None
+    }
+    1
+}
+
+struct A {}
+impl Eval for A {
+    const LEN: usize = f<A>()
+}
+
+pub const X: usize = f<A>()

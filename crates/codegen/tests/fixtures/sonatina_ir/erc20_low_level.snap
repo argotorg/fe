@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/erc20_low_level.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i256};
 type @layout_1 = {i256, i256, i256};
@@ -23,9 +24,9 @@ func private %abi_encode_string(v0.i256, v1.i256) {
         v8.i256 = call %core__lib__ptr__impl_MemBuffer_2cdf__ptr_89bf v4;
         v9.i256 = add v8 32.i256;
         call %store_word v9 v1;
-        v12.i256 = call %core__lib__ptr__impl_MemBuffer_2cdf__ptr_89bf v4;
-        v14.i256 = add v12 64.i256;
-        call %store_word v14 v0;
+        v11.i256 = call %core__lib__ptr__impl_MemBuffer_2cdf__ptr_89bf v4;
+        v13.i256 = add v11 64.i256;
+        call %store_word v13 v0;
         jump block3;
 
     block2:
@@ -33,17 +34,16 @@ func private %abi_encode_string(v0.i256, v1.i256) {
         unreachable;
 
     block3:
-        v20.i256 = extract_value v4 0.i256;
-        v22.i256 = extract_value v4 1.i256;
+        v18.i256 = extract_value v4 0.i256;
+        v20.i256 = extract_value v4 1.i256;
         jump block5;
 
     block4:
         jump block2;
 
     block5:
-        v26.@layout_3 = insert_value undef.@layout_3 0.i256 v20;
-        v28.@layout_3 = insert_value v26 1.i256 v22;
-        obj.store v2 v28;
+        v24.@layout_3 = agg.make @layout_3 v18 v20;
+        obj.store v2 v24;
         jump block4;
 }
 
@@ -71,9 +71,8 @@ func private %abi_encode_u256(v0.i256) {
         jump block2;
 
     block5:
-        v16.@layout_3 = insert_value undef.@layout_3 0.i256 v10;
-        v18.@layout_3 = insert_value v16 1.i256 v12;
-        obj.store v1 v18;
+        v16.@layout_3 = agg.make @layout_3 v10 v12;
+        obj.store v1 v16;
         jump block4;
 }
 
@@ -126,11 +125,10 @@ func private %impl_Erc20__allowance(v0.i256, v1.@layout_0, v2.@layout_0) -> i256
         jump block1;
 
     block1:
-        v7.@layout_2 = insert_value undef.@layout_2 0.i256 v1;
-        v9.@layout_2 = insert_value v7 1.i256 v2;
-        v11.i256 = add v0 1.i256;
-        v12.i256 = call %get__g4007 v11 v9;
-        return v12;
+        v5.@layout_2 = agg.make @layout_2 v1 v2;
+        v8.i256 = add v0 1.i256;
+        v9.i256 = call %get__g4007 v8 v5;
+        return v9;
 }
 
 func private %erc20_low_level__allowance(v0.@layout_0, v1.@layout_0, v2.i256) -> i256 {
@@ -138,11 +136,10 @@ func private %erc20_low_level__allowance(v0.@layout_0, v1.@layout_0, v2.i256) ->
         jump block1;
 
     block1:
-        v7.@layout_2 = insert_value undef.@layout_2 0.i256 v0;
-        v9.@layout_2 = insert_value v7 1.i256 v1;
-        v11.i256 = add v2 1.i256;
-        v12.i256 = call %get__g4007 v11 v9;
-        return v12;
+        v5.@layout_2 = agg.make @layout_2 v0 v1;
+        v8.i256 = add v2 1.i256;
+        v9.i256 = call %get__g4007 v8 v5;
+        return v9;
 }
 
 func private %approve__gcd5c(v0.@layout_0, v1.i256, v2.i256) -> i256 {
@@ -160,10 +157,9 @@ func private %impl_Erc20__approve(v0.i256, v1.@layout_0, v2.@layout_0, v3.i256) 
         jump block1;
 
     block1:
-        v8.@layout_2 = insert_value undef.@layout_2 0.i256 v1;
-        v10.@layout_2 = insert_value v8 1.i256 v2;
-        v13.i256 = add v0 1.i256;
-        call %set__g4007 v13 v10 v3;
+        v6.@layout_2 = agg.make @layout_2 v1 v2;
+        v10.i256 = add v0 1.i256;
+        call %set__g4007 v10 v6 v3;
         return;
 }
 
@@ -200,8 +196,8 @@ func private %caller() -> @layout_0 {
 
     block1:
         v0.i256 = evm_caller;
-        v3.@layout_0 = insert_value undef.@layout_0 0.i256 v0;
-        return v3;
+        v1.@layout_0 = agg.make @layout_0 v0;
+        return v1;
 }
 
 func private %capacity(noalias nocapture readonly v0.objref<@layout_1>) -> i256 {
@@ -539,19 +535,18 @@ func private %init() {
         unreachable;
 
     block3:
-        v11.objref<i256> = obj.proj v0 0.i256;
-        v12.i256 = obj.load v11;
-        v14.objref<i256> = obj.proj v0 1.i256;
-        v15.i256 = obj.load v14;
+        v10.objref<i256> = obj.proj v0 0.i256;
+        v11.i256 = obj.load v10;
+        v13.objref<i256> = obj.proj v0 1.i256;
+        v14.i256 = obj.load v13;
         jump block5;
 
     block4:
         jump block2;
 
     block5:
-        v19.@layout_3 = insert_value undef.@layout_3 0.i256 v12;
-        v21.@layout_3 = insert_value v19 1.i256 v15;
-        obj.store v1 v21;
+        v18.@layout_3 = agg.make @layout_3 v11 v14;
+        obj.store v1 v18;
         jump block4;
 }
 
@@ -602,9 +597,8 @@ func inline(always) private %locate__g5cd5(v0.i256, v1.i256, v2.@layout_0) -> @l
 
     block1:
         v5.i256 = call %mapping_slot__g67a8 v1 v2;
-        v8.@layout_4 = insert_value undef.@layout_4 0.i256 v5;
-        v10.@layout_4 = insert_value v8 1.i256 0.i256;
-        return v10;
+        v7.@layout_4 = agg.make @layout_4 v5 0.i256;
+        return v7;
 }
 
 func inline(always) private %locate__g4007(v0.i256, v1.i256, v2.@layout_2) -> @layout_4 {
@@ -613,9 +607,8 @@ func inline(always) private %locate__g4007(v0.i256, v1.i256, v2.@layout_2) -> @l
 
     block1:
         v5.i256 = call %mapping_slot__g7bf4 v1 v2;
-        v8.@layout_4 = insert_value undef.@layout_4 0.i256 v5;
-        v10.@layout_4 = insert_value v8 1.i256 0.i256;
-        return v10;
+        v7.@layout_4 = agg.make @layout_4 v5 0.i256;
+        return v7;
 }
 
 func private %manual_contract_init_root_Erc20Contract() {
@@ -647,17 +640,16 @@ func inline(always) private %mapping_slot__g67a8(v0.i256, v1.@layout_0) -> i256 
         br v7 block6 block7;
 
     block2:
-        v28.i256 = call %keccak256 v2;
+        v27.i256 = call %keccak256 v2;
         jump block5;
 
     block3:
-        v31.@layout_3 = insert_value undef.@layout_3 0.i256 v15;
-        v34.@layout_3 = insert_value v31 1.i256 v25;
-        obj.store v2 v34;
+        v30.@layout_3 = agg.make @layout_3 v15 v24;
+        obj.store v2 v30;
         jump block2;
 
     block4:
-        return v28;
+        return v27;
 
     block5:
         jump block4;
@@ -675,11 +667,11 @@ func inline(always) private %mapping_slot__g67a8(v0.i256, v1.@layout_0) -> i256 
         v19.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v4;
         v20.i256 = add v15 v19;
         mstore v20 v0 i256;
-        (v23.i256, v24.i1) = uaddo v4 32.i256;
-        br v24 block6 block8;
+        (v22.i256, v23.i1) = uaddo v4 32.i256;
+        br v23 block6 block8;
 
     block8:
-        v25.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v23;
+        v24.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v22;
         jump block3;
 }
 
@@ -694,17 +686,16 @@ func inline(always) private %mapping_slot__g7bf4(v0.i256, v1.@layout_2) -> i256 
         br v7 block6 block7;
 
     block2:
-        v28.i256 = call %keccak256 v2;
+        v27.i256 = call %keccak256 v2;
         jump block5;
 
     block3:
-        v31.@layout_3 = insert_value undef.@layout_3 0.i256 v15;
-        v34.@layout_3 = insert_value v31 1.i256 v25;
-        obj.store v2 v34;
+        v30.@layout_3 = agg.make @layout_3 v15 v24;
+        obj.store v2 v30;
         jump block2;
 
     block4:
-        return v28;
+        return v27;
 
     block5:
         jump block4;
@@ -722,11 +713,11 @@ func inline(always) private %mapping_slot__g7bf4(v0.i256, v1.@layout_2) -> i256 
         v19.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v4;
         v20.i256 = add v15 v19;
         mstore v20 v0 i256;
-        (v23.i256, v24.i1) = uaddo v4 32.i256;
-        br v24 block6 block8;
+        (v22.i256, v23.i1) = uaddo v4 32.i256;
+        br v23 block6 block8;
 
     block8:
-        v25.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v23;
+        v24.i256 = call %core__lib__num__impl_trait_S_bdb7__downcast_unchecked__g7548_3491 v22;
         jump block3;
 }
 
@@ -761,9 +752,9 @@ func private %impl_Erc20__mint(v0.i256, v1.@layout_0, v2.@layout_0, v3.i256) {
         v6.i256 = add v0 3.i256;
         v7.i256 = evm_sload v6;
         v9.i256 = and v7 1461501637330902918203684832716283019655932542975.i256;
-        v12.@layout_0 = insert_value undef.@layout_0 0.i256 v9;
-        v14.i1 = call %ne v1 v12;
-        br v14 block2 block3;
+        v10.@layout_0 = agg.make @layout_0 v9;
+        v12.i1 = call %ne v1 v10;
+        br v12 block2 block3;
 
     block2:
         call %revert_empty;
@@ -773,9 +764,9 @@ func private %impl_Erc20__mint(v0.i256, v1.@layout_0, v2.@layout_0, v3.i256) {
         jump block4;
 
     block4:
-        v17.i256 = call %impl_Erc20__balance_of v0 v2;
-        (v19.i256, v20.i1) = uaddo v17 v3;
-        br v20 block5 block6;
+        v15.i256 = call %impl_Erc20__balance_of v0 v2;
+        (v17.i256, v18.i1) = uaddo v15 v3;
+        br v18 block5 block6;
 
     block5:
         mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;
@@ -783,7 +774,7 @@ func private %impl_Erc20__mint(v0.i256, v1.@layout_0, v2.@layout_0, v3.i256) {
         evm_revert 0.i256 36.i256;
 
     block6:
-        call %set__g5cd5 v0 v2 v19;
+        call %set__g5cd5 v0 v2 v17;
         return;
 }
 
@@ -827,8 +818,8 @@ func private %impl_Address__new(v0.i256) -> @layout_0 {
         jump block4;
 
     block4:
-        v13.@layout_0 = insert_value undef.@layout_0 0.i256 v0;
-        return v13;
+        v12.@layout_0 = agg.make @layout_0 v0;
+        return v12;
 }
 
 func private %core__lib__ptr__impl_MemBuffer_2cdf__new_uninit_6a8d(v0.i256) -> @layout_1 {
@@ -837,10 +828,8 @@ func private %core__lib__ptr__impl_MemBuffer_2cdf__new_uninit_6a8d(v0.i256) -> @
 
     block1:
         v2.i256 = call %core__lib__ptr__alloc_bytes_8b3e v0;
-        v5.@layout_1 = insert_value undef.@layout_1 0.i256 v2;
-        v7.@layout_1 = insert_value v5 1.i256 v0;
-        v9.@layout_1 = insert_value v7 2.i256 v0;
-        return v9;
+        v3.@layout_1 = agg.make @layout_1 v2 v0 v0;
+        return v3;
 }
 
 func private %core__lib__ptr__impl_MemBuffer_2cdf__new_uninit_f05d(v0.i256) -> @layout_1 {
@@ -849,10 +838,8 @@ func private %core__lib__ptr__impl_MemBuffer_2cdf__new_uninit_f05d(v0.i256) -> @
 
     block1:
         v2.i256 = call %core__lib__ptr__alloc_bytes_4704 v0;
-        v5.@layout_1 = insert_value undef.@layout_1 0.i256 v2;
-        v7.@layout_1 = insert_value v5 1.i256 v0;
-        v9.@layout_1 = insert_value v7 2.i256 v0;
-        return v9;
+        v3.@layout_1 = agg.make @layout_1 v2 v0 v0;
+        return v3;
 }
 
 func private %prepare_copy_destination(noalias nocapture v0.objref<@layout_1>, v1.i256, v2.i256) -> i256 {
@@ -1001,23 +988,22 @@ func private %runtime() {
     block1:
         v2.i256 = call %calldataload 0.i256;
         v4.i256 = shr 224.i256 v2;
-        v6.i1 = eq v4 1889567281.i256;
-        br v6 block2 block12;
+        br_table v4 block11 (1889567281.i256 block2) (3714247998.i256 block3) (117300739.i256 block4) (2514000705.i256 block5) (826074471.i256 block6) (2835717307.i256 block7) (157198259.i256 block8) (599290589.i256 block9) (1086394137.i256 block10);
 
     block2:
-        v8.i256 = call %calldataload 4.i256;
-        v9.@layout_0 = call %impl_Address__new v8;
-        v11.i256 = call %erc20_low_level__balance_of v9 0.i256;
-        call %abi_encode_u256 v11;
+        v15.i256 = call %calldataload 4.i256;
+        v16.@layout_0 = call %impl_Address__new v15;
+        v18.i256 = call %erc20_low_level__balance_of v16 0.i256;
+        call %abi_encode_u256 v18;
         unreachable;
 
     block3:
-        v12.i256 = call %calldataload 4.i256;
-        v13.@layout_0 = call %impl_Address__new v12;
-        v15.i256 = call %calldataload 36.i256;
-        v16.@layout_0 = call %impl_Address__new v15;
-        v18.i256 = call %erc20_low_level__allowance v13 v16 0.i256;
-        call %abi_encode_u256 v18;
+        v19.i256 = call %calldataload 4.i256;
+        v20.@layout_0 = call %impl_Address__new v19;
+        v22.i256 = call %calldataload 36.i256;
+        v23.@layout_0 = call %impl_Address__new v22;
+        v25.i256 = call %erc20_low_level__allowance v20 v23 0.i256;
+        call %abi_encode_u256 v25;
         unreachable;
 
     block4:
@@ -1033,94 +1019,58 @@ func private %runtime() {
         unreachable;
 
     block7:
-        v24.i256 = call %calldataload 4.i256;
-        v25.@layout_0 = call %impl_Address__new v24;
-        v26.i256 = call %calldataload 36.i256;
-        v28.i256 = call %transfer__gcd5c v25 v26 0.i256;
-        call %abi_encode_u256 v28;
+        v31.i256 = call %calldataload 4.i256;
+        v32.@layout_0 = call %impl_Address__new v31;
+        v33.i256 = call %calldataload 36.i256;
+        v35.i256 = call %transfer__gcd5c v32 v33 0.i256;
+        call %abi_encode_u256 v35;
         unreachable;
 
     block8:
-        v29.i256 = call %calldataload 4.i256;
-        v30.@layout_0 = call %impl_Address__new v29;
-        v31.i256 = call %calldataload 36.i256;
-        v33.i256 = call %approve__gcd5c v30 v31 0.i256;
-        call %abi_encode_u256 v33;
+        v36.i256 = call %calldataload 4.i256;
+        v37.@layout_0 = call %impl_Address__new v36;
+        v38.i256 = call %calldataload 36.i256;
+        v40.i256 = call %approve__gcd5c v37 v38 0.i256;
+        call %abi_encode_u256 v40;
         unreachable;
 
     block9:
-        v34.i256 = call %calldataload 4.i256;
-        v35.@layout_0 = call %impl_Address__new v34;
-        v36.i256 = call %calldataload 36.i256;
-        v37.@layout_0 = call %impl_Address__new v36;
-        v39.i256 = call %calldataload 68.i256;
-        v41.i256 = call %transfer_from__gcd5c v35 v37 v39 0.i256;
-        call %abi_encode_u256 v41;
+        v41.i256 = call %calldataload 4.i256;
+        v42.@layout_0 = call %impl_Address__new v41;
+        v43.i256 = call %calldataload 36.i256;
+        v44.@layout_0 = call %impl_Address__new v43;
+        v46.i256 = call %calldataload 68.i256;
+        v48.i256 = call %transfer_from__gcd5c v42 v44 v46 0.i256;
+        call %abi_encode_u256 v48;
         unreachable;
 
     block10:
-        v42.i256 = call %calldataload 4.i256;
-        v43.@layout_0 = call %impl_Address__new v42;
-        v44.i256 = call %calldataload 36.i256;
-        v46.i256 = call %mint__gcd5c v43 v44 0.i256;
-        call %abi_encode_u256 v46;
+        v49.i256 = call %calldataload 4.i256;
+        v50.@layout_0 = call %impl_Address__new v49;
+        v51.i256 = call %calldataload 36.i256;
+        v53.i256 = call %mint__gcd5c v50 v51 0.i256;
+        call %abi_encode_u256 v53;
         unreachable;
 
     block11:
-        jump block22;
+        jump block13;
 
     block12:
-        v49.i1 = eq v4 3714247998.i256;
-        br v49 block3 block13;
-
-    block13:
-        v52.i1 = eq v4 117300739.i256;
-        br v52 block4 block14;
-
-    block14:
-        v55.i1 = eq v4 2514000705.i256;
-        br v55 block5 block15;
-
-    block15:
-        v58.i1 = eq v4 826074471.i256;
-        br v58 block6 block16;
-
-    block16:
-        v61.i1 = eq v4 2835717307.i256;
-        br v61 block7 block17;
-
-    block17:
-        v64.i1 = eq v4 157198259.i256;
-        br v64 block8 block18;
-
-    block18:
-        v67.i1 = eq v4 599290589.i256;
-        br v67 block9 block19;
-
-    block19:
-        v70.i1 = eq v4 1086394137.i256;
-        br v70 block10 block20;
-
-    block20:
-        jump block11;
-
-    block21:
         call %revert v0;
         unreachable;
 
-    block22:
-        v72.i256 = call %core__lib__ptr__alloc_bytes_4704 0.i256;
-        v73.i256 = call %cast__gf0ab v72;
-        jump block24;
+    block13:
+        v55.i256 = call %core__lib__ptr__alloc_bytes_4704 0.i256;
+        v56.i256 = call %cast__gf0ab v55;
+        jump block15;
 
-    block23:
-        jump block21;
+    block14:
+        jump block12;
 
-    block24:
-        v77.@layout_3 = insert_value undef.@layout_3 0.i256 v73;
-        v80.@layout_3 = insert_value v77 1.i256 0.i256;
-        obj.store v0 v80;
-        jump block23;
+    block15:
+        v60.@layout_3 = agg.make @layout_3 v56 0.i256;
+        obj.store v0 v60;
+        jump block14;
 }
 
 func inline(always) private %set__g5cd5(v0.i256, v1.@layout_0, v2.i256) {
@@ -1176,10 +1126,10 @@ func private %set_owner_once(v0.i256, v1.@layout_0) -> i1 {
         v4.i256 = add v0 3.i256;
         v5.i256 = evm_sload v4;
         v7.i256 = and v5 1461501637330902918203684832716283019655932542975.i256;
-        v10.@layout_0 = insert_value undef.@layout_0 0.i256 v7;
-        v11.@layout_0 = call %zero;
-        v12.i1 = call %ne v10 v11;
-        br v12 block2 block3;
+        v8.@layout_0 = agg.make @layout_0 v7;
+        v9.@layout_0 = call %zero;
+        v10.i1 = call %ne v8 v9;
+        br v10 block2 block3;
 
     block2:
         return 0.i1;
@@ -1188,17 +1138,17 @@ func private %set_owner_once(v0.i256, v1.@layout_0) -> i1 {
         jump block4;
 
     block4:
-        v16.i256 = add v0 3.i256;
-        v17.i256 = extract_value v1 0.i256;
-        v18.i256 = and v17 1461501637330902918203684832716283019655932542975.i256;
-        v19.i1 = ne v18 v17;
-        br v19 block5 block6;
+        v14.i256 = add v0 3.i256;
+        v16.i256 = extract_value v1 0.i256;
+        v17.i256 = and v16 1461501637330902918203684832716283019655932542975.i256;
+        v18.i1 = ne v17 v16;
+        br v18 block5 block6;
 
     block5:
         evm_revert 0.i256 0.i256;
 
     block6:
-        evm_sstore v16 v18;
+        evm_sstore v14 v17;
         return 1.i1;
 }
 
@@ -1292,10 +1242,9 @@ func private %impl_Erc20__transfer_from(v0.i256, v1.@layout_0, v2.@layout_0, v3.
 
     block4:
         call %impl_Erc20__transfer v0 v2 v3 v4;
-        v19.@layout_2 = insert_value undef.@layout_2 0.i256 v2;
-        v21.@layout_2 = insert_value v19 1.i256 v1;
-        (v23.i256, v24.i1) = usubo v8 v4;
-        br v24 block5 block6;
+        v17.@layout_2 = agg.make @layout_2 v2 v1;
+        (v19.i256, v20.i1) = usubo v8 v4;
+        br v20 block5 block6;
 
     block5:
         mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;
@@ -1303,8 +1252,8 @@ func private %impl_Erc20__transfer_from(v0.i256, v1.@layout_0, v2.@layout_0, v3.
         evm_revert 0.i256 36.i256;
 
     block6:
-        v30.i256 = add v0 1.i256;
-        call %set__g4007 v30 v21 v23;
+        v28.i256 = add v0 1.i256;
+        call %set__g4007 v28 v17 v19;
         return;
 }
 
@@ -1358,8 +1307,8 @@ func private %zero() -> @layout_0 {
         jump block1;
 
     block1:
-        v2.@layout_0 = insert_value undef.@layout_0 0.i256 0.i256;
-        return v2;
+        v1.@layout_0 = agg.make @layout_0 0.i256;
+        return v1;
 }
 
 func private %zero_bytes(v0.i256, v1.i256) {

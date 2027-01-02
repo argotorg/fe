@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_lowering_order_after_rebase.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_lowering_order_after_rebase.fe:22:16
+   │
+22 │ type InAlias = App<trait DQ, One>
+   │                ^^^^^^^^^^^^^^^^^^ `One` doesn't implement `TSelfConst<99>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_lowering_order_after_rebase.fe:24:8
+   │
+24 │     x: App<trait DQ, One>,
+   │        ^^^^^^^^^^^^^^^^^^ `One` doesn't implement `TSelfConst<99>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_lowering_order_after_rebase.fe:27:7
+   │
+27 │     V(App<trait DQ, One>),
+   │       ^^^^^^^^^^^^^^^^^^ `One` doesn't implement `TSelfConst<99>`

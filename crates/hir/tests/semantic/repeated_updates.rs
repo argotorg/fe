@@ -93,8 +93,7 @@ fn cached_answers(
             );
             for callee in instance
                 .call_sites(db)
-                .iter()
-                .flatten()
+                .values()
                 .filter_map(|site| site.callee)
             {
                 let key = callee.key;

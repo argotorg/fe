@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_derive_missing_provider_error.fe
+---
+error[8-0090]: `NotADerive` does not implement `Derive<trait Dummy>`
+  ┌─ ctfe_derive_missing_provider_error.fe:8:24
+  │
+8 │ impl Dummy for PublicC with (NotADerive)
+  │                        ^^^^^^^^^^^^^^^^^ `NotADerive` does not implement `Derive<trait Dummy>`

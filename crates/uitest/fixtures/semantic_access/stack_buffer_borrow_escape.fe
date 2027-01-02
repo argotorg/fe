@@ -1,0 +1,23 @@
+use core::ptr::StackBuffer
+
+fn write_while_ref_span_live() -> u64 {
+    var buf = StackBuffer<16>::zeroed()
+    let span = buf.span()
+    buf.write_le<u64>(offset: 0, value: 42)
+    span.read_le<u64>(0)
+}
+
+fn write_while_slice_live() -> u64 {
+    var buf = StackBuffer<16>::zeroed()
+    let slice = buf.slice(offset: 0, len: 8)
+    buf.write_le<u64>(offset: 0, value: 42)
+    slice.read_le<u64>(0)
+}
+
+fn read_while_mut_span_live() -> u64 {
+    var buf = StackBuffer<16>::zeroed()
+    let span = mut buf.span()
+    let x = buf.read_le<u64>(0)
+    span.write_le<u64>(offset: 0, value: 7)
+    x
+}

@@ -18,7 +18,6 @@ use crate::hir_def::{
     Field, FieldIndex, FieldParent, FuncParamMode, IdentId, Partial, Pat, PatId, Stmt, StmtId,
     UnOp,
 };
-use common::ingot::IngotKind;
 use rustc_hash::FxHashSet;
 use std::iter;
 
@@ -54,6 +53,18 @@ pub(crate) fn check_unsafe_ops<'db>(
     };
     checker.check_expr(body.expr(db));
     checker.diags
+}
+
+/// Whether `ingot` is the toolchain's `core` or `std`, whose non-`const`
+/// `extern` functions need no `unsafe` to call. A package is one because of
+/// where it comes from, never because of its name: it is the embedded library,
+/// or the unique member that a checked workspace registers under the reserved
+/// name (`is_authorized_builtin_library`), as the workspace of the compiler's
+/// own repository does for `ingots/core` and `ingots/std`.
+fn is_toolchain_library<'db>(db: &'db dyn HirAnalysisDb, ingot: common::ingot::Ingot<'db>) -> bool {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+    is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+        || is_authorized_builtin_library(db, ingot, BuiltinLibrary::Std)
 }
 
 struct UnsafeChecker<'db, 'a> {
@@ -102,7 +113,7 @@ impl<'db> UnsafeChecker<'db, '_> {
             Partial::Present(Expr::Field(base, Partial::Present(field))) => {
                 let base_ty = self.typed_body.expr_ty(self.db, *base);
                 if self.is_state_pointer(base_ty)
-                    && resolve_place_field(self.db, base_ty, *field)
+                    && resolve_place_field(self.db, self.body.scope(), base_ty, *field)
                         .is_some_and(|resolved| resolved.implicit_deref_ty.is_some())
                 {
                     Some(expr)
@@ -186,6 +197,7 @@ impl<'db> UnsafeChecker<'db, '_> {
                 if let FieldIndex::Ident(name) = field
                     && let Some(resolved) = resolve_place_field(
                         self.db,
+                        self.body.scope(),
                         self.typed_body.expr_ty(self.db, *base),
                         *field,
                     )
@@ -373,10 +385,7 @@ impl<'db> UnsafeChecker<'db, '_> {
             && (func.is_unsafe(self.db)
                 || func.is_extern(self.db)
                     && !func.is_const(self.db)
-                    && !matches!(
-                        func.top_mod(self.db).ingot(self.db).kind(self.db),
-                        IngotKind::Core | IngotKind::Std
-                    ))
+                    && !is_toolchain_library(self.db, func.top_mod(self.db).ingot(self.db)))
         {
             self.push_unsafe(BodyDiag::UnsafeCallRequiresUnsafe {
                 primary: expr.span(self.body).into(),
@@ -475,7 +484,7 @@ impl<'db> UnsafeChecker<'db, '_> {
                 self.check_expr(*inner);
                 let inner_ty = self.typed_body.expr_ty(self.db, *inner);
                 if let Some(field) = field.to_opt()
-                    && resolve_place_field(self.db, inner_ty, field)
+                    && resolve_place_field(self.db, self.body.scope(), inner_ty, field)
                         .is_some_and(|resolved| resolved.implicit_deref_ty.is_some())
                 {
                     self.report_deref(expr);
@@ -550,6 +559,9 @@ impl<'db> UnsafeChecker<'db, '_> {
             }
             Expr::Tuple(elems) | Expr::Array(elems) => {
                 elems.iter().for_each(|elem| self.check_expr(*elem));
+            }
+            Expr::ItemQuote { holes, .. } => {
+                holes.iter().for_each(|(hole, _)| self.check_expr(*hole));
             }
         }
     }

@@ -1,0 +1,5 @@
+trait Eq {}
+struct S {}
+impl S {
+    const A: trait Eq = 1
+}

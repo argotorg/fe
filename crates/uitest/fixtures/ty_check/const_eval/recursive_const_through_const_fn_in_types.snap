@@ -1,0 +1,35 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/recursive_const_through_const_fn_in_types.fe
+---
+error[3-0037]: recursive constant definition
+  ┌─ recursive_const_through_const_fn_in_types.fe:5:5
+  │
+5 │     FIELD_LEN + 1
+  │     ^^^^^^^^^ this constant requires its own value
+
+error[3-0037]: recursive constant definition
+   ┌─ recursive_const_through_const_fn_in_types.fe:18:35
+   │
+18 │ struct Defaulted<const K: usize = DEFAULT_LEN> {}
+   │                                   ^^^^^^^^^^^ this constant requires its own value
+
+error[3-0073]: recursive constant definition
+  ┌─ recursive_const_through_const_fn_in_types.fe:8:26
+  │
+5 │     FIELD_LEN + 1
+  │     --------- this constant requires its own value
+  ·
+8 │ const FIELD_LEN: usize = field_len()
+  │                          ^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn_in_types.fe:16:28
+   │
+13 │     DEFAULT_LEN + 1
+   │     ----------- this constant requires its own value
+   ·
+16 │ const DEFAULT_LEN: usize = default_len()
+   │                            ^^^^^^^^^^^^^ while evaluating this

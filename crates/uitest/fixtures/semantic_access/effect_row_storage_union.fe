@@ -1,0 +1,132 @@
+use std::evm::{Evm, RawStorage, StorPtr}
+
+pub trait Step {
+    uses E
+    fn run() -> u256 uses E
+}
+
+pub struct Counter {
+    pub n: u256,
+}
+
+pub struct Bump {}
+pub struct Peek {}
+pub struct BumpAgain {}
+
+impl Step for Bump {
+    uses E = (c: mut Counter)
+    fn run() -> u256 uses E {
+        c.n += 1
+        c.n
+    }
+}
+
+impl Step for Peek {
+    uses E = (c: Counter)
+    fn run() -> u256 uses E {
+        c.n
+    }
+}
+
+impl Step for BumpAgain {
+    uses E = (c: mut Counter)
+    fn run() -> u256 uses E {
+        c.n += 10
+        c.n
+    }
+}
+
+fn either<A: Step, B: Step>(_ first: bool) -> u256 uses (A::E, B::E) {
+    if first { A::run() } else { B::run() }
+}
+
+// Accepted: one shared storage-pointer binding satisfies both `A::E` and `B::E`,
+// both for `(mut Counter, Counter)` and `(mut Counter, mut Counter)`.
+pub fn shared_storage_ok() -> u256 uses (evm: mut Evm) {
+    let p = 0 as u256 as StorPtr<Counter>
+    unsafe {
+        with (RawStorage = evm) {
+            with (mut *p) {
+                either<Bump, Peek>(true) + either<Bump, BumpAgain>(false)
+            }
+        }
+    }
+}
+
+pub trait T1 {
+    fn bump(mut self) -> u256
+}
+
+pub trait T2 {
+    fn peek(self) -> u256
+}
+
+impl T1 for Counter {
+    fn bump(mut self) -> u256 {
+        self.n += 1
+        self.n
+    }
+}
+
+impl T2 for Counter {
+    fn peek(self) -> u256 {
+        self.n
+    }
+}
+
+fn alias_traits() -> u256 uses (a: mut T1, b: T2) {
+    a.bump() + b.peek()
+}
+
+// Rejected (`16-0001`): two separate mutable bindings aliasing one storage pointer.
+pub fn distinct_storage_bindings_alias() -> u256 uses (evm: mut Evm) {
+    let p = 0 as u256 as StorPtr<Counter>
+    unsafe {
+        with (RawStorage = evm) {
+            with (T1 = mut *p, T2 = mut *p) {
+                alias_traits()
+            }
+        }
+    }
+}
+
+fn both_mut() -> u256 uses (c: mut Counter, n: mut u256) {
+    c.n += 1
+    n += 10
+    n
+}
+
+// Rejected (`16-0001`): partial field overlap across two storage-pointer bindings.
+pub fn partial_storage_alias() -> u256 uses (evm: mut Evm) {
+    let p = 0 as u256 as StorPtr<Counter>
+    unsafe {
+        with (RawStorage = evm) {
+            with (Counter = mut *p, u256 = mut (*p).n) {
+                both_mut()
+            }
+        }
+    }
+}
+
+pub struct Other {
+    pub n: u256,
+}
+
+fn two_types() -> u256 uses (c: mut Counter, o: mut Other) {
+    c.n += 1
+    o.n += 2
+    c.n + o.n
+}
+
+// Rejected (`16-0001`): two distinct dynamic storage pointers of distinct types.
+pub fn distinct_storage_pointers_alias() -> u256 uses (evm: mut Evm) {
+    let p1 = 0 as u256 as StorPtr<Counter>
+    let p2 = 1 as u256 as StorPtr<Other>
+    unsafe {
+        with (RawStorage = evm) {
+            with (mut *p1, mut *p2) {
+                two_types()
+            }
+        }
+    }
+}

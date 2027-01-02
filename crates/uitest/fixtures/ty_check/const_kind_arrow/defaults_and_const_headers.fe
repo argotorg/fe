@@ -1,0 +1,53 @@
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+struct Buf<T, const N: usize> {
+    data: [T; N],
+}
+
+struct Fixed<const N: usize, T> {
+    x: T,
+}
+
+struct DefConst<T, const N: usize = 4> {
+    data: [T; N],
+}
+
+struct AllDefConst<const N: usize = 4> {}
+
+struct DefStruct<P: * -> * = String> {}
+fn def_fn<P: * -> * = String>() {}
+trait DefTrait<P: * -> * = String> {}
+type DefAlias<P: * -> * = String> = P<u8>
+
+struct DefBuf<P: * -> * = Buf<u8>> {}
+struct DefFixed<P: * -> * = Fixed<4>> {}
+
+struct Hk1<P: * -> *> {}
+struct Hk2<P: * -> * -> *> {}
+
+type BadDefConst = Hk2<DefConst>
+type BadAllDefConst = Hk1<AllDefConst>
+
+const C_OPT: Opt = 1
+const C_STR: String = "hi"
+
+trait ConstHeaders {
+    const D_OPT: Opt
+    const D_STR: String
+}
+
+// A const whose type names a const parameter with an unresolved type is
+// reported once, at the unresolved name.
+struct WrapBad<const N: Missing> {}
+impl<const N: Missing> WrapBad<N> {
+    const INH_BAD_CONST: N = 1
+    fn body_bad_const() {
+        let _x: N = 1
+    }
+}
+trait TrBadConst<const N: Missing> {
+    const TR_BAD_CONST: N
+}

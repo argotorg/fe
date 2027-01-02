@@ -1,0 +1,23 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+assertion_line: 19
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/const_destructors_structural.fe
+---
+error[16-0017]: compile-time destructor in `fn drop_one_token_array`
+   ┌─ const_destructors_structural.fe:51:52
+   │
+51 │ const fn drop_one_token_array(_ a: own [Token; 1]) {}
+   │                                                    ^^ destroying `[Token; 1]` may run a `Drop` implementation, which compile-time code cannot
+
+error[16-0017]: compile-time destructor in `fn drop_generic_token_array`
+   ┌─ const_destructors_structural.fe:54:72
+   │
+54 │ const fn drop_generic_token_array<const N: usize>(_ a: own [Token; N]) {}
+   │                                                                        ^^ destroying `[Token; const N: usize]` may run a `Drop` implementation, which compile-time code cannot
+
+error[16-0017]: compile-time destructor in `fn drop_generic_wrapper`
+   ┌─ const_destructors_structural.fe:57:63
+   │
+57 │ const fn drop_generic_wrapper<F: HasOut>(_ w: own Wrapper<F>) {}
+   │                                                               ^^ destroying `Wrapper<F>` may run a `Drop` implementation, which compile-time code cannot

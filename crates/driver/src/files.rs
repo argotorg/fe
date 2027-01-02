@@ -21,3 +21,24 @@ pub fn find_project_root() -> Option<Utf8PathBuf> {
 
     None
 }
+
+/// Read the current file through the same containment checks for initial
+/// loads and watcher events. Failed reads must invalidate earlier bytes.
+pub fn refresh_asset(
+    db: &mut dyn common::InputDb,
+    root: &url::Url,
+    path: &camino::Utf8Path,
+    url: url::Url,
+) -> Result<(), resolver::files::AssetReadError> {
+    let workspace = db.workspace();
+    match resolver::files::read_ingot_asset(root, path) {
+        Ok(bytes) => {
+            workspace.update_asset(db, url, bytes);
+            Ok(())
+        }
+        Err(error) => {
+            workspace.remove_asset(db, &url);
+            Err(error)
+        }
+    }
+}

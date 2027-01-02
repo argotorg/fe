@@ -126,7 +126,10 @@ impl<'db> NStatementKind<'db> {
                 NExpr::Binary { lhs, rhs, .. } => {
                     accesses.extend([lhs, rhs].map(|arg| OperationAccess::operand(db, body, *arg)));
                 }
-                NExpr::AggregateMake { fields, .. } | NExpr::EnumMake { fields, .. } => {
+                NExpr::AggregateMake { fields, .. }
+                | NExpr::EnumMake { fields, .. }
+                | NExpr::ConstructType { args: fields, .. }
+                | NExpr::ItemQuote { holes: fields, .. } => {
                     accesses.extend(
                         fields
                             .iter()
@@ -204,6 +207,7 @@ impl<'db> NTerminatorKind<'db> {
         match self {
             Self::Branch { cond, .. }
             | Self::MatchEnum { value: cond, .. }
+            | Self::SwitchInt { value: cond, .. }
             | Self::Return(Some(cond))
             | Self::Yield { value: cond, .. } => Some(OperationAccess::operand(db, body, *cond)),
             Self::Goto(_) | Self::Fail(_) | Self::Unreachable | Self::Return(None) => None,

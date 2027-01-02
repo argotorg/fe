@@ -1,0 +1,295 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_quote_and_code_errors.fe
+---
+error[3-0052]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:190:13
+    │
+190 │         c = quote { (${c}, ${c}) }
+    │             ^^^^^^^^^^^^^^^^^^^^^^ quotation expansion limit exceeded (phase: quote construction, metric: expanded nodes, used 90080, allowed 65536)
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:54:13
+    │
+ 54 │     let _ = ident_of([102, 110])
+    │             ^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/meta.fe:183:5
+    │
+183 │     __meta_ident_of(bytes)
+    │     ---------------------- `fn` is not a valid Fe identifier
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:60:13
+    │
+ 60 │     let _ = field_name(field((u8, u256), 0))
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:268:9
+    │
+268 │         __reflect_field_name(f)
+    │         ----------------------- unnamed field has no identifier name
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:67:13
+    │
+ 67 │       let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
+    │ ╭─────────────^
+ 68 │ │         scope.field(other_field)
+ 69 │ │     })
+    │ ╰──────^ while evaluating this
+    │
+    ┌─ src/meta.fe:142:9
+    │
+142 │         __meta_pat_scope_field(self.pat, f)
+    │         ----------------------------------- field handle does not belong to this pattern scope
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:108:13
+    │
+108 │     let _ = construct(vault::Secret, empty<Init>())
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/meta.fe:232:5
+    │
+232 │     __meta_construct(ty, inits)
+    │     --------------------------- cannot construct or destructure a struct with inaccessible fields
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:113:13
+    │
+113 │       let _ = with_type_pat<Expr>(vault::Secret, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+    │ ╭─────────────^
+114 │ │         quote { 0 }
+115 │ │     })
+    │ ╰──────^ while evaluating this
+    │
+    ┌─ src/meta.fe:305:15
+    │
+305 │     let pat = __meta_open_type_pat(ty, mode)
+    │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:120:13
+    │
+120 │       let _ = with_type_pat<Expr>(vault::Secret, BindMode::Own, |_pat: Code<Pat>, _scope: PatScope| {
+    │ ╭─────────────^
+121 │ │         quote { 0 }
+122 │ │     })
+    │ ╰──────^ while evaluating this
+    │
+    ┌─ src/meta.fe:305:15
+    │
+305 │     let pat = __meta_open_type_pat(ty, mode)
+    │               ------------------------------ cannot construct or destructure a struct with inaccessible fields
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:139:17
+    │
+139 │           let _ = bind_local(label, |b: ParamBinding| {
+    │ ╭─────────────────^
+140 │ │             stash_pat(b.pattern())
+141 │ │             empty<Stmts>()
+142 │ │         })
+    │ ╰──────────^ while evaluating this
+    │
+    ┌─ src/meta.fe:263:5
+    │
+263 │     __meta_close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
+    │     ------------------------------------------------------------------------- scoped binding escaped its closing callback
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:152:17
+    │
+152 │           let _ = bind_param<RecvArms>(label, |b: ParamBinding| {
+    │ ╭─────────────────^
+153 │ │             stash_expr(b.value())
+154 │ │             empty<RecvArms>()
+155 │ │         })
+    │ ╰──────────^ while evaluating this
+    │
+    ┌─ src/meta.fe:253:5
+    │
+253 │     __meta_close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+    │     --------------------------------------------------------------------- scoped binding escaped its closing callback
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:165:17
+    │
+165 │           let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
+    │ ╭─────────────────^
+166 │ │             stash_expr(scope.field(f0))
+167 │ │             quote { 0 }
+168 │ │         })
+    │ ╰──────────^ while evaluating this
+    │
+    ┌─ src/meta.fe:307:5
+    │
+307 │     __meta_close_pat_scope<K>(pat, body(pat, scope))
+    │     ------------------------------------------------ scoped binding escaped its closing callback
+
+error[3-0073]: invalid operation in const context
+    ┌─ ctfe_quote_and_code_errors.fe:179:13
+    │
+179 │       let _ = with_variant_pat<Expr>(v0, BindMode::Ref, |_pat: Code<Pat>, scope: PatScope| {
+    │ ╭─────────────^
+180 │ │         scope.field(vf)
+181 │ │     })
+    │ ╰──────^ while evaluating this
+    │
+    ┌─ src/meta.fe:142:9
+    │
+142 │         __meta_pat_scope_field(self.pat, f)
+    │         ----------------------------------- field handle does not belong to this pattern scope
+
+error[3-0099]: `Code<Item>` is a compile-time-only type
+   ┌─ ctfe_quote_and_code_errors.fe:32:18
+   │
+32 │ const LEAK_CODE: Code<Item> = empty<Item>()
+   │                  ^^^^^^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `Ident` is a compile-time-only type
+   ┌─ ctfe_quote_and_code_errors.fe:33:19
+   │
+33 │ const LEAK_IDENT: Ident = ident_of([97])
+   │                   ^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `Field` is a compile-time-only type
+   ┌─ ctfe_quote_and_code_errors.fe:34:19
+   │
+34 │ const LEAK_FIELD: Field uses (Reflect) = field(Point, 0)
+   │                   ^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `Variant` is a compile-time-only type
+   ┌─ ctfe_quote_and_code_errors.fe:35:21
+   │
+35 │ const LEAK_VARIANT: Variant uses (Reflect) = variant(Flag, 0)
+   │                     ^^^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `Attr` is a compile-time-only type
+   ┌─ ctfe_quote_and_code_errors.fe:36:18
+   │
+36 │ const LEAK_ATTR: Attr uses (Reflect) = type_attr(Point, 0)
+   │                  ^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[3-0099]: `DiagSite` is a compile-time-only type
+    ┌─ ctfe_quote_and_code_errors.fe:224:18
+    │
+224 │ const LEAK_SITE: DiagSite = DiagSite::Call
+    │                  ^^^^^^^^ a compile-time-only type cannot be the type of a `const`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ ctfe_quote_and_code_errors.fe:198:27
+    │
+198 │ impl core::meta::Seed for Point {}
+    │                           ^^^^^ `Point` doesn't implement `Sealed`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ ctfe_quote_and_code_errors.fe:210:13
+    │
+210 │     let _ = with_type_pat<Init>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+    │             ^^^^^^^^^^^^^^^^^^^ `Init` doesn't implement `PatResult`
+    │
+    ┌─ src/meta.fe:300:25
+    │
+300 │ pub fn with_type_pat<K: PatResult, F: Fn(Code<Pat>, PatScope) -> Code<K>>(
+    │                         --------- required by this bound on `with_type_pat`
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:78:52
+   │
+78 │     let _bad_call: Code<Expr> = quote { foo(1, ${..e}) }
+   │                                                    ^ expected `Code<Init>`, but `Code<Expr>` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:79:55
+   │
+79 │     let _bad_gen: Code<Ty> = quote type { Foo<u8, ${..e}> }
+   │                                                       ^ expected `Code<TyList>`, but `Code<Expr>` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:81:22
+   │
+81 │         pub fn f(${..n}, ${..e}) {}
+   │                      ^ expected `Code<Params>`, but `u256` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:81:30
+   │
+81 │         pub fn f(${..n}, ${..e}) {}
+   │                              ^ expected `Code<Params>`, but `Code<Expr>` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:88:12
+   │
+88 │         (${p}, ${f})
+   │            ^ expected `Code<Expr>`, but `Point` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_quote_and_code_errors.fe:88:18
+   │
+88 │         (${p}, ${f})
+   │                  ^ expected `Code<Expr>`, but `Field` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_quote_and_code_errors.fe:218:39
+    │
+218 │     let a: Code<Expr> = quote { 1 + ${p} }
+    │                                       ^ expected `Code<Expr>`, but `Code<Pat>` is given
+
+error[8-0000]: type mismatch
+    ┌─ ctfe_quote_and_code_errors.fe:219:62
+    │
+219 │     let b: core::meta::Code<core::meta::Ty> = quote type { ${e} }
+    │                                                              ^ expected `Code<Ty>`, but `Code<Expr>` is given
+
+error[8-0036]: missing effect `Reflect` required by `field_count`
+   ┌─ ctfe_quote_and_code_errors.fe:50:27
+   │
+50 │ const NO_REFLECT: usize = field_count(Point)
+   │                           ^^^^^^^^^^^^^^^^^^ `field_count` requires effect `Reflect` to be in scope
+   │
+   = only the compile-time root can provide `Reflect`
+   = request `Reflect` in this constant's `uses` clause before `=`
+
+error[8-0036]: missing effect `Reflect` required by `construct`
+   ┌─ ctfe_quote_and_code_errors.fe:94:13
+   │
+94 │     let _ = construct(Point, empty<Init>())
+   │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct` requires effect `Reflect` to be in scope
+   │
+   = only the compile-time root can provide `Reflect`
+   = request `Reflect` in this constant's `uses` clause before `=`
+
+error[8-0036]: missing effect `Reflect` required by `with_type_pat`
+    ┌─ ctfe_quote_and_code_errors.fe:99:13
+    │
+ 99 │       let _ = with_type_pat<Expr>(Point, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+    │ ╭─────────────^
+100 │ │         quote { 0 }
+101 │ │     })
+    │ ╰──────^ `with_type_pat` requires effect `Reflect` to be in scope
+    │
+    = only the compile-time root can provide `Reflect`
+    = request `Reflect` in this constant's `uses` clause before `=`
+
+error[8-0036]: missing effect `Reflect` required by `construct_variant`
+    ┌─ ctfe_quote_and_code_errors.fe:202:13
+    │
+202 │     let _ = core::meta::construct_variant(v, empty<Init>())
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `construct_variant` requires effect `Reflect` to be in scope
+    │
+    = only the compile-time root can provide `Reflect`
+    = require `Reflect` in the enclosing `uses` clause
+
+error[8-0036]: missing effect `Reflect` required by `with_variant_pat`
+    ┌─ ctfe_quote_and_code_errors.fe:203:5
+    │
+203 │ ╭     with_variant_pat<Expr>(v, BindMode::Ref, |_pat: Code<Pat>, _scope: PatScope| {
+204 │ │         quote { 0 }
+205 │ │     })
+    │ ╰──────^ `with_variant_pat` requires effect `Reflect` to be in scope
+    │
+    = only the compile-time root can provide `Reflect`
+    = require `Reflect` in the enclosing `uses` clause

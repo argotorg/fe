@@ -1,0 +1,29 @@
+use core::option::Option
+use core::ptr::{MemBuffer, MemSpan}
+use core::text::Pattern
+
+struct NeverMatch { width: usize }
+impl Copy for NeverMatch {}
+
+impl Pattern for NeverMatch {
+    fn pattern_len(self) -> usize {
+        self.width
+    }
+    fn pattern_matches_at(self, _ span: MemSpan, offset: usize) -> bool {
+        false
+    }
+    fn pattern_find(self, _ span: MemSpan, from: usize) -> Option<usize> {
+        Option::None
+    }
+}
+
+#[test]
+fn unmatchable_pattern_longer_than_remaining_span() {
+    let bytes = MemBuffer::new(1)
+    var parts: usize = 0
+    for part in bytes.span().split(NeverMatch { width: usize::max() }) {
+        assert!(part.len() == 1)
+        parts += 1
+    }
+    assert!(parts == 1)
+}

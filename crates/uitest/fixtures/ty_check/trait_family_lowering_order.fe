@@ -1,0 +1,48 @@
+// Naming a family whose trait has a constant parameter and a requirement that
+// reads `Self::V` and that parameter must not ask for the evaluated parameters
+// of the trait before its requirements are known: from an alias or a field it
+// did, and the compiler panicked.
+trait Bar {}
+struct Arr<const N: usize> {}
+trait K {
+    const V: usize
+}
+trait TSelfConst<const N: usize>: K where Arr<{ Self::V + N }>: Bar {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+type InAlias = Fam<trait TSelfConst<99>>
+struct InField {
+    x: Fam<trait TSelfConst<99>>,
+}
+fn in_param(_ x: Fam<trait TSelfConst<99>>) {}
+
+// Applied to a subject, the family forms its goal, which asks for the trait's
+// parameters too; the requirement fails for `One` and is reported.
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+type Applied = App<trait TSelfConst<99>, One>
+
+// A binding that the named trait does not declare is reported with the
+// super-trait that declares the name. Finding that trait reads the declarations
+// of the super-traits and evaluates no parameter, so the positions above that
+// panicked still do not, with one super-trait or two, for an unknown or a
+// repeated binding.
+trait Sub: TSelfConst<99> {}
+trait Sub2: Sub {}
+type UnknownInAlias = Fam<trait Sub<NoSuch = u8>>
+type DeclaredBySuper = Fam<trait Sub<Item = u8>>
+type TwoSupers = Fam<trait Sub2<NoSuch = u8>>
+type Repeated = Fam<trait Sub<Item = u8, Item = u16>>
+type UnknownInApp = App<trait Sub<NoSuch = u8>, One>
+struct UnknownInField {
+    x: Fam<trait Sub<NoSuch = u8>>,
+}
+enum UnknownInVariant {
+    V(Fam<trait Sub<NoSuch = u8>>),
+}
+struct UnknownInDefault<P = Fam<trait Sub<NoSuch = u8>>> {}

@@ -1,0 +1,15 @@
+trait NoDef<A> {}
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+
+// Go-to-definition reaches the enclosing types of well-formed families.
+fn refused(_ x: Fam<trait NoDef>) {}
+fn binding(_ x: Fam<trait HasItem<Item = u8>>) {}
+
+mod hidden {
+    trait Secret {}
+    struct Inside<P: * -> Constraint> {}
+    fn inside(_ x: Inside<trait Secret>) {}
+}

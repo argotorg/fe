@@ -1,26 +1,35 @@
 use super::{
     adt_def::AdtCycleMember,
-    effects::rows::RowKey,
+    effects::{
+        EffectPatternKey, normalize_effect_identity_trait, normalize_effect_identity_ty,
+        rows::{RowKey, has_ambiguous_assoc_ty, row_needs_qualification, row_qualify_assoc_tys},
+    },
+    fold::{TyFoldable, TyFolder},
     provider::AddressSpace,
     shape::Shape,
     trait_def::TraitInstId,
+    trait_resolution::PredicateListId,
     ty_check::{RecordLike, TraitOps},
-    ty_def::{BorrowKind, Kind, TyData, TyId},
+    ty_def::{BorrowKind, ConstAbort, Kind, TyData, TyId},
 };
 use crate::visitor::prelude::*;
-use crate::{analysis::HirAnalysisDb, hir_def::Trait};
 use crate::{analysis::diagnostics::DiagnosticVoucher, hir_def::PathId};
 use crate::{analysis::name_resolution::diagnostics::PathResDiag, hir_def::ItemKind};
 use crate::{analysis::ty::ty_check::EffectParamOwner, span::DynLazySpan};
+use crate::{
+    analysis::{HirAnalysisDb, semantic::SemanticDiagnosticId},
+    hir_def::{Trait, scope_graph::ScopeId},
+};
 use crate::{
     core::hir_def::{
         CallableDef, CompBinOp, Enum, FieldIndex, FieldParent, Func, GenericParamOwner, IdentId,
         ImplTrait, IntegerId, ModeMarker, TypeId as HirTypeId, TypeMode,
     },
+    core::semantic::ZeroInvalidReason,
     hir_def::TypeAlias,
 };
+use common::diagnostics::Severity;
 use either::Either;
-use ruint::aliases::U256;
 use salsa::SalsaValue;
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
@@ -33,6 +42,15 @@ pub enum FuncBodyDiag<'db> {
 }
 
 impl<'db> FuncBodyDiag<'db> {
+    /// How serious this is: the severity its completed diagnostic has. Only a
+    /// body diagnostic can be a warning.
+    pub(crate) fn severity(&self) -> Severity {
+        match self {
+            Self::Body(diag) => diag.severity(),
+            Self::Ty(_) | Self::NameRes(_) => Severity::Error,
+        }
+    }
+
     pub(super) fn to_voucher(&self) -> Box<dyn DiagnosticVoucher + 'db> {
         match self {
             Self::Ty(diag) => diag.to_voucher(),
@@ -73,6 +91,8 @@ pub enum TyLowerDiag<'db> {
     ModeArgNotShape(DynLazySpan<'db>),
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall(DynLazySpan<'db>),
+    NamedKindInType(DynLazySpan<'db>),
+    KindArgOutsideType(DynLazySpan<'db>),
     /// An associated type binding as a generic argument of anything but a
     /// trait.
     AssocBindingNotOnTrait(DynLazySpan<'db>),
@@ -130,6 +150,24 @@ pub enum TyLowerDiag<'db> {
         name: IdentId<'db>,
         mode: Option<TypeMode>,
     },
+    /// A binding of an associated item that `trait_` does not declare;
+    /// `declared_by` is a super trait that does.
+    UnknownAssocBinding {
+        span: DynLazySpan<'db>,
+        name: IdentId<'db>,
+        trait_: Trait<'db>,
+        declared_by: Option<Trait<'db>>,
+        /// The binding names a shape, written at a mode.
+        shape: bool,
+    },
+    /// A trait family formed from a trait whose const parameter's declared
+    /// type is not plain (or is invalid without a declaration diagnostic).
+    FamilyNonPlainConstParam {
+        span: DynLazySpan<'db>,
+        trait_: Trait<'db>,
+        param_idx: usize,
+        param: Option<IdentId<'db>>,
+    },
     /// A `mut?` function whose result has no `mut?` part, so no call uses it
     /// at `mut`.
     MaybeMutWithoutResult(DynLazySpan<'db>),
@@ -174,9 +212,29 @@ pub enum TyLowerDiag<'db> {
         collection: TyId<'db>,
         position: &'static str,
     },
+    /// A compile-time-only type (such as `Type`) used in a runtime position.
+    CompileTimeOnlyType {
+        shape: super::adt_def::RuntimeShape,
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
+    /// A target root provider type (`std::{native,wasm,gpu}::Host` or
+    /// `std::evm::effects::Evm`) used in a non-effect value, parameter, return,
+    /// or field position.
+    RootEffectTypeInValuePosition {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
+    /// Bare `u64` type written on `Target::Gpu` without the `std::root::U64`
+    /// root capability.
+    GpuU64RequiresCapability {
+        span: DynLazySpan<'db>,
+    },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
-        expected: Option<Kind>,
+        expected: Option<Kind<'db>>,
         given: TyId<'db>,
     },
     TooManyGenericArgs {
@@ -207,10 +265,15 @@ pub enum TyLowerDiag<'db> {
     InconsistentKindBound {
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
-        bound: Kind,
+        bound: Kind<'db>,
     },
 
     KindBoundNotAllowed(DynLazySpan<'db>),
+    KindParam {
+        span: DynLazySpan<'db>,
+        name: IdentId<'db>,
+        issue: KindParamIssue,
+    },
 
     GenericParamAlreadyDefinedInParent {
         span: LazyGenericParamSpan<'db>,
@@ -273,16 +336,24 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         message: Option<String>,
     },
-    ConstEvalPanicked {
+    ConstEvalAborted {
         span: DynLazySpan<'db>,
-        code: U256,
+        abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalCapabilityDenied {
+        span: DynLazySpan<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
         span: DynLazySpan<'db>,
         message: String,
+    },
+    ConstEvalUserFail {
+        span: DynLazySpan<'db>,
+        report: std::sync::Arc<crate::analysis::diagnostics::UserReport<'db>>,
     },
     ConstEvalInvalidBorrow(DynLazySpan<'db>),
     ConstEvalInvalidProviderUse(DynLazySpan<'db>),
@@ -302,6 +373,9 @@ pub enum TyLowerDiag<'db> {
     ConstEvalStepLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursionLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursiveConst(DynLazySpan<'db>),
+    /// Evaluation reached a body that fails its semantic analysis: the
+    /// analysis's own diagnostic.
+    ConstEvalBodyCheck(SemanticDiagnosticId<'db>),
     TypeLoweringCycle(DynLazySpan<'db>),
     TypeNormalizationLimit(DynLazySpan<'db>),
 
@@ -334,6 +408,7 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
         invalid: TyId<'db>,
+        reason: ZeroInvalidReason,
     },
 
     /// A collection entry type in contract state with no storage layout.
@@ -383,6 +458,16 @@ pub enum RevealedBy {
     Evaluation,
 }
 
+/// A kind name at its declaration or at a use in a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum KindParamIssue {
+    Unbound,
+    Unused,
+    Reserved,
+    Duplicate,
+    ConflictsWithParam,
+}
+
 /// Why the caller outside Fe cannot call an `#[unsafe(export)]` function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ExportIssue {
@@ -416,6 +501,8 @@ impl TyLowerDiag<'_> {
             Self::ModeOnProduct { .. } => 82,
             Self::ModeArgNotShape(_) => 83,
             Self::InferArgOutsideCall(_) => 94,
+            Self::KindArgOutsideType(_) => 100,
+            Self::NamedKindInType(_) => 103,
             Self::AssocBindingNotOnTrait(_) => 89,
             Self::ShapeWithoutMode(_) => 84,
             Self::ProductReceiver(_) => 74,
@@ -434,15 +521,20 @@ impl TyLowerDiag<'_> {
             Self::MaybeMutBound(_) => 71,
             Self::MaybeMutInShape(_) => 85,
             Self::DuplicateAssocBinding { .. } => 86,
+            Self::UnknownAssocBinding { .. } => 97,
+            Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
+            Self::CompileTimeOnlyType { .. } => 99,
+            Self::RootEffectTypeInValuePosition { .. } => 101,
+            Self::GpuU64RequiresCapability { .. } => 102,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,
             Self::UnboundTypeAliasParam { .. } => 3,
             Self::TypeAliasCycle { .. } => 4,
             Self::InconsistentKindBound { .. } => 5,
-            Self::KindBoundNotAllowed(_) => 6,
+            Self::KindBoundNotAllowed(_) | Self::KindParam { .. } => 6,
             Self::GenericParamAlreadyDefinedInParent { .. } => 7,
             Self::DuplicateArgName { .. } => 8,
             Self::InvalidConstParamTy { .. } => 9,
@@ -455,11 +547,13 @@ impl TyLowerDiag<'_> {
             Self::InvalidConstTyExpr(_) => 15,
             Self::ConstEvalUnsupported(_) => 23,
             Self::ConstEvalAssertionFailed { .. } => 36,
-            Self::ConstEvalPanicked { .. } => 72,
+            Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalCapabilityDenied { .. } => 100,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
+            Self::ConstEvalUserFail { .. } => 103,
             Self::ConstEvalInvalidBorrow(_) => 53,
             Self::ConstEvalInvalidProviderUse(_) => 54,
             Self::ConstEvalVariantMismatch(_) => 55,
@@ -471,6 +565,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalStepLimitExceeded(_) => 26,
             Self::ConstEvalRecursionLimitExceeded(_) => 27,
             Self::ConstEvalRecursiveConst(_) => 37,
+            Self::ConstEvalBodyCheck(_) => 96,
             Self::TypeLoweringCycle(_) => 38,
             Self::TypeNormalizationLimit(_) => 58,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
@@ -556,6 +651,8 @@ pub enum MutabilityFix {
     Effect,
     /// A calldata pointer: calldata is read-only input.
     Calldata,
+    /// A code pointer: code is read-only.
+    Code,
 }
 
 /// Where an access marker stands in place of the names it belongs on.
@@ -567,6 +664,272 @@ pub enum MarkerPosition {
     Initializer,
     /// A `for` loop's base.
     LoopBase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum MissingEffectSite {
+    Const,
+    ModGenerate,
+    AnonConst,
+    Drop,
+    Function,
+}
+
+/// Caller-instantiated effect key carried by call-site diagnostics, falling
+/// back to the callee's written syntax node when invalid or unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EffectDiagKey<'db> {
+    Type {
+        hir: HirTypeId<'db>,
+        carrier: TyId<'db>,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Trait {
+        hir: HirTypeId<'db>,
+        inst: TraitInstId<'db>,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Row {
+        hir: HirTypeId<'db>,
+        row: RowKey<'db>,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    },
+    Written(HirTypeId<'db>),
+}
+
+impl<'db> EffectDiagKey<'db> {
+    pub fn written(hir: HirTypeId<'db>) -> Self {
+        Self::Written(hir)
+    }
+
+    pub fn from_pattern(
+        db: &'db dyn HirAnalysisDb,
+        hir: HirTypeId<'db>,
+        pattern: &EffectPatternKey<'db>,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Self {
+        match pattern {
+            EffectPatternKey::Type(key) => {
+                if key.carrier.has_invalid(db) {
+                    Self::Written(hir)
+                } else {
+                    Self::Type {
+                        hir,
+                        carrier: key.carrier,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(
+                            db,
+                            &key.carrier,
+                            scope,
+                            assumptions,
+                        ),
+                        scope,
+                    }
+                }
+            }
+            EffectPatternKey::Trait(key) => {
+                let inst = key.to_trait_inst(db);
+                if trait_key_has_invalid(db, inst) {
+                    Self::Written(hir)
+                } else {
+                    Self::Trait {
+                        hir,
+                        inst,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &inst, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn from_row(
+        db: &'db dyn HirAnalysisDb,
+        hir: HirTypeId<'db>,
+        row: RowKey<'db>,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+    ) -> Self {
+        if row.inst.self_ty(db).has_invalid(db)
+            || trait_key_has_invalid(db, row.inst)
+            || row.name(db).is_none()
+        {
+            Self::Written(hir)
+        } else {
+            Self::Row {
+                hir,
+                row,
+                qualified,
+                qualify_assoc_tys,
+                scope,
+            }
+        }
+    }
+
+    pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        use super::ty_def::TyPrintOptions;
+        match self {
+            Self::Type {
+                carrier,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => carrier.pretty_print_with_opts(
+                db,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Trait {
+                inst,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => inst.pretty_print_with_opts(
+                db,
+                false,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Row {
+                row,
+                qualified,
+                qualify_assoc_tys,
+                scope,
+                ..
+            } => row.pretty_print_with(
+                db,
+                qualified,
+                TyPrintOptions {
+                    qualify_assoc_tys,
+                    scope: Some(scope),
+                },
+            ),
+            Self::Written(hir) => hir.pretty_print(db),
+        }
+    }
+
+    pub fn is_compile_time_only(self, db: &'db dyn HirAnalysisDb, func: Func<'db>) -> Option<bool> {
+        match self {
+            Self::Type { carrier, .. } => Some(carrier.is_core_compile_time_root(db)),
+            Self::Trait { inst, .. } => {
+                Some(is_compile_time_only_trait(db, func.scope(), inst.def(db)))
+            }
+            Self::Row { .. } => Some(false),
+            Self::Written(_) => None,
+        }
+    }
+
+    pub fn pattern_is_compile_time_only(
+        db: &'db dyn HirAnalysisDb,
+        func: Func<'db>,
+        pattern: &EffectPatternKey<'db>,
+    ) -> bool {
+        match pattern {
+            EffectPatternKey::Type(key) => key.carrier.is_core_compile_time_root(db),
+            EffectPatternKey::Trait(key) => is_compile_time_only_trait(db, func.scope(), key.def),
+        }
+    }
+
+    pub fn fold_and_normalize<F: TyFolder<'db>>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        folder: &mut F,
+        assumptions: PredicateListId<'db>,
+    ) -> Self {
+        match self {
+            Self::Type {
+                hir,
+                carrier,
+                scope,
+                ..
+            } => {
+                let carrier = carrier.fold_with(db, folder);
+                let carrier = normalize_effect_identity_ty(db, carrier, scope, assumptions, None);
+                if carrier.has_invalid(db) {
+                    Self::Written(hir)
+                } else {
+                    Self::Type {
+                        hir,
+                        carrier,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &carrier, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+            Self::Trait {
+                hir, inst, scope, ..
+            } => {
+                let inst = inst.fold_with(db, folder);
+                let inst = normalize_effect_identity_trait(db, inst, scope, assumptions, None);
+                if trait_key_has_invalid(db, inst) {
+                    Self::Written(hir)
+                } else {
+                    Self::Trait {
+                        hir,
+                        inst,
+                        qualify_assoc_tys: has_ambiguous_assoc_ty(db, &inst, scope, assumptions),
+                        scope,
+                    }
+                }
+            }
+            Self::Row {
+                hir, row, scope, ..
+            } => {
+                let inst = row.inst.fold_with(db, folder);
+                let inst = normalize_effect_identity_trait(db, inst, scope, assumptions, None);
+                if inst.self_ty(db).has_invalid(db)
+                    || trait_key_has_invalid(db, inst)
+                    || row.name(db).is_none()
+                {
+                    Self::Written(hir)
+                } else {
+                    let row = RowKey { inst, row: row.row };
+                    let qualified = row_needs_qualification(db, row, scope, assumptions);
+                    let qualify_assoc_tys =
+                        row_qualify_assoc_tys(db, row, qualified, scope, assumptions);
+                    Self::Row {
+                        hir,
+                        row,
+                        qualified,
+                        qualify_assoc_tys,
+                        scope,
+                    }
+                }
+            }
+            Self::Written(hir) => Self::Written(hir),
+        }
+    }
+}
+
+fn is_compile_time_only_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    def: Trait<'db>,
+) -> bool {
+    use crate::analysis::ty::corelib::resolve_core_trait;
+    let def = Some(def);
+    resolve_core_trait(db, scope, &["reflect", "Reflect"]) == def
+        || resolve_core_trait(db, scope, &["asset", "Assets"]) == def
+}
+
+/// Checks only the trait arguments and associated type bindings of a trait
+/// effect key: `args[0]` (`Self`) is intentionally populated with an invalid
+/// sentinel by `TraitKeySchema::into_trait_inst`.
+fn trait_key_has_invalid<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> bool {
+    inst.args(db)[1..].iter().any(|ty| ty.has_invalid(db))
+        || inst
+            .assoc_type_bindings(db)
+            .values()
+            .any(|ty| ty.has_invalid(db))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -656,6 +1019,13 @@ pub enum BodyDiag<'db> {
         idx: usize,
     },
 
+    AmbiguousEffectRow {
+        owner: EffectParamOwner<'db>,
+        key: HirTypeId<'db>,
+        idx: usize,
+        candidates: Vec<TraitInstId<'db>>,
+    },
+
     ContractRootEffectTraitNotImplemented {
         owner: EffectParamOwner<'db>,
         idx: usize,
@@ -663,7 +1033,11 @@ pub enum BodyDiag<'db> {
         trait_req: TraitInstId<'db>,
     },
 
-    ContractRootEffectTypeNotZeroSized {
+    RootUnavailable {
+        primary: DynLazySpan<'db>,
+        reason: &'static str,
+    },
+    ContractRootEffectTypeMismatch {
         owner: EffectParamOwner<'db>,
         key: HirTypeId<'db>,
         idx: usize,
@@ -680,14 +1054,14 @@ pub enum BodyDiag<'db> {
     },
 
     /// A call's missing effect, which the call needs at `mode`: `mut?` when
-    /// each body of a `mut?` caller needs it at its own mode. `in_drop`: the
-    /// caller is a `drop`, which declares no effects.
+    /// each body of a `mut?` caller needs it at its own mode.
     MissingEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         mode: ModeMarker,
-        in_drop: bool,
+        site: MissingEffectSite,
+        compile_time_only: bool,
     },
 
     /// A call needs an abstract row, which only the caller's own can supply.
@@ -695,19 +1069,22 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
         row: RowKey<'db>,
-        in_drop: bool,
+        qualified: bool,
+        qualify_assoc_tys: bool,
+        scope: ScopeId<'db>,
+        site: MissingEffectSite,
     },
 
     AmbiguousEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
     },
 
     EffectMutabilityMismatch {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         provided_span: Option<DynLazySpan<'db>>,
         /// The `mut?` choice that leaves the provider read-only, if one does.
         read_only: Option<ReadOnlyProvider<'db>>,
@@ -721,9 +1098,11 @@ pub enum BodyDiag<'db> {
     LateClosureEffect {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         is_mut: bool,
         closure: DynLazySpan<'db>,
+        /// Where the string literal the call waits on is written, if it does.
+        literal: Option<DynLazySpan<'db>>,
     },
 
     EffectTypeMismatch {
@@ -738,7 +1117,7 @@ pub enum BodyDiag<'db> {
     EffectProviderMismatch {
         primary: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTypeId<'db>,
+        key: Box<EffectDiagKey<'db>>,
         expected: TyId<'db>,
         given: TyId<'db>,
         provided_span: Option<DynLazySpan<'db>>,
@@ -773,6 +1152,17 @@ pub enum BodyDiag<'db> {
         first: DynLazySpan<'db>,
         key: PathId<'db>,
     },
+    /// A `with` expression tried to shadow or bind a root-only effect.
+    WithRootOnlyEffect {
+        primary: DynLazySpan<'db>,
+        key: Option<PathId<'db>>,
+        given: TyId<'db>,
+    },
+    /// Bare `u64` literal, cast, or operator used on `Target::Gpu` without the
+    /// `std::root::U64` root capability.
+    GpuU64RequiresCapability {
+        primary: DynLazySpan<'db>,
+    },
 
     ReturnedTypeMismatch {
         primary: DynLazySpan<'db>,
@@ -782,6 +1172,13 @@ pub enum BodyDiag<'db> {
     },
 
     TypeMustBeKnown(DynLazySpan<'db>),
+    /// An operation needs the type of a string literal that its context has not
+    /// decided: see `waits_on_open_string_literal`.
+    StringLiteralTypeNeeded {
+        primary: DynLazySpan<'db>,
+        /// Where the literal is written, if known.
+        literal: Option<DynLazySpan<'db>>,
+    },
     TypeSizeOverflow {
         primary: DynLazySpan<'db>,
         ty: TyId<'db>,
@@ -814,6 +1211,19 @@ pub enum BodyDiag<'db> {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
+    /// A constant or compile-time type expression in a callee's parameter type
+    /// fails to evaluate for the generic arguments of this call.
+    CallParamTypeConstFault {
+        call: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
+    /// A constant in a field's type fails to evaluate for the generic
+    /// arguments of this initializer, as `[u256; N - 1]` does at `N = 0`.
+    /// `fault` is the evaluation failure, reported at the constant.
+    FieldTypeConstFault {
+        field: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
     WhereConstPredicateFailed(DynLazySpan<'db>),
     WhereTypeBoundMissing(DynLazySpan<'db>),
     GenericConstPredicateUnsupported(DynLazySpan<'db>),
@@ -823,7 +1233,7 @@ pub enum BodyDiag<'db> {
     ConstRequirementNotSatisfied {
         primary: DynLazySpan<'db>,
         predicate: DynLazySpan<'db>,
-        reason: crate::analysis::ty::ty_check::RequirementFailure,
+        reason: crate::analysis::ty::ty_check::RequirementFailure<'db>,
         /// The failing type, when only inference gives it at `primary`, so
         /// that nothing written there shows it.
         inferred: Option<TyId<'db>>,
@@ -837,7 +1247,10 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         from: TyId<'db>,
         to: TyId<'db>,
-        hint: Option<String>,
+        /// Whether both sides are integers, so that `as` refused the cast
+        /// only for possibly losing information.
+        lossy: bool,
+        note: String,
     },
 
     AccessedFieldNotFound {
@@ -917,6 +1330,11 @@ pub enum BodyDiag<'db> {
         ty: TyId<'db>,
     },
 
+    MissingRecvView {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+    },
+
     /// A `ref` or `mut` binding of an owned value, which has no access to
     /// hold. `marker` is `true` for `mut`.
     MarkedBindingWithoutAccess {
@@ -971,6 +1389,8 @@ pub enum BodyDiag<'db> {
     /// `ref p`, `mut p`, or a tuple or sum yield shape used as a value.
     AccessNotValue {
         primary: DynLazySpan<'db>,
+        /// Where the string literal the call waits on is written, if it does.
+        literal: Option<DynLazySpan<'db>>,
     },
 
     /// An `if` or `match` outside a projection's yield whose branches end in
@@ -1152,10 +1572,23 @@ pub enum BodyDiag<'db> {
         field: IdentId<'db>,
         space: AddressSpace,
     },
+    /// A contract `init` parameter type has no supported Solidity ABI representation.
+    UnsupportedContractInitParamAbiType {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        reason: String,
+    },
     ImmutableContractFieldMutBinding {
         primary: DynLazySpan<'db>,
         field: IdentId<'db>,
         field_span: DynLazySpan<'db>,
+    },
+    /// A recv arm or `init` lists `mut` a contract effect the contract
+    /// declares without `mut`.
+    ImmutableContractEffectMutBinding {
+        primary: DynLazySpan<'db>,
+        effect: IdentId<'db>,
+        effect_span: DynLazySpan<'db>,
     },
 
     LoopControlOutsideOfLoop {
@@ -1379,10 +1812,16 @@ pub enum BodyDiag<'db> {
     },
 
     // Const fn / const-check diagnostics -----------------------------------
+    ConstItemMutableEffect(DynLazySpan<'db>),
     ConstFnEffectsNotAllowed(DynLazySpan<'db>),
     ConstFnNonConstCall {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
+    },
+    ConstFnCapabilityDenied {
+        primary: DynLazySpan<'db>,
+        callee: CallableDef<'db>,
+        required: super::const_check::EvalProfile,
     },
     ConstFnEffectfulCall {
         primary: DynLazySpan<'db>,
@@ -1452,6 +1891,15 @@ pub enum BodyDiag<'db> {
 }
 
 impl<'db> BodyDiag<'db> {
+    /// How serious this is. Every body diagnostic is an error except the ones
+    /// listed here; the voucher and every other consumer take it from here.
+    pub(crate) fn severity(&self) -> Severity {
+        match self {
+            Self::MutAccessCopied { .. } => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+
     pub(super) fn unit_variant_expected(
         db: &'db dyn HirAnalysisDb,
         primary: DynLazySpan<'db>,
@@ -1553,8 +2001,10 @@ impl<'db> BodyDiag<'db> {
             Self::MissingRecordFields { .. } => 11,
             Self::UndefinedVariable(..) => 12,
             Self::InvalidEffectKey { .. } => 51,
+            Self::AmbiguousEffectRow { .. } => 165,
             Self::ContractRootEffectTraitNotImplemented { .. } => 53,
-            Self::ContractRootEffectTypeNotZeroSized { .. } => 54,
+            Self::RootUnavailable { .. } => 170,
+            Self::ContractRootEffectTypeMismatch { .. } => 54,
             Self::EntryEffectNotProvided { .. } => 153,
             Self::MissingEffect { .. } => 36,
             Self::EffectMutabilityMismatch { .. } => 37,
@@ -1564,9 +2014,12 @@ impl<'db> BodyDiag<'db> {
             Self::WithEffectTraitUnsatisfied { .. } => 75,
             Self::WithEffectTypeUnsatisfied { .. } => 76,
             Self::DuplicateWithKey { .. } => 159,
+            Self::WithRootOnlyEffect { .. } => 168,
+            Self::GpuU64RequiresCapability { .. } => 169,
             Self::AmbiguousEffect { .. } => 40,
             Self::ReturnedTypeMismatch { .. } => 13,
             Self::TypeMustBeKnown(..) => 14,
+            Self::StringLiteralTypeNeeded { .. } => 14,
             Self::TypeSizeOverflow { .. } => 88,
             Self::NoStorageLayout { .. } => 128,
             Self::InvalidCast { .. } => 55,
@@ -1574,7 +2027,8 @@ impl<'db> BodyDiag<'db> {
             Self::RuntimeParameterInConst { .. } => 158,
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
-            Self::CallReturnTypeConstFault { .. } => 96,
+            Self::CallReturnTypeConstFault { .. } | Self::CallParamTypeConstFault { .. } => 96,
+            Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
             Self::RecursiveConstRequirement(..) => 94,
@@ -1610,6 +2064,7 @@ impl<'db> BodyDiag<'db> {
             Self::UnsafeSplitOperand { .. } => 118,
             Self::RefBindingRequired { .. } => 119,
             Self::MutBindingRequired { .. } => 129,
+            Self::MissingRecvView { .. } => 164,
             Self::MarkedBindingWithoutAccess { .. } => 120,
             Self::MutAccessCopied { .. } => 121,
             Self::VarOfAccess { .. } => 122,
@@ -1641,6 +2096,7 @@ impl<'db> BodyDiag<'db> {
             Self::ImmutableAssignment { .. } => 18,
             Self::ImmutableContractFieldNotInitialized { .. } => 86,
             Self::UnsupportedContractFieldAddressSpace { .. } => 84,
+            Self::UnsupportedContractInitParamAbiType { .. } => 171,
             Self::ImmutableContractFieldMutBinding { .. } => 85,
             Self::LoopControlOutsideOfLoop { .. } => 19,
             Self::TraitNotImplemented { .. } => 20,
@@ -1658,6 +2114,7 @@ impl<'db> BodyDiag<'db> {
             Self::TypeAnnotationNeeded { .. } => 31,
             Self::VariadicArgLabel(_) => 160,
             Self::InvalidVariadicArg { .. } => 161,
+            Self::ImmutableContractEffectMutBinding { .. } => 162,
             Self::UnusedMustUse { .. } => 82,
             Self::DuplicatedBinding { .. } => 32,
             Self::NotAMethod { .. } => 33,
@@ -1678,8 +2135,10 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackOnlyInBareBlock { .. } => 78,
             Self::RecvDuplicateFallback { .. } => 79,
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
+            Self::ConstItemMutableEffect(_) => 166,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
+            Self::ConstFnCapabilityDenied { .. } => 167,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,
@@ -1687,10 +2146,16 @@ impl<'db> BodyDiag<'db> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TraitImplConflictPrimary<'db> {
+    ImplTrait(ImplTrait<'db>),
+    VirtualContract(crate::hir_def::Contract<'db>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TraitLowerDiag<'db> {
     ConflictTraitImpl {
-        primary: ImplTrait<'db>,
+        primary: TraitImplConflictPrimary<'db>,
         conflict_with: ImplTrait<'db>,
     },
     ExternalTraitForExternalType(ImplTrait<'db>),
@@ -1709,6 +2174,13 @@ pub enum TraitLowerDiag<'db> {
         span: DynLazySpan<'db>,
         name: IdentId<'db>,
     },
+    /// A member name declared more than once within the same `trait` or
+    /// `impl Trait` block.
+    DuplicateMember {
+        primary: DynLazySpan<'db>,
+        conflict_with: DynLazySpan<'db>,
+        name: IdentId<'db>,
+    },
 }
 
 impl TraitLowerDiag<'_> {
@@ -1721,6 +2193,7 @@ impl TraitLowerDiag<'_> {
             Self::UnsafeLocalBoundBlanketImpl(_) => 4,
             Self::AccessItemDefault { .. } => 5,
             Self::ImplHeaderAssocTypeBinding { .. } => 6,
+            Self::DuplicateMember { .. } => 7,
         }
     }
 }
@@ -1740,7 +2213,7 @@ pub enum TraitConstraintDiag<'db> {
 
     TraitArgKindMismatch {
         span: LazyTraitRefSpan<'db>,
-        expected: Kind,
+        expected: Kind<'db>,
         actual: TyId<'db>,
     },
 
@@ -1756,6 +2229,9 @@ pub enum TraitConstraintDiag<'db> {
     ConcreteTypeBound(DynLazySpan<'db>, TyId<'db>),
 
     ConstTyBound(DynLazySpan<'db>, TyId<'db>),
+
+    /// An associated type is bound to a type that contains it.
+    SelfDefinedAssocTy(DynLazySpan<'db>, TyId<'db>),
 }
 
 impl TraitConstraintDiag<'_> {
@@ -1768,6 +2244,7 @@ impl TraitConstraintDiag<'_> {
             Self::InfiniteBoundRecursion(..) => 4,
             Self::ConcreteTypeBound(..) => 5,
             Self::ConstTyBound(..) => 6,
+            Self::SelfDefinedAssocTy(..) => 7,
         }
     }
 }
@@ -1799,6 +2276,8 @@ pub enum ImplDiag<'db> {
         trait_m: CallableDef<'db>,
         impl_m: CallableDef<'db>,
         param_idx: usize,
+        expected_const_ty: Option<TyId<'db>>,
+        given_const_ty: Option<TyId<'db>>,
     },
 
     MethodArgNumMismatch {
@@ -1887,6 +2366,8 @@ pub enum ImplDiag<'db> {
         primary: DynLazySpan<'db>,
         ty: String,
         is_nominal: bool,
+        /// The type is a trait family or a goal, written in full in `ty`.
+        is_goal: bool,
     },
 
     TypeNotDefinedInTrait {

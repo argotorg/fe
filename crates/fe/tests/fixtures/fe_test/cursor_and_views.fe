@@ -1,0 +1,97 @@
+use core::abi::{Bytes, BytesView, Cursor}
+use core::bytes::WordPrefix
+use core::ptr::{MemBuffer, ScratchBuffer}
+use std::abi::{CalldataBytesView, Sol, sol}
+use std::evm::{Call, CallData, Evm}
+use std::evm::packed::encode_packed
+
+msg CursorMsg {
+    #[selector = sol("inspect(bytes,bytes)")]
+    Inspect { a: Bytes, b: Bytes } -> (u32, i32, u256, bool, bool),
+}
+
+pub contract CursorChecker {
+    recv CursorMsg {
+        Inspect { ref a, ref b } -> (u32, i32, u256, bool, bool) {
+            var cur = a.cursor()
+            let first_peek = cur.peek()
+            let u = cur.read_be<u32>()
+            assert!((first_peek >> 224) == u as u256)
+            let s = cur.read_be<i32>()
+            let pref = cur.take<4>()
+            var scratch = ScratchBuffer<32>::zeroed()
+            unsafe { cur.copy_next_unchecked(dest: scratch.ptr(), len: 4) }
+            assert!(scratch.read_word(0) == 0x5566778800000000000000000000000000000000000000000000000000000000)
+
+            var cur2 = a.cursor()
+            cur2.skip(8)
+            assert!(cur2.take<4>() == pref)
+            var scratch2 = ScratchBuffer<32>::zeroed()
+            unsafe { cur2.copy_next(dest: scratch2.ptr(), len: 4) }
+            assert!(scratch2.read_word(0) == scratch.read_word(0))
+
+            let ok_pad_a = a.padding_is_zero()
+            let ok_pad_b = b.padding_is_zero()
+            let ok_end = a.end() == a.start() + a.len() as u256
+                && a.padded_end() == a.start() + 32
+                && b.padded_end() == CallData::new().len()
+            assert!(ok_end)
+            assert!(a.view().start() == a.start())
+            (u, s, pref.to_uint(), ok_pad_a, ok_pad_b)
+        }
+    }
+}
+
+#[test]
+fn cursor_and_bytes_ref_padding() uses (evm: mut Evm) {
+    let checker = evm.create2<CursorChecker>(value: Wei::zero(), args: (), salt: 0)
+    let payload_a = encode_packed((
+        0x12345678 as u32,
+        -2 as i32,
+        0xdeadbeef as u32,
+        0x55667788 as u32,
+    )).as_bytes()
+    let payload_b = Bytes::from_word_prefix(word: 0xaabbcc0000000000000000000000000000000000000000000000000000000000, len: 3)
+
+    let (u, s, p, pad_a, pad_b): (u32, i32, u256, bool, bool) = evm.call(
+        addr: checker,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: CursorMsg::Inspect { a: payload_a, b: payload_b },
+    )
+    assert!(u == 0x12345678)
+    assert!(s == -2)
+    assert!(p == 0xdeadbeef)
+    assert!(pad_a)
+    assert!(pad_b)
+}
+
+#[test]
+fn cursor_skip_peek_and_dirty_padding() uses (evm: mut Evm) {
+    let checker = evm.create2<CursorChecker>(value: Wei::zero(), args: (), salt: 1)
+    // Hand-craft calldata for inspect(bytes,bytes) where `a` has a nonzero byte in its padding.
+    let sel: u32 = sol("inspect(bytes,bytes)")
+    let raw = encode_packed((
+        sel,
+        0x40 as u256,   // offset of a
+        0x80 as u256,   // offset of b
+        16 as u256,     // a.len = 16
+        0x12345678fffffffedeadbeef5566778800000000000000000000000000000001 as u256, // dirty last padding byte!
+        3 as u256,      // b.len = 3
+        0xaabbcc0000000000000000000000000000000000000000000000000000000000 as u256,
+    ))
+    var ret = MemBuffer::with_capacity(160)
+    let outcome = evm.raw_call(
+        addr: checker,
+        gas: 1000000,
+        value: Wei::zero(),
+        args: raw.span(),
+        ret: mut ret,
+    )
+    assert!(outcome.success())
+    // Return is (u32, i32, u256, bool, bool): 5 words. Word 3 is pad_a (false), word 4 is pad_b (true).
+    assert!(ret.len() == 160)
+    assert!(ret.read_word(0) == 0x12345678)
+    assert!(ret.read_word(96) == 0)
+    assert!(ret.read_word(128) == 1)
+}

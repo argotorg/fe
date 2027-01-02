@@ -1,0 +1,154 @@
+struct Box<A> {
+    a: A,
+}
+
+trait First
+where
+    Self: * -> *,
+{
+    fn size() -> u32
+}
+
+trait Second
+where
+    Self: * -> *,
+{
+    fn size() -> u32
+}
+
+impl First for Box {
+    fn size() -> u32 {
+        1
+    }
+}
+
+impl Second for Box {
+    fn size() -> u32 {
+        2
+    }
+}
+
+mod hidden_a {
+    use super::Box
+
+    pub trait SecretA
+    where
+        Self: * -> *,
+    {
+        fn secret() -> u32
+    }
+
+    impl SecretA for Box {
+        fn secret() -> u32 {
+            98
+        }
+    }
+}
+
+mod hidden_b {
+    use super::Box
+
+    pub trait SecretB
+    where
+        Self: * -> *,
+    {
+        fn secret() -> u32
+    }
+
+    impl SecretB for Box {
+        fn secret() -> u32 {
+            99
+        }
+    }
+}
+
+const fn pick_ty(_ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Box
+    } else {
+        pick_ty(n - 1)
+    }
+}
+
+const fn pos_pick(_ n: usize) -> Type<* -> *> {
+    assert!(n > 0)
+    Box
+}
+
+const fn fail_direct_ty() -> Type {
+    assert!(false)
+    u256
+}
+
+const fn fail_alias_ty() -> Type {
+    assert!(false)
+    u256
+}
+
+type Pick<const N: usize> = pick_ty(N)
+type PosPick<const N: usize> = pos_pick(N)
+type Bad = fail_alias_ty()
+type BadWrap<T> = MissingType<T>
+
+// 1. Ambiguous trait method must not be silently disambiguated.
+fn ambiguity_alias() -> u32 {
+    Pick<1>::size()
+}
+
+fn ambiguity_direct() -> u32 {
+    pick_ty(1)::size()
+}
+
+// 2. Missing method must be reported.
+fn missing_alias() -> u32 {
+    Pick<1>::absent()
+}
+
+fn missing_direct() -> u32 {
+    pick_ty(1)::absent()
+}
+
+// 3. Hidden trait must not leak into scope through receiver normalization.
+fn hidden_trait() -> u32 {
+    Pick<1>::secret()
+}
+
+// 4. Failing TypeEval must propagate CTFE failure without spurious 2-0010.
+fn failing_direct() -> u32 {
+    fail_direct_ty()::size()
+}
+
+fn failing_generic_alias() -> u32 {
+    PosPick<0>::size()
+}
+
+fn failing_non_generic_alias() -> u32 {
+    Bad::size()
+}
+
+// 5. Blocked neutral TypeEval without a where bound must fail cleanly.
+fn unbound_neutral<const N: usize>() -> u32 {
+    Pick<N>::size()
+}
+
+// 6. Non-CTFE errors in computed type roots and invalid generic aliases must be reported.
+fn unknown_arg_in_computed_root() -> u32 {
+    pick_ty(1)<UnknownType>::size()
+}
+
+fn bad_generic_alias_receiver() -> u32 {
+    BadWrap<u32>::size()
+}
+
+fn failing_alias_in_value_position() {
+    let _x = PosPick<0>
+}
+
+// 7. Failing TypeEval iterable in for-loop must not emit spurious Collection error.
+fn make_pos_box<const N: usize>() -> pos_pick(N)<u32> {
+    loop {}
+}
+
+fn for_loop_failing_type_eval() {
+    for _ in make_pos_box<0>() {}
+}

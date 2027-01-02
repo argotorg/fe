@@ -16,10 +16,9 @@ use hir::analysis::{
     },
     ty::{
         ProviderKind,
-        corelib::{ContractMetadataKind, runtime_builtin_func_kind},
-        provider::registered_root_providers,
+        corelib::{ContractMetadataKind, lib_trait_matches, runtime_builtin_func_kind},
         trait_resolution::PredicateListId,
-        ty_check::{BodyOwner, EffectParamSite, LocalBinding, ParamSite},
+        ty_check::{BodyOwner, LocalBinding, ParamSite},
         ty_def::{CapabilityKind, TyData, TyId},
     },
 };
@@ -37,8 +36,8 @@ use crate::{
         field_path_lane, place_reference_class, project_field_class, project_index_class, ref_lane,
     },
     runtime::{
-        BorrowAccess, Layout, LayoutId, RefKind, RefView, RuntimeBoundarySpec, RuntimeCarrier,
-        RuntimeClass, RuntimeCodeRegion, RuntimeCodeRegionKey, RuntimeParamPlan, SaturatingBinOp,
+        BorrowAccess, Layout, LayoutId, OverflowBinOp, RefKind, RefView, RuntimeBoundarySpec,
+        RuntimeCarrier, RuntimeClass, RuntimeCodeRegion, RuntimeCodeRegionKey, RuntimeParamPlan,
         ScalarClass, ScalarRepr, ScalarRole, StorageLaneView,
     },
 };
@@ -72,8 +71,8 @@ use super::{
     type_info::{
         RuntimeTypeEnv, deref_transport_class_in_env, provider_class_for_target_in_env,
         runtime_array_len, runtime_interface_ty_in_env, runtime_repr_ty_in_env,
-        runtime_zero_sized_transport_ty, runtime_zero_sized_ty, scalar_class_for_ty_in_env,
-        stored_class_for_ty_in_env, top_level_class_for_ty_in_env,
+        runtime_uninhabited_ty, runtime_zero_sized_transport_ty, runtime_zero_sized_ty,
+        scalar_class_for_ty_in_env, stored_class_for_ty_in_env, top_level_class_for_ty_in_env,
     },
 };
 
@@ -742,14 +741,15 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
                 ),
             },
             NExpr::MakeView { place, .. } => self.normalized_view_class(carriers, place)?,
-            NExpr::Borrow { place, .. } => self
-                .normalized_place_address_class(carriers, place)
-                .or_else(|| match expr_facts {
-                    Some(ExprStaticFacts::Borrow { provider_fallback }) => {
-                        provider_fallback.clone()
-                    }
-                    _ => None,
-                })?,
+            NExpr::Borrow { place, .. } => {
+                self.normalized_borrow_class(carriers, place)
+                    .or_else(|| match expr_facts {
+                        Some(ExprStaticFacts::Borrow { provider_fallback }) => {
+                            provider_fallback.clone()
+                        }
+                        _ => None,
+                    })?
+            }
             NExpr::Call {
                 args, effect_args, ..
             } => {
@@ -781,6 +781,7 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
                     false,
                 ));
             }
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => return None,
         })
     }
 }
@@ -872,6 +873,18 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
             }
         }
         current
+    }
+
+    fn normalized_borrow_class(
+        self,
+        carriers: &[RuntimeCarrier<'db>],
+        place: &NPlace<'db>,
+    ) -> Option<RuntimeClass<'db>> {
+        // An erased borrow needs no address, even when the place has a lane layout.
+        if runtime_zero_sized_transport_ty(self.db, place.ty, self.scope(), self.assumptions()) {
+            return None;
+        }
+        self.normalized_place_address_class(carriers, place)
     }
 
     fn normalized_view_class(
@@ -1586,6 +1599,7 @@ impl<'db> ExprStaticFactsBuilder<'_, 'db> {
                     }),
                 })
             }
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => return None,
         })
     }
 }
@@ -1747,6 +1761,9 @@ pub(crate) fn runtime_zero_sized_effect_value_is_inert<'db>(
     scope: Option<hir::hir_def::scope_graph::ScopeId<'db>>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
+    if runtime_uninhabited_ty(db, ty, scope, assumptions) {
+        return true;
+    }
     let ty = runtime_repr_ty_in_env(db, RuntimeTypeEnv::new(scope, assumptions), ty);
     if let Some((_, inner)) = ty.as_borrow(db) {
         return runtime_zero_sized_effect_value_is_inert(db, inner, scope, assumptions);
@@ -1975,45 +1992,15 @@ fn runtime_class_for_explicit_root_provider_param<'db>(
     let (func, idx) = root_provider_func_param(binding)?;
     let param = func.params(db).nth(idx)?;
     let original_param_ty = *param.ty_binder(db).skip_binder();
-    let has_contract_host_bound =
-        explicit_root_provider_param_has_contract_host_bound(db, func, original_param_ty);
-    if !param.is_self_param(db) && !has_contract_host_bound {
+    if !explicit_root_provider_param_has_contract_host_bound(db, func, original_param_ty) {
         return None;
     }
-    if has_contract_host_bound {
-        return Some(provider_class_for_target_in_env(
-            db,
-            env,
-            Some(root_provider_param_target_ty(db, binding_ty)),
-            AddressSpace::Memory,
-        ));
-    }
-    runtime_class_for_root_provider_param(db, env, binding, binding_ty)
-}
-
-fn runtime_class_for_root_provider_param<'db>(
-    db: &'db dyn MirDb,
-    env: RuntimeTypeEnv<'db>,
-    binding: LocalBinding<'db>,
-    binding_ty: TyId<'db>,
-) -> Option<RuntimeClass<'db>> {
-    let (func, _) = root_provider_func_param(binding)?;
-    let canonical = |ty| runtime_repr_ty_in_env(db, env, ty);
-    let binding_ty = canonical(binding_ty);
-    let binding_ty = binding_ty
-        .as_capability(db)
-        .map_or(binding_ty, |(_, inner)| canonical(inner));
-    registered_root_providers(db, EffectParamSite::Func(func, None))
-        .iter()
-        .find(|provider| canonical(provider.provider_ty) == binding_ty)
-        .map(|provider| {
-            provider_class_for_target_in_env(
-                db,
-                env,
-                Some(provider.provider_ty),
-                AddressSpace::Memory,
-            )
-        })
+    Some(provider_class_for_target_in_env(
+        db,
+        env,
+        Some(root_provider_param_target_ty(db, binding_ty)),
+        AddressSpace::Memory,
+    ))
 }
 
 fn root_provider_func_param<'db>(
@@ -2035,24 +2022,15 @@ fn explicit_root_provider_param_has_contract_host_bound<'db>(
     func: hir::hir_def::Func<'db>,
     param_ty: TyId<'db>,
 ) -> bool {
-    let param_ty = if let Some((_, inner)) = param_ty.as_capability(db) {
-        inner
-    } else if let Some((_, inner)) = param_ty.as_borrow(db) {
-        inner
-    } else {
-        param_ty
-    };
+    let param_ty = root_provider_param_target_ty(db, param_ty);
     matches!(param_ty.data(db), TyData::TyParam(_))
         && constraints_for(db, ItemKind::Func(func))
+            .extend_all_bounds(db)
             .list(db)
             .iter()
             .any(|inst| {
                 inst.args(db).first().is_some_and(|arg| *arg == param_ty)
-                    && inst
-                        .def(db)
-                        .scope()
-                        .pretty_path(db)
-                        .is_some_and(|path| path.ends_with("contracts::ContractHost"))
+                    && lib_trait_matches(db, inst.def(db), "core::contracts::ContractHost")
             })
 }
 
@@ -2181,6 +2159,9 @@ pub(crate) fn desired_runtime_param_plan<'db>(
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let scope = env.scope;
     let assumptions = env.assumptions;
+    if runtime_uninhabited_ty(db, binding_ty, scope, assumptions) {
+        return RuntimeParamPlan::Erased;
+    }
     if let Some(class) =
         runtime_class_for_explicit_root_provider_param(db, env, binding, binding_ty)
     {
@@ -2301,7 +2282,8 @@ fn desired_read_only_view_param_plan<'db>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GenericNumericIntrinsicKind {
     Bitcast,
-    Saturating(SaturatingBinOp),
+    Saturating(OverflowBinOp),
+    Overflowing(OverflowBinOp),
     CheckedBinary(ArithBinOp),
     CheckedNeg,
 }
@@ -2545,7 +2527,7 @@ fn normalized_value_runtime_class<'db>(
         )),
         NExpr::Load { place, .. } => env.normalized_load_class(carriers, place),
         NExpr::MakeView { place, .. } => env.normalized_view_class(carriers, place),
-        NExpr::Borrow { place, .. } => env.normalized_place_address_class(carriers, place),
+        NExpr::Borrow { place, .. } => env.normalized_borrow_class(carriers, place),
         NExpr::CodeRegionRef { .. }
         | NExpr::Const(_)
         | NExpr::Unary { .. }
@@ -2559,7 +2541,9 @@ fn normalized_value_runtime_class<'db>(
         | NExpr::IsEnumVariant { .. }
         | NExpr::Call { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => fallback(),
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => fallback(),
     }
 }
 
@@ -2651,9 +2635,12 @@ fn is_runtime_intrinsic_name(name: &str) -> bool {
 pub(super) fn generic_numeric_intrinsic_kind(name: &str) -> Option<GenericNumericIntrinsicKind> {
     Some(match name {
         "__bitcast" => GenericNumericIntrinsicKind::Bitcast,
-        "__saturating_add" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Add),
-        "__saturating_sub" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Sub),
-        "__saturating_mul" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Mul),
+        "__saturating_add" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Add),
+        "__saturating_sub" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Sub),
+        "__saturating_mul" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Mul),
+        "__overflowing_add" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Add),
+        "__overflowing_sub" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Sub),
+        "__overflowing_mul" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Mul),
         "__checked_add" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Add),
         "__checked_sub" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Sub),
         "__checked_mul" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Mul),
@@ -2752,6 +2739,9 @@ pub(crate) fn default_return_class<'db>(
     let typed_body = semantic.key(db).typed_body(db);
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let result_ty = semantic_return_ty(db, semantic);
+    if runtime_uninhabited_ty(db, result_ty, env.scope, env.assumptions) {
+        return None;
+    }
     let return_borrow_provider = result_ty
         .as_borrow(db)
         .and(typed_body.return_borrow_provider());
@@ -2774,6 +2764,9 @@ pub(crate) fn desired_runtime_return_plan<'db>(
     let typed_body = semantic.key(db).typed_body(db);
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let ty = semantic_return_ty(db, semantic);
+    if runtime_uninhabited_ty(db, ty, env.scope, env.assumptions) {
+        return RuntimeVisibleReturnPlan::Erased;
+    }
     let return_borrow_provider = ty.as_borrow(db).and(typed_body.return_borrow_provider());
     let default_space = return_borrow_provider.unwrap_or(AddressSpace::Memory);
     if return_borrow_provider.is_some() {
@@ -3524,7 +3517,7 @@ fn takes_empty(_ host: Empty, value: u256) -> u256 {
                 r#"
 struct Slot<T> {}
 
-fn main() -> u256
+fn helper() -> u256
 uses (slot: Slot<u256>)
 {
     1
@@ -3538,13 +3531,22 @@ uses (slot: Slot<u256>)
             .get(&db, &file_url)
             .expect("file should be loaded");
         let top_mod = db.top_mod(file);
-        let semantic = semantic_instance_for_named_func(&db, top_mod, "main");
+        // A caller supplies the generic zero-sized effect. Only the
+        // registered target provider may be supplied by an entry root.
+        let func = func_by_name(&db, top_mod, "helper");
+        let semantic = SemanticInstance::new(
+            &db,
+            hir::analysis::semantic::identity_semantic_instance_key(
+                &db,
+                BodyOwner::Func(func, None),
+            ),
+        );
         let binding = owner_effect_bindings(&db, semantic.key(&db).owner(&db))
             .into_iter()
             .next()
-            .expect("main should have one uses binding");
+            .expect("helper should have one uses binding");
         let provider = resolved_provider_binding_for_instance_effect(&db, semantic, binding)
-            .expect("main uses binding should resolve to a provider");
+            .expect("helper uses binding should resolve to a provider");
         let env = RuntimeTypeEnv::for_semantic(&db, semantic);
 
         assert!(
@@ -4066,5 +4068,156 @@ fn caller() -> u256 {
             ),
             "mut-returning method signatures must keep provider/storage transport, not degrade to object refs:\n{signature:#?}"
         );
+    }
+
+    #[test]
+    fn explicit_root_provider_param_checks_resolved_core_contract_host_identity() {
+        let mut db = DriverDataBase::default();
+        let file_url = Url::parse(
+            "file:///explicit_root_provider_param_checks_resolved_core_contract_host_identity.fe",
+        )
+        .unwrap();
+        db.workspace().touch(
+            &mut db,
+            file_url.clone(),
+            Some(
+                r#"
+use core::contracts::ContractHost
+use std::evm::Evm
+
+mod contracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+    pub trait Marker {}
+    impl Marker for u32 {}
+}
+
+mod mycontracts {
+    pub trait ContractHost {}
+    impl ContractHost for u32 {}
+}
+
+mod shadow_core {
+    mod core {
+        pub mod contracts {
+            pub trait ContractHost {}
+            impl ContractHost for u32 {}
+        }
+    }
+
+    pub fn echo_shadow_core<T: core::contracts::ContractHost>(_ value: own T) -> T {
+        value
+    }
+}
+
+mod host_alias {
+    pub use core::contracts::ContractHost as AliasedHost
+}
+
+trait SubHost: ContractHost {}
+impl SubHost for Evm {}
+
+fn echo_local<T: contracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_suffix<T: mycontracts::ContractHost>(_ value: own T) -> T {
+    value
+}
+
+fn echo_marker<T: contracts::Marker>(_ value: own T) -> T {
+    value
+}
+
+fn host_direct<H>(_ host: mut H) -> u256
+    where H: ContractHost
+{
+    host.input().len()
+}
+
+fn host_aliased<H>(_ host: mut H) -> u256
+    where H: host_alias::AliasedHost
+{
+    host.input().len()
+}
+
+fn host_subtrait<H>(_ host: mut H) -> u256
+    where H: SubHost
+{
+    host.input().len()
+}
+
+fn entry(_ evm: mut Evm) -> u256 {
+    let value: u32 = 17
+    let a = echo_local(value)
+    let b = echo_suffix(value)
+    let c = echo_marker(value)
+    let d = shadow_core::echo_shadow_core(value)
+    (a + b + c + d) as u256
+        + host_direct(mut evm)
+        + host_aliased(mut evm)
+        + host_subtrait(mut evm)
+}
+"#
+                .to_string(),
+            ),
+        );
+        let file = db
+            .workspace()
+            .get(&db, &file_url)
+            .expect("file should be loaded");
+        let top_mod = db.top_mod(file);
+        let instance = runtime_instance_for_semantic(
+            &db,
+            semantic_instance_for_named_func(&db, top_mod, "entry"),
+        );
+
+        let first_param_class = |callee_name: &str| {
+            instance
+                .calls(&db)
+                .iter()
+                .find_map(|call| {
+                    let semantic = call.callee.key(&db).semantic(&db)?;
+                    match semantic.key(&db).owner(&db) {
+                        BodyOwner::Func(func, _)
+                            if func
+                                .name(&db)
+                                .to_opt()
+                                .is_some_and(|name| name.data(&db) == callee_name) =>
+                        {
+                            Some(call.callee.key(&db).params(&db).first().cloned())
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing lowered call to `{callee_name}`"))
+        };
+
+        for name in [
+            "echo_local",
+            "echo_suffix",
+            "echo_marker",
+            "echo_shadow_core",
+        ] {
+            let class = first_param_class(name);
+            assert!(
+                matches!(class, Some(RuntimeClass::Scalar(_))),
+                "unrelated trait bound on `{name}` must keep scalar param class, got {class:#?}"
+            );
+        }
+
+        for name in ["host_direct", "host_aliased", "host_subtrait"] {
+            let class = first_param_class(name);
+            assert!(
+                matches!(
+                    class,
+                    Some(RuntimeClass::Ref {
+                        kind: RefKind::Provider { .. },
+                        ..
+                    })
+                ),
+                "real core::contracts::ContractHost bound on `{name}` must keep provider param class, got {class:#?}"
+            );
+        }
     }
 }

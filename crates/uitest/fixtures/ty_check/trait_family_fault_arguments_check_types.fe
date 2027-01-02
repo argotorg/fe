@@ -1,0 +1,24 @@
+// A type written in an argument of a family is checked beside a fault of the
+// family, as it is in the same bound: a binding of an item the trait does not
+// declare, a binding written twice and a shape argument with a `mut?` part
+// still report a name that is not found. An argument that a rule about its
+// mode is reported in place of is not checked: its value is not looked at.
+trait HasItem {
+    type Item
+}
+trait TakeShape<shape A> {}
+trait HasShape {
+    shape Step
+}
+struct Fam<P: * -> Constraint> {}
+type Unknown = Fam<trait HasItem<NoSuch = UnknownType>>
+type Repeated = Fam<trait HasItem<Item = u8, Item = UnknownType>>
+type MaybeMutArgument = Fam<trait TakeShape<(mut? UnknownType,)>>
+type ModeOnItem = Fam<trait HasItem<Item<ref> = UnknownType>>
+type ShapeWithoutMode = Fam<trait HasShape<Step = (UnknownType,)>>
+type MaybeMutBinding = Fam<trait HasShape<Step<ref> = (mut? UnknownType,)>>
+// An unknown item written at a mode is reported by the fault alone, with a name
+// that is not found in its value, as the same bound reports a mode on an item
+// that is no shape.
+type UnknownAtMode = Fam<trait HasItem<NoSuch<ref> = ref u8>>
+type UnknownAtModeName = Fam<trait HasItem<NoSuch<ref> = UnknownType>>

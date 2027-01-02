@@ -1,0 +1,17 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/compile_time_type_rejection.fe
+---
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:19:8
+   │
+19 │     t: Type,
+   │        ^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ compile_time_type_rejection.fe:21:15
+   │
+21 │     init(_ p: Type) {}
+   │               ^^^^ a compile-time-only type cannot be a contract `init` parameter

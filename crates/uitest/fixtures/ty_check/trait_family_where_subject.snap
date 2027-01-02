@@ -1,0 +1,60 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_where_subject.fe
+---
+error[2-0002]: `NoSuch` is not found
+  ┌─ trait_family_where_subject.fe:5:29
+  │
+5 │ fn unknown<T>() where trait NoSuch: Marker {}
+  │                             ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuchTrait` is not found
+   ┌─ trait_family_where_subject.fe:23:47
+   │
+23 │ fn nested_unknown_trait() where <S as D<trait NoSuchTrait>>::Out: Marker {}
+   │                                               ^^^^^^^^^^^ `NoSuchTrait` is not found
+
+error[2-0007]: expected trait item here
+  ┌─ trait_family_where_subject.fe:6:33
+  │
+6 │ fn not_a_trait<T>() where trait NotATrait: Marker {}
+  │                                 ^^^^^^^^^ expected trait here, but found type `NotATrait`
+
+error[2-0007]: expected trait item here
+  ┌─ trait_family_where_subject.fe:7:35
+  │
+7 │ fn nested<T>() where Family<trait NotATrait>: Marker {}
+  │                                   ^^^^^^^^^ expected trait here, but found type `NotATrait`
+
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+   ┌─ trait_family_where_subject.fe:13:45
+   │
+13 │ fn missing_argument<T>() where Family<trait NoDef>: Marker {}
+   │                                             ^^^^^ expected 1 arguments, but 0 were given
+
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+   ┌─ trait_family_where_subject.fe:22:50
+   │
+22 │ fn nested_missing_argument() where <S as D<trait NoDef>>::Out: Marker {}
+   │                                                  ^^^^^ expected 1 arguments, but 0 were given
+
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+   ┌─ trait_family_where_subject.fe:24:52
+   │
+24 │ fn tuple_missing_argument<T>() where (Family<trait NoDef>, T): Marker {}
+   │                                                    ^^^^^ expected 1 arguments, but 0 were given
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_where_subject.fe:12:64
+   │
+12 │ fn repeated_binding<T>() where Family<trait HasItem<Item = u8, Item = u16>>: Marker {}
+   │                                                     ----       ^^^^ `Item` is bound again here
+   │                                                     │
+   │                                                     `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_where_subject.fe:11:52
+   │
+11 │ fn missing_binding<T>() where Family<trait HasItem<NoSuch = u8>>: Marker {}
+   │                                                    ^^^^^^ `NoSuch` is not declared by `HasItem`

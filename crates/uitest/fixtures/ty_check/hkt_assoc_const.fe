@@ -1,0 +1,53 @@
+struct Pair<A> {
+    a: A,
+    b: A,
+}
+
+struct Comp<G: * -> *, F: * -> *, A> {
+    inner: G<F<A>>,
+}
+
+trait Sized1 where Self: * -> * {
+    const SIZE: usize
+}
+
+impl Sized1 for Pair {
+    const SIZE: usize = 2
+}
+
+impl<G: * -> *, F: * -> *> Sized1 for Comp<G, F> where G: Sized1, F: Sized1 {
+    const SIZE: usize = G::SIZE * F::SIZE
+}
+
+fn bare<G: * -> * + Sized1>() -> usize {
+    G::SIZE
+}
+
+fn qualified<G: * -> * + Sized1>() -> usize {
+    <G as Sized1>::SIZE
+}
+
+fn qualified_in_where<G: * -> *>() -> usize where G: Sized1 {
+    <G as Sized1>::SIZE
+}
+
+fn concrete() -> usize {
+    <Pair as Sized1>::SIZE
+}
+
+fn concrete_unqualified() -> usize {
+    Pair::SIZE
+}
+
+fn composed() -> usize {
+    <Comp<Pair, Pair> as Sized1>::SIZE
+}
+
+fn check<H: * -> * + Sized1, const M: usize>() where { <H as Sized1>::SIZE == M } {}
+
+fn check_bare<H: * -> * + Sized1, const M: usize>() where { H::SIZE == M } {}
+
+fn condition_holds() {
+    check<Pair, 2>()
+    check_bare<Pair, 2>()
+}

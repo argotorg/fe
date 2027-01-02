@@ -1,0 +1,41 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_const_param_assoc_type_bound.fe
+---
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_const_param_assoc_type_bound.fe:15:14
+   │
+10 │ trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+   │                                       ----- type of const parameter `N` is declared here
+   ·
+15 │ type A = Fam<trait Foo<S, 1>>
+   │              ^^^^^^^^^^^^^^^ `Foo` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_const_param_assoc_type_bound.fe:17:17
+   │
+10 │ trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+   │                                       ----- type of const parameter `N` is declared here
+   ·
+17 │     require<Fam<trait Foo<S, 1>>>()
+   │                 ^^^^^^^^^^^^^^^ `Foo` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_const_param_assoc_type_bound.fe:22:5
+   │
+13 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+22 │     require<FooS<S, 1>>()
+   │     ^^^^^^^^^^^^^^^^^^^ `FooS<S, 1>` doesn't implement `Unimplemented`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_const_param_assoc_type_bound.fe:22:21
+   │
+22 │     require<FooS<S, 1>>()
+   │                     ^ `FooS<S, 1>` doesn't implement `Unimplemented`

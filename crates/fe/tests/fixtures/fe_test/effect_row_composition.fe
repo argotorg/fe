@@ -1,0 +1,307 @@
+// End-to-end checks for qualified effect rows, trait-keyed binding rows, and
+// shared storage-key row unions at compile time, native/Wasm, and EVM.
+
+use core::hint::black_box
+
+pub trait Request {
+    type Reply
+}
+
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ m: own M) -> M::Reply uses E
+}
+
+pub trait Send<M: Request> {
+    uses E
+    fn send(mut self, _ m: own M) -> M::Reply uses E
+}
+
+pub struct Frame {
+    pub px: u32,
+}
+
+pub struct Blur {
+    pub radius: u32,
+}
+
+pub struct Threshold {
+    pub level: u32,
+}
+
+impl Request for Blur {
+    type Reply = u32
+}
+
+impl Request for Threshold {
+    type Reply = bool
+}
+
+pub struct Stage {}
+
+impl Handles<Blur> for Stage {
+    uses E = (frame: mut Frame)
+    fn handle(mut self, _ m: own Blur) -> u32 uses E {
+        frame.px += m.radius
+        frame.px
+    }
+}
+
+impl Handles<Threshold> for Stage {
+    uses E = (frame: Frame)
+    fn handle(mut self, _ m: own Threshold) -> bool uses E {
+        frame.px > m.level
+    }
+}
+
+impl Send<Blur> for Stage {
+    uses E = (frame: mut Frame)
+    fn send(mut self, _ m: own Blur) -> u32 uses E {
+        frame.px += m.radius
+        frame.px
+    }
+}
+
+fn both<A>(_ a: mut A, _ radius: u32, _ level: u32) -> u32
+uses (<A as Handles<Blur>>::E, <A as Handles<Threshold>>::E)
+where
+    A: Handles<Blur> + Handles<Threshold>,
+{
+    let b = a.handle(Blur { radius })
+    if a.handle(Threshold { level }) { b + 1 } else { b }
+}
+
+pub trait Both {
+    uses E
+    fn run(mut self, _ radius: u32, _ level: u32) -> u32 uses E
+}
+
+impl Both for Stage {
+    uses E = (<Stage as Handles<Blur>>::E, <Stage as Handles<Threshold>>::E)
+    fn run(mut self, _ radius: u32, _ level: u32) -> u32 uses E {
+        both(mut self, radius, level)
+    }
+}
+
+fn client(_ radius: u32) -> u32 uses (stage: mut Send<Blur>, stage::E) {
+    stage.send(Blur { radius })
+}
+
+fn client_reversed(_ radius: u32) -> u32 uses (stage::E, stage: mut Send<Blur>) {
+    stage.send(Blur { radius })
+}
+
+fn client_outer(_ radius: u32) -> u32 uses (s: mut Send<Blur>, s::E) {
+    client(radius)
+}
+
+fn run_both(_ start: u32, _ radius: u32, _ level: u32) -> u32 {
+    var frame = Frame { px: start }
+    var stage = Stage {}
+    with (mut frame) {
+        both(mut stage, radius, level)
+    }
+}
+
+fn run_stage(_ start: u32, _ radius: u32) -> u32 {
+    var frame = Frame { px: start }
+    var stage = Stage {}
+    with (mut frame, Send<Blur> = mut stage) {
+        client(radius)
+    }
+}
+
+#[test]
+fn two_requests_on_one_actor() {
+    assert(run_both(black_box(1), black_box(3), black_box(9)) == 4)
+    assert(run_both(black_box(1), black_box(3), black_box(2)) == 5)
+    assert(run_both(1, 3, 9) == 4)
+    assert(run_both(1, 3, 2) == 5)
+
+    var frame = Frame { px: 2 }
+    var stage = Stage {}
+    let r = with (mut frame) {
+        stage.run(black_box(8), black_box(5))
+    }
+    assert(r == 11)
+}
+
+#[test]
+fn effect_binding_row() {
+    assert(run_stage(black_box(1), black_box(4)) == 5)
+    assert(run_stage(1, 4) == 5)
+
+    var frame = Frame { px: 1 }
+    var stage = Stage {}
+    let r = with (mut frame, Send<Blur> = mut stage) {
+        client_reversed(black_box(4)) + client_outer(black_box(2))
+    }
+    assert(r == 12)
+    assert(frame.px == 7)
+}
+
+pub trait Step {
+    uses E
+    fn run() -> u256 uses E
+}
+
+pub struct Counter {
+    pub n: u256,
+}
+
+pub struct Bump {}
+pub struct Peek {}
+
+impl Step for Bump {
+    uses E = (c: mut Counter)
+    fn run() -> u256 uses E {
+        c.n += 1
+        c.n
+    }
+}
+
+impl Step for Peek {
+    uses E = (c: Counter)
+    fn run() -> u256 uses E {
+        c.n
+    }
+}
+
+fn either<A: Step, B: Step>(_ first: bool) -> u256 uses (A::E, B::E) {
+    if first { A::run() } else { B::run() }
+}
+
+#[test]
+fn row_union_memory() {
+    var c = Counter { n: 0 }
+    let first = with (mut c) {
+        either<Bump, Peek>(black_box(true))
+    }
+    let second = with (mut c) {
+        either<Bump, Peek>(black_box(false))
+    }
+    assert(first == 1)
+    assert(second == 1)
+}
+
+#[cfg(target = "evm")]
+use core::abi::{load_word, store_word}
+
+#[cfg(target = "evm")]
+use core::ptr
+
+#[cfg(target = "evm")]
+use std::evm::{Call, Create, Evm, RawOps, RawStorage, StorPtr, revert_empty}
+
+#[cfg(target = "evm")]
+#[test]
+fn row_union_storage() uses (evm: mut Evm) {
+    let p = 0 as u256 as StorPtr<Counter>
+    let r1 = unsafe {
+        with (RawStorage = evm) {
+            with (mut *p) {
+                either<Bump, Peek>(black_box(true))
+            }
+        }
+    }
+    let r2 = unsafe {
+        with (RawStorage = evm) {
+            with (mut *p) {
+                either<Bump, Peek>(black_box(false))
+            }
+        }
+    }
+    assert(r1 == 1)
+    assert(r2 == 1)
+}
+
+// Contract dispatch sharing one storage key across handlers (`mut Counter` + `Counter`).
+#[cfg(target = "evm")]
+trait DispatchOp {
+    uses E
+    fn exec() -> u256 uses E
+}
+
+#[cfg(target = "evm")]
+impl DispatchOp for Bump {
+    uses E = (c: mut Counter)
+    fn exec() -> u256 uses E {
+        c.n += 5
+        c.n
+    }
+}
+
+#[cfg(target = "evm")]
+impl DispatchOp for Peek {
+    uses E = (c: Counter)
+    fn exec() -> u256 uses E {
+        c.n
+    }
+}
+
+#[cfg(target = "evm")]
+fn route_op(_ sel: u256) -> u256 uses (<Bump as DispatchOp>::E, <Peek as DispatchOp>::E) {
+    if sel == 1 {
+        Bump::exec()
+    } else if sel == 2 {
+        Peek::exec()
+    } else {
+        revert_empty()
+    }
+}
+
+#[cfg(target = "evm")]
+#[contract_init(SharedCounter)]
+fn init() uses (evm: mut Evm) {
+    let len = evm.code_region_len(runtime)
+    let offset = evm.code_region_offset(runtime)
+    var dest = ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut dest, dest_offset: 0, src_offset: offset, len)
+    evm.return_data(data: dest.span())
+}
+
+#[cfg(target = "evm")]
+#[contract_runtime(SharedCounter)]
+fn runtime() uses (evm: mut Evm) {
+    let p = 0 as u256 as StorPtr<Counter>
+    let sel = evm.calldataload(0)
+    let val = unsafe {
+        with (RawStorage = evm) {
+            with (mut *p) {
+                route_op(sel)
+            }
+        }
+    }
+    let out = ptr::MemBuffer::new(32)
+    unsafe { store_word(ptr: out.ptr(), value: val) }
+    evm.return_data(data: out.span())
+}
+
+#[cfg(target = "evm")]
+fn call_sel(_ addr: Address, _ sel: u256) -> u256 uses (evm: mut Evm) {
+    let calldata = ptr::MemBuffer::new(32)
+    unsafe { store_word(ptr: calldata.ptr(), value: sel) }
+    let out = evm.try_call_raw(
+        addr,
+        gas: 10000000,
+        value: Wei::zero(),
+        args: calldata.span(),
+    )
+    assert(out.success())
+    assert(out.returndata_len() == 32)
+    unsafe { load_word(out.returndata().ptr()) }
+}
+
+#[cfg(target = "evm")]
+#[test]
+fn contract_shared_storage_row_union() uses (evm: mut Evm) {
+    let len = evm.code_region_len(init)
+    let offset = evm.code_region_offset(init)
+    var code = ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut code, dest_offset: 0, src_offset: offset, len)
+    let addr = evm.create2_raw(value: Wei::zero(), init_code: code.span(), salt: 1)
+    assert(addr != Address::zero())
+    assert(call_sel(addr, 2) == 0)
+    assert(call_sel(addr, 1) == 5)
+    assert(call_sel(addr, 2) == 5)
+}

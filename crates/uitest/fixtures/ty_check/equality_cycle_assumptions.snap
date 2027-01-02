@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/equality_cycle_assumptions.fe
+---
+error[6-0007]: associated type is defined by itself
+   ┌─ equality_cycle_assumptions.fe:20:15
+   │
+20 │ fn growing<T: Tr<Out = V<<T as Tr>::Out>>>(_ x: T::Out) {}
+   │               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as Tr>::Out` is given a type that contains it

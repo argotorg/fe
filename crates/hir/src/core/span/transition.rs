@@ -161,18 +161,20 @@ impl ResolvedOrigin {
         T: AstNode<Language = FeLang>,
     {
         let root = top_mod_ast(db, top_mod).syntax().clone();
+        let expanded = |ptr: &parser::ast::SyntaxNodePtr| match ptr.try_to_node(&root) {
+            Some(node) => ResolvedOriginKind::Expanded(node),
+            None => ResolvedOriginKind::None,
+        };
         let kind = match origin {
             HirOrigin::Raw(ptr) => match ptr.syntax_node_ptr().try_to_node(&root) {
                 Some(node) => ResolvedOriginKind::Node(node),
                 None => ResolvedOriginKind::None,
             },
-            HirOrigin::Expanded(ptr) => match ptr.try_to_node(&root) {
-                Some(node) => ResolvedOriginKind::Expanded(node),
-                None => ResolvedOriginKind::None,
+            HirOrigin::Expanded(ptr) => expanded(ptr),
+            HirOrigin::Desugared(desugared) => match desugared.expansion_site() {
+                Some(ptr) => expanded(&ptr),
+                None => ResolvedOriginKind::Desugared(root, desugared.clone()),
             },
-            HirOrigin::Desugared(desugared) => {
-                ResolvedOriginKind::Desugared(root, desugared.clone())
-            }
             HirOrigin::Synthetic | HirOrigin::None => ResolvedOriginKind::None,
         };
 
@@ -266,6 +268,25 @@ impl ChainInitiator for ChainRoot<'_> {
 impl LazySpan for SpanTransitionChain<'_> {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
         let mut resolved = self.root.init(db);
+        let fallback_node = match self.root {
+            ChainRoot::ImplTrait(it) | ChainRoot::ItemKind(ItemKind::ImplTrait(it))
+                if it.derive_provider(db).is_some() =>
+            {
+                match &resolved.kind {
+                    ResolvedOriginKind::Node(node) => Some(node.clone()),
+                    _ => None,
+                }
+            }
+            ChainRoot::Mod(m) | ChainRoot::ItemKind(ItemKind::Mod(m))
+                if m.generate_request_key(db).is_some() =>
+            {
+                match &resolved.kind {
+                    ResolvedOriginKind::Node(node) => Some(node.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
 
         for LazyTransitionFn { f, arg } in &self.chain {
             resolved = f(resolved, *arg);
@@ -284,7 +305,10 @@ impl LazySpan for SpanTransitionChain<'_> {
             ResolvedOriginKind::Desugared(root, desugared) => {
                 desugared.resolve(db, root, resolved.file)
             }
-            ResolvedOriginKind::None => return None,
+            ResolvedOriginKind::None => {
+                let node = fallback_node?;
+                Span::new(resolved.file, node.text_range(), SpanKind::Expanded)
+            }
         })
     }
 }
@@ -453,6 +477,7 @@ impl DesugaredOrigin {
                 path,
                 alias,
                 focus,
+                ..
             }) => match focus {
                 DesugaredUseFocus::Root => use_root.syntax_node_ptr().to_node(&root).text_range(),
                 DesugaredUseFocus::Path => {
@@ -490,6 +515,7 @@ impl DesugaredOrigin {
                 msg,
                 variant_idx,
                 focus,
+                ..
             }) => {
                 use super::MsgDesugaredFocus;
 
@@ -552,13 +578,13 @@ impl DesugaredOrigin {
                     }
                 }
             }
-            Self::Event(super::EventDesugared { event_struct }) => {
+            Self::Event(super::EventDesugared { event_struct, .. }) => {
                 event_struct.to_node(&root).syntax().text_range()
             }
-            Self::Error(super::ErrorDesugared { error_struct }) => {
+            Self::Error(super::ErrorDesugared { error_struct, .. }) => {
                 error_struct.to_node(&root).syntax().text_range()
             }
-            Self::AbiStruct(super::AbiStructDesugared { abi_struct }) => {
+            Self::AbiStruct(super::AbiStructDesugared { abi_struct, .. }) => {
                 abi_struct.to_node(&root).syntax().text_range()
             }
         };

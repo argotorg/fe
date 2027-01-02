@@ -1,0 +1,27 @@
+struct BadStruct {
+    t: Type,
+}
+
+struct BadTupleField {
+    pair: (Type, u256),
+}
+
+struct BadArrayField {
+    arr: [Type; 2],
+}
+
+enum BadEnum {
+    Tuple(Type),
+    Record { t: Type },
+}
+
+contract BadContract {
+    t: Type,
+
+    init(_ p: Type) {}
+}
+
+// Pure compile-time function taking and returning `Type` is allowed.
+fn id_type(_ t: Type) -> Type {
+    t
+}

@@ -1,0 +1,15 @@
+// The requirement of a trait mentions its constant parameter, and the body of
+// the default of that parameter writes the family of the trait. Evaluating the
+// default yields `1`, and requirement checking reports the concrete unsatisfied
+// `Arr<1>: Never` bound at both family uses with no cycle left behind.
+struct Wrap<T> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+struct Arr<const K: usize> {}
+trait Never {}
+
+trait SelfLoop<const N: usize = {
+    let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
+    1
+}> where Arr<N>: Never {}
+fn f(_ x: App<trait SelfLoop, u8>) {}

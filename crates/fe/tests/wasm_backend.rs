@@ -1213,8 +1213,8 @@ fn non_scalar_exports_are_named_errors() {
 }
 
 #[test]
-fn an_evm_only_instruction_is_a_named_error() {
-    let stderr = rejected(
+fn an_evm_effect_is_rejected_before_instruction_lowering() {
+    rejected(
         "evm_caller",
         "use std::evm::{Ctx, Evm}\n\
          #[unsafe(export)]\n\
@@ -1222,9 +1222,11 @@ fn an_evm_only_instruction_is_a_named_error() {
          \x20   let _ = evm.caller()\n\
          \x20   1\n\
          }\n",
-        &["EvmCaller", "an EVM-only instruction"],
+        &[
+            "error[8-0153]",
+            "the root effect `Host` does not provide `Evm`",
+        ],
     );
-    assert!(stderr.contains("wasm32-unknown-native"), "{stderr}");
 }
 
 #[test]
@@ -1259,7 +1261,10 @@ fn a_function_that_needs_effects_is_refused() {
         "trait Counter { fn next(mut self) -> u32 }\n\
          #[unsafe(export)]\n\
          pub fn tick() -> u32 uses (c: mut Counter) { c.next() }\n",
-        &["cannot export `tick`", "effect"],
+        &[
+            "error[8-0153]",
+            "the root effect `Host` does not provide `Counter`",
+        ],
     );
 }
 

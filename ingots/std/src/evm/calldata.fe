@@ -1,9 +1,10 @@
 use core::abi::{AbiSize, ByteSource, Decode}
 use core::Copy
 use core::num::IntDowncast
+use core::ptr::CodePtr
 use ingot::abi::{ArrayView, Sol, decode_array_view_at}
 use ingot::abi::sol::{decode_input}
-use ingot::evm::ops::{calldataload, calldatacopy, calldatasize, revert_empty}
+use ingot::evm::ops::{calldataload, calldatacopy, calldatasize, codecopy, codesize, revert_empty}
 
 /// A view over the current EVM calldata.
 ///
@@ -84,5 +85,60 @@ impl ByteSource for CallData {
     #[inline(always)]
     unsafe fn copy_to_memory_unchecked(self, dest: *u8, src_offset: u256, len: u256) {
         calldatacopy(dest: dest, offset: self.base + src_offset, len: len)
+    }
+}
+
+/// The bytes of the running code from `base` on: in a deployment, the
+/// constructor arguments, which follow the creation code.
+///
+/// A read takes the bytes from the code where they lie, with no copy to
+/// memory. Like calldata, the code reads as zeros past its end.
+pub struct CodeArgs { pub base: u256 }
+
+impl Copy for CodeArgs {}
+impl Snapshot for CodeArgs {}
+
+impl ByteSource for CodeArgs {
+    #[inline(always)]
+    fn size(self) -> u64 {
+        let total = codesize()
+        if self.base > total {
+            0
+        } else {
+            (total - self.base).downcast_truncate()
+        }
+    }
+
+    #[arithmetic(unchecked)]
+    fn word_at(self, _ byte_offset: u256) -> u256 {
+        // Callers (such as `Decode::decode_from_bounded`) guarantee
+        // `self.base + byte_offset` does not overflow `u256`; reads past the
+        // end of code are zero-padded by EVM `CODECOPY`.
+        unsafe { *((self.base + byte_offset) as CodePtr<u256>) }
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    fn byte_at(self, _ byte_offset: u256) -> u8 {
+        let word_offset = byte_offset - (byte_offset % 32)
+        let word = self.word_at(word_offset)
+        let idx = byte_offset - word_offset
+        let shift = (31 - idx) * 8
+        (word >> shift).downcast_truncate()
+    }
+
+    unsafe fn copy_to_memory(self, dest: *u8, src_offset: u256, len: u256) {
+        let input_len = self.len()
+        if src_offset > input_len || len > input_len - src_offset {
+            revert_empty()
+        }
+
+        codecopy(dest: dest, offset: self.base + src_offset, len: len)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn copy_to_memory_unchecked(self, dest: *u8, src_offset: u256, len: u256) {
+        codecopy(dest: dest, offset: self.base + src_offset, len: len)
     }
 }

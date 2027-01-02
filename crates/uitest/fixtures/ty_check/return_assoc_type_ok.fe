@@ -1,0 +1,55 @@
+trait Tr {
+    type Out
+}
+
+struct A {}
+struct B {}
+struct U {}
+struct OptA {}
+
+impl Tr for A {
+    type Out = u32
+}
+
+impl Tr for B {
+    type Out = u32
+}
+
+impl Tr for U {
+    type Out = ()
+}
+
+impl Tr for OptA {
+    type Out = Option<u32>
+}
+
+impl A {
+    fn via_self() -> Self::Out {
+        return 1
+    }
+}
+
+fn via_path() -> <A as Tr>::Out {
+    return 1
+}
+
+fn via_tail() -> <A as Tr>::Out {
+    1
+}
+
+fn via_generic<T: Tr<Out = u32>>() -> T::Out {
+    return 1
+}
+
+fn ret_proj_to_proj(x: <B as Tr>::Out) -> <A as Tr>::Out {
+    return x
+}
+
+fn bare_ret() -> <U as Tr>::Out {
+    return
+}
+
+fn via_try(x: Option<u32>) -> <OptA as Tr>::Out {
+    let v = x?
+    Option::Some(v)
+}

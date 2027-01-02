@@ -1,0 +1,758 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/effect_instantiated_diag_keys.fe
+---
+error[8-0031]: type annotation is needed
+    ┌─ effect_instantiated_diag_keys.fe:199:5
+    │
+199 │     need_read_map()
+    │     ^^^^^^^^^^^^^
+    │     │
+    │     cannot infer the type parameter `B` of `need_read_map`
+    │     consider giving it explicitly: `need_read_map<B>`
+
+error[8-0031]: type annotation is needed
+    ┌─ effect_instantiated_diag_keys.fe:361:30
+    │
+361 │ const BAD_CONST_ROW: usize = width()
+    │                              ^^^^^
+    │                              │
+    │                              cannot infer the type parameter `H` of `width`
+    │                              consider giving it explicitly: `width<H>`
+
+error[8-0036]: missing effect `Mapping<A>` required by `unmap`
+   ┌─ effect_instantiated_diag_keys.fe:16:9
+   │
+16 │         writer.unmap()
+   │         ^^^^^^^^^^^^^^ `unmap` requires effect `Mapping<A>` to be in scope
+   │
+   = require `mut Mapping<A>` in the enclosing `uses` clause
+   = or provide `mut Mapping<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<A>` required by `need_map`
+   ┌─ effect_instantiated_diag_keys.fe:32:5
+   │
+32 │     need_map<A>()
+   │     ^^^^^^^^^^^^^ `need_map` requires effect `Mapping<A>` to be in scope
+   │
+   = require `mut Mapping<A>` in the enclosing `uses` clause
+   = or provide `mut Mapping<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<u256>` required by `need_map`
+   ┌─ effect_instantiated_diag_keys.fe:33:5
+   │
+33 │     need_map<u256>()
+   │     ^^^^^^^^^^^^^^^^ `need_map` requires effect `Mapping<u256>` to be in scope
+   │
+   = require `mut Mapping<u256>` in the enclosing `uses` clause
+   = or provide `mut Mapping<u256>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<(A, Other)>` required by `need_map`
+   ┌─ effect_instantiated_diag_keys.fe:34:5
+   │
+34 │     need_map<(A, Other)>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^ `need_map` requires effect `Mapping<(A, Other)>` to be in scope
+   │
+   = require `mut Mapping<(A, Other)>` in the enclosing `uses` clause
+   = or provide `mut Mapping<(A, Other)>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<const K: usize>` required by `need_bucket`
+   ┌─ effect_instantiated_diag_keys.fe:44:5
+   │
+44 │     need_bucket<K>()
+   │     ^^^^^^^^^^^^^^^^ `need_bucket` requires effect `Bucket<const K: usize>` to be in scope
+   │
+   = require `Bucket<const K: usize>` in the enclosing `uses` clause
+   = or provide `Bucket<const K: usize>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<4>` required by `need_bucket`
+   ┌─ effect_instantiated_diag_keys.fe:45:5
+   │
+45 │     need_bucket<4>()
+   │     ^^^^^^^^^^^^^^^^ `need_bucket` requires effect `Bucket<4>` to be in scope
+   │
+   = require `Bucket<4>` in the enclosing `uses` clause
+   = or provide `Bucket<4>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<(const K: usize + 1)>` required by `need_bucket_plus_one`
+   ┌─ effect_instantiated_diag_keys.fe:46:5
+   │
+46 │     need_bucket_plus_one<K>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^ `need_bucket_plus_one` requires effect `Bucket<(const K: usize + 1)>` to be in scope
+   │
+   = require `Bucket<(const K: usize + 1)>` in the enclosing `uses` clause
+   = or provide `Bucket<(const K: usize + 1)>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<5>` required by `need_bucket_plus_one`
+   ┌─ effect_instantiated_diag_keys.fe:47:5
+   │
+47 │     need_bucket_plus_one<4>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^ `need_bucket_plus_one` requires effect `Bucket<5>` to be in scope
+   │
+   = require `Bucket<5>` in the enclosing `uses` clause
+   = or provide `Bucket<5>` locally in a `with` block
+
+error[8-0036]: missing effect `Table<T::Entry>` required by `save`
+   ┌─ effect_instantiated_diag_keys.fe:71:5
+   │
+71 │     s.save()
+   │     ^^^^^^^^ `save` requires effect `Table<T::Entry>` to be in scope
+   │
+   = require `mut Table<T::Entry>` in the enclosing `uses` clause
+   = or provide `mut Table<T::Entry>` locally in a `with` block
+
+error[8-0036]: missing effect `Table<u256>` required by `save`
+   ┌─ effect_instantiated_diag_keys.fe:72:5
+   │
+72 │     m.save()
+   │     ^^^^^^^^ `save` requires effect `Table<u256>` to be in scope
+   │
+   = require `mut Table<u256>` in the enclosing `uses` clause
+   = or provide `mut Table<u256>` locally in a `with` block
+
+error[8-0036]: missing effect `TraitStore<A>` required by `need_trait_store`
+   ┌─ effect_instantiated_diag_keys.fe:89:5
+   │
+89 │     need_trait_store<A>()
+   │     ^^^^^^^^^^^^^^^^^^^^^ `need_trait_store` requires effect `TraitStore<A>` to be in scope
+   │
+   = require `mut TraitStore<A>` in the enclosing `uses` clause
+   = or provide `mut TraitStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Cell<A>` required by `slot`
+    ┌─ effect_instantiated_diag_keys.fe:120:5
+    │
+120 │     slot<A>()
+    │     ^^^^^^^^^ `slot` requires effect `Cell<A>` to be in scope
+    │
+    = require `mut? Cell<A>` in the enclosing `uses` clause
+    = or provide `mut? Cell<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<A>` required by `read_mapped`
+    ┌─ effect_instantiated_diag_keys.fe:129:13
+    │
+129 │     let x = read_mapped()
+    │             ^^^^^^^^^^^^^ `read_mapped` requires effect `Mapping<A>` to be in scope
+    │
+    = require `Mapping<A>` in the enclosing `uses` clause
+    = or provide `Mapping<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<A>` required by `bump`
+    ┌─ effect_instantiated_diag_keys.fe:169:5
+    │
+169 │     bump(mut sc)
+    │     ^^^^^^^^^^^^ `bump` requires effect `Mapping<A>` to be in scope
+    │
+    = require `mut Mapping<A>` in the enclosing `uses` clause
+    = or provide `mut Mapping<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<A>` required by `recur`
+    ┌─ effect_instantiated_diag_keys.fe:174:5
+    │
+174 │     recur<u256, StoreCounter<A>>(0, mut next)
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `recur` requires effect `Mapping<A>` to be in scope
+    │
+    = require `mut Mapping<A>` in the enclosing `uses` clause
+    = or provide `mut Mapping<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<_>` required by `need_read_map`
+    ┌─ effect_instantiated_diag_keys.fe:199:5
+    │
+199 │     need_read_map()
+    │     ^^^^^^^^^^^^^^^ `need_read_map` requires effect `Mapping<_>` to be in scope
+    │
+    = require `Mapping<_>` in the enclosing `uses` clause
+    = or provide `Mapping<_>` locally in a `with` block
+
+error[8-0036]: missing effect `Mapping<A>` required by `need_map`
+    ┌─ effect_instantiated_diag_keys.fe:257:9
+    │
+257 │         need_map<A>()
+    │         ^^^^^^^^^^^^^ `need_map` requires effect `Mapping<A>` to be in scope
+    │
+    = a `drop` declares no effects: it runs where no call is written, so no caller provides one
+    = provide `mut Mapping<A>` locally inside this `drop` with a `with` block
+
+error[8-0036]: missing effect `Compute<Item = u256>` required by `need_compute`
+    ┌─ effect_instantiated_diag_keys.fe:270:25
+    │
+270 │ const BAD_CONST: u256 = need_compute<u256>()
+    │                         ^^^^^^^^^^^^^^^^^^^^ `need_compute` requires effect `Compute<Item = u256>` to be in scope
+    │
+    = provide `Compute<Item = u256>` locally in the constant initializer with a `with` block
+
+error[8-0036]: missing effect `Compute<Item = usize>` required by `need_compute`
+    ┌─ effect_instantiated_diag_keys.fe:272:30
+    │
+272 │ fn anon_const_arr(_ xs: [u8; need_compute<usize>()]) {}
+    │                              ^^^^^^^^^^^^^^^^^^^^^ `need_compute` requires effect `Compute<Item = usize>` to be in scope
+    │
+    = type-level constant expressions cannot inherit effects from the enclosing item
+
+error[8-0036]: missing effect `Table<<H as Left>::Inner>` required by `left_table`
+    ┌─ effect_instantiated_diag_keys.fe:412:5
+    │
+412 │     left_table<H>()
+    │     ^^^^^^^^^^^^^^^ `left_table` requires effect `Table<<H as Left>::Inner>` to be in scope
+    │
+    = require `mut Table<<H as Left>::Inner>` in the enclosing `uses` clause
+    = or provide `mut Table<<H as Left>::Inner>` locally in a `with` block
+
+error[8-0036]: missing effect `Table<<H as Right>::Inner>` required by `right_table`
+    ┌─ effect_instantiated_diag_keys.fe:413:5
+    │
+413 │     right_table<H>()
+    │     ^^^^^^^^^^^^^^^^ `right_table` requires effect `Table<<H as Right>::Inner>` to be in scope
+    │
+    = require `mut Table<<H as Right>::Inner>` in the enclosing `uses` clause
+    = or provide `mut Table<<H as Right>::Inner>` locally in a `with` block
+
+error[8-0036]: missing effect `TraitStore<<H as Left>::Inner>` required by `left_trait_store`
+    ┌─ effect_instantiated_diag_keys.fe:420:5
+    │
+420 │     left_trait_store<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^ `left_trait_store` requires effect `TraitStore<<H as Left>::Inner>` to be in scope
+    │
+    = require `mut TraitStore<<H as Left>::Inner>` in the enclosing `uses` clause
+    = or provide `mut TraitStore<<H as Left>::Inner>` locally in a `with` block
+
+error[8-0036]: missing effect `TraitStore<<H as Right>::Inner>` required by `right_trait_store`
+    ┌─ effect_instantiated_diag_keys.fe:421:5
+    │
+421 │     right_trait_store<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^ `right_trait_store` requires effect `TraitStore<<H as Right>::Inner>` to be in scope
+    │
+    = require `mut TraitStore<<H as Right>::Inner>` in the enclosing `uses` clause
+    = or provide `mut TraitStore<<H as Right>::Inner>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<<<H as LeftWidth>::Inner as Width>::N>` required by `left_bucket`
+    ┌─ effect_instantiated_diag_keys.fe:454:5
+    │
+454 │     left_bucket<H>()
+    │     ^^^^^^^^^^^^^^^^ `left_bucket` requires effect `Bucket<<<H as LeftWidth>::Inner as Width>::N>` to be in scope
+    │
+    = require `Bucket<<<H as LeftWidth>::Inner as Width>::N>` in the enclosing `uses` clause
+    = or provide `Bucket<<<H as LeftWidth>::Inner as Width>::N>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<<<H as RightWidth>::Inner as Width>::N>` required by `right_bucket`
+    ┌─ effect_instantiated_diag_keys.fe:455:5
+    │
+455 │     right_bucket<H>()
+    │     ^^^^^^^^^^^^^^^^^ `right_bucket` requires effect `Bucket<<<H as RightWidth>::Inner as Width>::N>` to be in scope
+    │
+    = require `Bucket<<<H as RightWidth>::Inner as Width>::N>` in the enclosing `uses` clause
+    = or provide `Bucket<<<H as RightWidth>::Inner as Width>::N>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<<H as ConstLeft>::N>` required by `left_direct_bucket`
+    ┌─ effect_instantiated_diag_keys.fe:470:5
+    │
+470 │     left_direct_bucket<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^ `left_direct_bucket` requires effect `Bucket<<H as ConstLeft>::N>` to be in scope
+    │
+    = require `Bucket<<H as ConstLeft>::N>` in the enclosing `uses` clause
+    = or provide `Bucket<<H as ConstLeft>::N>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<<H as ConstRight>::N>` required by `right_direct_bucket`
+    ┌─ effect_instantiated_diag_keys.fe:471:5
+    │
+471 │     right_direct_bucket<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^ `right_direct_bucket` requires effect `Bucket<<H as ConstRight>::N>` to be in scope
+    │
+    = require `Bucket<<H as ConstRight>::N>` in the enclosing `uses` clause
+    = or provide `Bucket<<H as ConstRight>::N>` locally in a `with` block
+
+error[8-0036]: missing effect `mod_left::ModStore<A>` required by `read_mod_left`
+    ┌─ effect_instantiated_diag_keys.fe:508:5
+    │
+508 │     read_mod_left<A>()
+    │     ^^^^^^^^^^^^^^^^^^ `read_mod_left` requires effect `mod_left::ModStore<A>` to be in scope
+    │
+    = require `mod_left::ModStore<A>` in the enclosing `uses` clause
+    = or provide `mod_left::ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `mod_right::ModStore<A>` required by `read_mod_right`
+    ┌─ effect_instantiated_diag_keys.fe:509:5
+    │
+509 │     read_mod_right<A>()
+    │     ^^^^^^^^^^^^^^^^^^^ `read_mod_right` requires effect `mod_right::ModStore<A>` to be in scope
+    │
+    = require `mod_right::ModStore<A>` in the enclosing `uses` clause
+    = or provide `mod_right::ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `mod_left::ModCell<A>` required by `read_mod_cell_left`
+    ┌─ effect_instantiated_diag_keys.fe:516:5
+    │
+516 │     read_mod_cell_left<A>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_cell_left` requires effect `mod_left::ModCell<A>` to be in scope
+    │
+    = require `mod_left::ModCell<A>` in the enclosing `uses` clause
+    = or provide `mod_left::ModCell<A>` locally in a `with` block
+
+error[8-0036]: missing effect `mod_right::ModCell<A>` required by `read_mod_cell_right`
+    ┌─ effect_instantiated_diag_keys.fe:517:5
+    │
+517 │     read_mod_cell_right<A>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_cell_right` requires effect `mod_right::ModCell<A>` to be in scope
+    │
+    = require `mod_right::ModCell<A>` in the enclosing `uses` clause
+    = or provide `mod_right::ModCell<A>` locally in a `with` block
+
+error[8-0036]: missing effect `ModStore<A>` required by `need_shadow_store`
+    ┌─ effect_instantiated_diag_keys.fe:549:9
+    │
+549 │         need_shadow_store<A>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^ `need_shadow_store` requires effect `ModStore<A>` to be in scope
+    │
+    = require `ModStore<A>` in the enclosing `uses` clause
+    = or provide `ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` required by `need_shadow_store`
+    ┌─ effect_instantiated_diag_keys.fe:555:13
+    │
+555 │             need_shadow_store<A>()
+    │             ^^^^^^^^^^^^^^^^^^^^^^ `need_shadow_store` requires effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` to be in scope
+    │
+    = require `effect_instantiated_diag_keys::mod_left::ModStore<A>` in the enclosing `uses` clause
+    = or provide `effect_instantiated_diag_keys::mod_left::ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `effect_instantiated_diag_keys::mod_left::ModStore<u8>` required by `need_shadow_store_val`
+    ┌─ effect_instantiated_diag_keys.fe:563:13
+    │
+563 │             need_shadow_store_val(x)
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^ `need_shadow_store_val` requires effect `effect_instantiated_diag_keys::mod_left::ModStore<u8>` to be in scope
+    │
+    = require `effect_instantiated_diag_keys::mod_left::ModStore<u8>` in the enclosing `uses` clause
+    = or provide `effect_instantiated_diag_keys::mod_left::ModStore<u8>` locally in a `with` block
+
+error[8-0036]: missing effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` required by `need_shadow_store`
+    ┌─ effect_instantiated_diag_keys.fe:571:13
+    │
+571 │             need_shadow_store<A>()
+    │             ^^^^^^^^^^^^^^^^^^^^^^ `need_shadow_store` requires effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` to be in scope
+    │
+    = require `effect_instantiated_diag_keys::mod_left::ModStore<A>` in the enclosing `uses` clause
+    = or provide `effect_instantiated_diag_keys::mod_left::ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` required by `read_mod_left`
+    ┌─ effect_instantiated_diag_keys.fe:589:9
+    │
+589 │         super::read_mod_left<A>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_left` requires effect `effect_instantiated_diag_keys::mod_left::ModStore<A>` to be in scope
+    │
+    = require `effect_instantiated_diag_keys::mod_left::ModStore<A>` in the enclosing `uses` clause
+    = or provide `effect_instantiated_diag_keys::mod_left::ModStore<A>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width<M>()>` required by `need_impl_left`
+    ┌─ effect_instantiated_diag_keys.fe:648:5
+    │
+648 │     need_impl_left<M>()
+    │     ^^^^^^^^^^^^^^^^^^^ `need_impl_left` requires effect `Bucket<ImplLeft::width<M>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplRight::width<M>()>` required by `need_impl_right`
+    ┌─ effect_instantiated_diag_keys.fe:649:5
+    │
+649 │     need_impl_right<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^ `need_impl_right` requires effect `Bucket<ImplRight::width<M>()>` to be in scope
+    │
+    = require `Bucket<ImplRight::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplRight::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<GenericImplLeft<A>::width<M>()>` required by `need_generic_impl_left`
+    ┌─ effect_instantiated_diag_keys.fe:656:5
+    │
+656 │     need_generic_impl_left<A, M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_generic_impl_left` requires effect `Bucket<GenericImplLeft<A>::width<M>()>` to be in scope
+    │
+    = require `Bucket<GenericImplLeft<A>::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<GenericImplLeft<A>::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<GenericImplRight<A>::width<M>()>` required by `need_generic_impl_right`
+    ┌─ effect_instantiated_diag_keys.fe:657:5
+    │
+657 │     need_generic_impl_right<A, M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_generic_impl_right` requires effect `Bucket<GenericImplRight<A>::width<M>()>` to be in scope
+    │
+    = require `Bucket<GenericImplRight<A>::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<GenericImplRight<A>::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `FnStore<fn ImplLeft::tag>` required by `need_fn_item_store`
+    ┌─ effect_instantiated_diag_keys.fe:665:5
+    │
+665 │     need_fn_item_store(ImplLeft::tag)
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_fn_item_store` requires effect `FnStore<fn ImplLeft::tag>` to be in scope
+    │
+    = require `FnStore<fn ImplLeft::tag>` in the enclosing `uses` clause
+    = or provide `FnStore<fn ImplLeft::tag>` locally in a `with` block
+
+error[8-0036]: missing effect `FnStore<fn ImplRight::tag>` required by `need_fn_item_store`
+    ┌─ effect_instantiated_diag_keys.fe:666:5
+    │
+666 │     need_fn_item_store(ImplRight::tag)
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_fn_item_store` requires effect `FnStore<fn ImplRight::tag>` to be in scope
+    │
+    = require `FnStore<fn ImplRight::tag>` in the enclosing `uses` clause
+    = or provide `FnStore<fn ImplRight::tag>` locally in a `with` block
+
+error[8-0036]: missing effect `FnStore<fn GenericImplLeft<A>::tag>` required by `need_fn_item_store`
+    ┌─ effect_instantiated_diag_keys.fe:667:5
+    │
+667 │     need_fn_item_store(GenericImplLeft<A>::tag)
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_fn_item_store` requires effect `FnStore<fn GenericImplLeft<A>::tag>` to be in scope
+    │
+    = require `FnStore<fn GenericImplLeft<A>::tag>` in the enclosing `uses` clause
+    = or provide `FnStore<fn GenericImplLeft<A>::tag>` locally in a `with` block
+
+error[8-0036]: missing effect `FnStore<fn GenericImplRight<A>::tag>` required by `need_fn_item_store`
+    ┌─ effect_instantiated_diag_keys.fe:668:5
+    │
+668 │     need_fn_item_store(GenericImplRight<A>::tag)
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_fn_item_store` requires effect `FnStore<fn GenericImplRight<A>::tag>` to be in scope
+    │
+    = require `FnStore<fn GenericImplRight<A>::tag>` in the enclosing `uses` clause
+    = or provide `FnStore<fn GenericImplRight<A>::tag>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<(free_left::free_width<M>() + ImplLeft::width<M>())>` required by `need_free_combined_left`
+    ┌─ effect_instantiated_diag_keys.fe:700:5
+    │
+700 │     need_free_combined_left<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_free_combined_left` requires effect `Bucket<(free_left::free_width<M>() + ImplLeft::width<M>())>` to be in scope
+    │
+    = require `Bucket<(free_left::free_width<M>() + ImplLeft::width<M>())>` in the enclosing `uses` clause
+    = or provide `Bucket<(free_left::free_width<M>() + ImplLeft::width<M>())>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<(free_right::free_width<M>() + ImplRight::width<M>())>` required by `need_free_combined_right`
+    ┌─ effect_instantiated_diag_keys.fe:701:5
+    │
+701 │     need_free_combined_right<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_free_combined_right` requires effect `Bucket<(free_right::free_width<M>() + ImplRight::width<M>())>` to be in scope
+    │
+    = require `Bucket<(free_right::free_width<M>() + ImplRight::width<M>())>` in the enclosing `uses` clause
+    = or provide `Bucket<(free_right::free_width<M>() + ImplRight::width<M>())>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width< <H as ConstLeft>::N>()>` required by `need_uneval_assoc_const_left`
+    ┌─ effect_instantiated_diag_keys.fe:710:5
+    │
+710 │     need_uneval_assoc_const_left<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_uneval_assoc_const_left` requires effect `Bucket<ImplLeft::width< <H as ConstLeft>::N>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width< <H as ConstLeft>::N>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width< <H as ConstLeft>::N>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width< <H as ConstRight>::N>()>` required by `need_uneval_assoc_const_right`
+    ┌─ effect_instantiated_diag_keys.fe:711:5
+    │
+711 │     need_uneval_assoc_const_right<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_uneval_assoc_const_right` requires effect `Bucket<ImplLeft::width< <H as ConstRight>::N>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width< <H as ConstRight>::N>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width< <H as ConstRight>::N>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<GenericImplLeft<<H as Left>::Inner>::width<M>()>` required by `need_uneval_assoc_ty_left`
+    ┌─ effect_instantiated_diag_keys.fe:721:5
+    │
+721 │     need_uneval_assoc_ty_left<H, M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_uneval_assoc_ty_left` requires effect `Bucket<GenericImplLeft<<H as Left>::Inner>::width<M>()>` to be in scope
+    │
+    = require `Bucket<GenericImplLeft<<H as Left>::Inner>::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<GenericImplLeft<<H as Left>::Inner>::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<GenericImplLeft<<H as Right>::Inner>::width<M>()>` required by `need_uneval_assoc_ty_right`
+    ┌─ effect_instantiated_diag_keys.fe:722:5
+    │
+722 │     need_uneval_assoc_ty_right<H, M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_uneval_assoc_ty_right` requires effect `Bucket<GenericImplLeft<<H as Right>::Inner>::width<M>()>` to be in scope
+    │
+    = require `Bucket<GenericImplLeft<<H as Right>::Inner>::width<M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<GenericImplLeft<<H as Right>::Inner>::width<M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width<(const M: usize << 1)>()>` required by `need_shift_left`
+    ┌─ effect_instantiated_diag_keys.fe:733:5
+    │
+733 │     need_shift_left<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^ `need_shift_left` requires effect `Bucket<ImplLeft::width<(const M: usize << 1)>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width<(const M: usize << 1)>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width<(const M: usize << 1)>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width<(const M: usize >> 1)>()>` required by `need_shift_right`
+    ┌─ effect_instantiated_diag_keys.fe:734:5
+    │
+734 │     need_shift_right<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^ `need_shift_right` requires effect `Bucket<ImplLeft::width<(const M: usize >> 1)>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width<(const M: usize >> 1)>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width<(const M: usize >> 1)>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width<(<H as ConstLeft>::N << 1)>()>` required by `need_assoc_shift_left`
+    ┌─ effect_instantiated_diag_keys.fe:735:5
+    │
+735 │     need_assoc_shift_left<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_assoc_shift_left` requires effect `Bucket<ImplLeft::width<(<H as ConstLeft>::N << 1)>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width<(<H as ConstLeft>::N << 1)>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width<(<H as ConstLeft>::N << 1)>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::width<(<H as ConstRight>::N >> 1)>()>` required by `need_assoc_shift_right`
+    ┌─ effect_instantiated_diag_keys.fe:736:5
+    │
+736 │     need_assoc_shift_right<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_assoc_shift_right` requires effect `Bucket<ImplLeft::width<(<H as ConstRight>::N >> 1)>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::width<(<H as ConstRight>::N >> 1)>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::width<(<H as ConstRight>::N >> 1)>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::colored_width<Color::Red, M>()>` required by `need_colored_impl_red`
+    ┌─ effect_instantiated_diag_keys.fe:778:5
+    │
+778 │     need_colored_impl_red<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_colored_impl_red` requires effect `Bucket<ImplLeft::colored_width<Color::Red, M>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::colored_width<Color::Red, M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::colored_width<Color::Red, M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<ImplLeft::colored_width<Color::Blue, M>()>` required by `need_colored_impl_blue`
+    ┌─ effect_instantiated_diag_keys.fe:779:5
+    │
+779 │     need_colored_impl_blue<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_colored_impl_blue` requires effect `Bucket<ImplLeft::colored_width<Color::Blue, M>()>` to be in scope
+    │
+    = require `Bucket<ImplLeft::colored_width<Color::Blue, M>()>` in the enclosing `uses` clause
+    = or provide `Bucket<ImplLeft::colored_width<Color::Blue, M>()>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<(colored_free::colored_width<Color::Red, M>() + ImplLeft::width<M>())>` required by `need_colored_free_red`
+    ┌─ effect_instantiated_diag_keys.fe:780:5
+    │
+780 │     need_colored_free_red<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_colored_free_red` requires effect `Bucket<(colored_free::colored_width<Color::Red, M>() + ImplLeft::width<M>())>` to be in scope
+    │
+    = require `Bucket<(colored_free::colored_width<Color::Red, M>() + ImplLeft::width<M>())>` in the enclosing `uses` clause
+    = or provide `Bucket<(colored_free::colored_width<Color::Red, M>() + ImplLeft::width<M>())>` locally in a `with` block
+
+error[8-0036]: missing effect `Bucket<(colored_free::colored_width<Color::Blue, M>() + ImplLeft::width<M>())>` required by `need_colored_free_blue`
+    ┌─ effect_instantiated_diag_keys.fe:781:5
+    │
+781 │     need_colored_free_blue<M>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `need_colored_free_blue` requires effect `Bucket<(colored_free::colored_width<Color::Blue, M>() + ImplLeft::width<M>())>` to be in scope
+    │
+    = require `Bucket<(colored_free::colored_width<Color::Blue, M>() + ImplLeft::width<M>())>` in the enclosing `uses` clause
+    = or provide `Bucket<(colored_free::colored_width<Color::Blue, M>() + ImplLeft::width<M>())>` locally in a `with` block
+
+error[8-0037]: effect `TraitStore<A>` must be mutable when calling `need_trait_store`
+   ┌─ effect_instantiated_diag_keys.fe:94:9
+   │
+93 │     with (TraitStore<A> = dev) {
+   │                           --- effect `TraitStore<A>` is provided here
+94 │         need_trait_store<A>()
+   │         ^^^^^^^^^^^^^^^^^^^^^ `need_trait_store` requires `mut TraitStore<A>`
+   │
+   = use a mutable binding or pass a mutable reference in the `with` block
+
+error[8-0037]: effect `Cell<A>` must be mutable when calling `slot`
+    ┌─ effect_instantiated_diag_keys.fe:107:9
+    │
+106 │     with (c) {
+    │           - effect `Cell<A>` is provided here
+107 │         slot<A>() = v
+    │         ^^^^^^^^^ `slot` requires `mut Cell<A>`
+    │
+    = use a mutable binding or pass a mutable reference in the `with` block
+
+error[8-0037]: effect `Cell<A>` must be mutable when calling `slot`
+    ┌─ effect_instantiated_diag_keys.fe:114:13
+    │
+113 │         with (inner) {
+    │               ----- effect `Cell<A>` is provided here
+114 │             slot<A>() = v
+    │             ^^^^^^^^^ `slot` requires `mut Cell<A>`
+    │
+    = use a mutable binding or pass a mutable reference in the `with` block
+
+error[8-0040]: multiple effect candidates found
+    ┌─ effect_instantiated_diag_keys.fe:188:9
+    │
+188 │         need_read_map<A>()
+    │         ^^^^^^^^^^^^^^^^^^ effect `Mapping<A>` is ambiguous when calling `need_read_map`
+    │
+    = choose a single provider for `Mapping<A>`
+
+error[8-0106]: missing effect row `H::E` required by `run_row`
+    ┌─ effect_instantiated_diag_keys.fe:145:13
+    │
+145 │     let x = run_row()
+    │             ^^^^^^^^^ `run_row` requires the row `H::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `H::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<A as Handles<Blur>>::E` required by `handle`
+    ┌─ effect_instantiated_diag_keys.fe:305:13
+    │
+305 │     let b = a.handle(Blur { radius: 3 })
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `<A as Handles<Blur>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<A as Handles<Blur>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<A as Handles<Threshold>>::E` required by `handle`
+    ┌─ effect_instantiated_diag_keys.fe:306:8
+    │
+306 │     if a.handle(Threshold { level: 9 }) { b + 1 } else { b }
+    │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `<A as Handles<Threshold>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<A as Handles<Threshold>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<stage as Handles<Blur>>::E` required by `handle`
+    ┌─ effect_instantiated_diag_keys.fe:312:13
+    │
+312 │     let b = stage.handle(Blur { radius: 3 })
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `<stage as Handles<Blur>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<stage as Handles<Blur>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<stage as Handles<Threshold>>::E` required by `handle`
+    ┌─ effect_instantiated_diag_keys.fe:313:8
+    │
+313 │     if stage.handle(Threshold { level: 9 }) { b + 1 } else { b }
+    │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `<stage as Handles<Threshold>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<stage as Handles<Threshold>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `A::E` required by `width`
+    ┌─ effect_instantiated_diag_keys.fe:359:43
+    │
+359 │ fn anon_const_row<A: ConstRow>(_ xs: [u8; width<A>()]) {}
+    │                                           ^^^^^^^^^^ `width` requires the row `A::E`
+    │
+    = type-level constant expressions cannot inherit effects from the enclosing item
+
+error[8-0106]: missing effect row `<_ as ConstRow>::E` required by `width`
+    ┌─ effect_instantiated_diag_keys.fe:361:30
+    │
+361 │ const BAD_CONST_ROW: usize = width()
+    │                              ^^^^^^^ `width` requires the row `<_ as ConstRow>::E`
+    │
+    = a `const` item receives its effects from the compile-time root and cannot forward an abstract effect row
+
+error[8-0106]: missing effect row `<H as Left>::Inner::E` required by `left_row`
+    ┌─ effect_instantiated_diag_keys.fe:381:5
+    │
+381 │     left_row<H>()
+    │     ^^^^^^^^^^^^^ `left_row` requires the row `<H as Left>::Inner::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<H as Left>::Inner::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<H as Right>::Inner::E` required by `right_row`
+    ┌─ effect_instantiated_diag_keys.fe:382:5
+    │
+382 │     right_row<H>()
+    │     ^^^^^^^^^^^^^^ `right_row` requires the row `<H as Right>::Inner::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<H as Right>::Inner::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<<H as LeftDual>::Inner as Handles<Blur>>::E` required by `left_dual_row`
+    ┌─ effect_instantiated_diag_keys.fe:404:5
+    │
+404 │     left_dual_row<H>()
+    │     ^^^^^^^^^^^^^^^^^^ `left_dual_row` requires the row `<<H as LeftDual>::Inner as Handles<Blur>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<<H as LeftDual>::Inner as Handles<Blur>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<<H as RightDual>::Inner as Handles<Blur>>::E` required by `right_dual_row`
+    ┌─ effect_instantiated_diag_keys.fe:405:5
+    │
+405 │     right_dual_row<H>()
+    │     ^^^^^^^^^^^^^^^^^^^ `right_dual_row` requires the row `<<H as RightDual>::Inner as Handles<Blur>>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<<H as RightDual>::Inner as Handles<Blur>>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<F as Fn(own <H as Left>::Inner) -> _>::E` required by `need_fn_left`
+    ┌─ effect_instantiated_diag_keys.fe:433:5
+    │
+433 │     need_fn_left<H, F>()
+    │     ^^^^^^^^^^^^^^^^^^^^ `need_fn_left` requires the row `<F as Fn(own <H as Left>::Inner) -> _>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<F as Fn(own <H as Left>::Inner) -> _>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<F as Fn(own <H as Right>::Inner) -> _>::E` required by `need_fn_right`
+    ┌─ effect_instantiated_diag_keys.fe:434:5
+    │
+434 │     need_fn_right<H, F>()
+    │     ^^^^^^^^^^^^^^^^^^^^^ `need_fn_right` requires the row `<F as Fn(own <H as Right>::Inner) -> _>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<F as Fn(own <H as Right>::Inner) -> _>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<H as mod_left::ModAssoc>::Inner::E` required by `read_mod_assoc_left`
+    ┌─ effect_instantiated_diag_keys.fe:524:5
+    │
+524 │     read_mod_assoc_left<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_assoc_left` requires the row `<H as mod_left::ModAssoc>::Inner::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<H as mod_left::ModAssoc>::Inner::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<H as mod_right::ModAssoc>::Inner::E` required by `read_mod_assoc_right`
+    ┌─ effect_instantiated_diag_keys.fe:525:5
+    │
+525 │     read_mod_assoc_right<H>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_assoc_right` requires the row `<H as mod_right::ModAssoc>::Inner::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<H as mod_right::ModAssoc>::Inner::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<A as mod_left::ModRow>::E` required by `read_mod_row_left`
+    ┌─ effect_instantiated_diag_keys.fe:532:5
+    │
+532 │     read_mod_row_left<A>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^ `read_mod_row_left` requires the row `<A as mod_left::ModRow>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<A as mod_left::ModRow>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<A as mod_right::ModRow>::E` required by `read_mod_row_right`
+    ┌─ effect_instantiated_diag_keys.fe:533:5
+    │
+533 │     read_mod_row_right<A>()
+    │     ^^^^^^^^^^^^^^^^^^^^^^^ `read_mod_row_right` requires the row `<A as mod_right::ModRow>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<A as mod_right::ModRow>::E` in the enclosing `uses` clause
+
+error[8-0106]: missing effect row `<A as effect_instantiated_diag_keys::mod_left::ModRow>::E` required by `need_shadow_row`
+    ┌─ effect_instantiated_diag_keys.fe:578:13
+    │
+578 │             need_shadow_row<A>()
+    │             ^^^^^^^^^^^^^^^^^^^^ `need_shadow_row` requires the row `<A as effect_instantiated_diag_keys::mod_left::ModRow>::E`
+    │
+    = a row whose implementation is not known here is forwarded: require `<A as effect_instantiated_diag_keys::mod_left::ModRow>::E` in the enclosing `uses` clause
+
+error[8-0151]: `note` needs `Mapping<A>` after its closure's effects are inferred
+    ┌─ effect_instantiated_diag_keys.fe:220:9
+    │
+219 │       let g = || {
+    │ ╭─────────────'
+220 │ │         LateW { v: x }.note<A>()
+    │ │         ^^^^^^^^^^^^^^^^^^^^^^^^ this call's effects are known only after the closure's body is checked
+221 │ │     }
+    │ ╰─────' this closure's effects are inferred from its body, without `Mapping<A>`
+    │
+    = annotate the types the call depends on in the closure's body, so that it resolves there
+
+error[8-0151]: `apply` needs `F::E` after its closure's effects are inferred
+    ┌─ effect_instantiated_diag_keys.fe:246:16
+    │
+246 │     let g = || LateW { v: x }.apply(f)
+    │             ---^^^^^^^^^^^^^^^^^^^^^^^
+    │             │  │
+    │             │  this call's effects are known only after the closure's body is checked
+    │             this closure's effects are inferred from its body, without `F::E`
+    │
+    = annotate the types the call depends on in the closure's body, so that it resolves there
+
+error[8-0151]: `go` needs `<A as Handles<Blur>>::E` after its closure's effects are inferred
+    ┌─ effect_instantiated_diag_keys.fe:339:16
+    │
+339 │     let g = || LateW { v: x }.go<A>()
+    │             ---^^^^^^^^^^^^^^^^^^^^^^
+    │             │  │
+    │             │  this call's effects are known only after the closure's body is checked
+    │             this closure's effects are inferred from its body, without `<A as Handles<Blur>>::E`
+    │
+    = annotate the types the call depends on in the closure's body, so that it resolves there

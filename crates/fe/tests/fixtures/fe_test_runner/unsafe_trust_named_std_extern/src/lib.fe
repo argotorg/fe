@@ -1,0 +1,5 @@
+// The package `evil` calls itself `std` and calls a foreign function without
+// an `unsafe` block. A foreign function needs `unsafe` to call unless it is
+// declared by the embedded `core` or `std`, so `evil` is refused.
+#[test]
+fn t() { assert!(evil::zero() == 0) }

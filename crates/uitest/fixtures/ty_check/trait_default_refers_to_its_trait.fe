@@ -1,0 +1,7 @@
+// No trait family is written. Master accepts this program, and so does this
+// branch: the default is not used here, and a use of `Tr` with its default
+// takes the cycle error of the argument only when the default itself is a
+// cycle (see `trait_family_self_rec_default`).
+trait Tr<A = <u8 as Tr>::Out> {
+    type Out
+}

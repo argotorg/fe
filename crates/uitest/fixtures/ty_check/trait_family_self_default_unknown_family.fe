@@ -1,0 +1,21 @@
+// `trait Hash` and `trait Hash<u8>` give the same goal `u8: Hash<u8>`, but an
+// applied family is the family with its subject, so the two applications are
+// different types. `P` and `T` are inferred from the family the program wrote.
+trait Hash<Rhs = Self> {}
+struct PairRev<G: (Constraint), P: * -> Constraint> {}
+type Applied<P: * -> Constraint, T> = PairRev<P<T>, P>
+
+fn take_rev<P: * -> Constraint, T>(_ x: Applied<P, T>) {}
+
+fn inferred(x: Applied<trait Hash, u8>) {
+    take_rev(x)
+}
+
+fn named(x: Applied<trait Hash, u8>) {
+    take_rev<trait Hash, u8>(x)
+}
+
+fn other_family(x: Applied<trait Hash, u8>, y: Applied<trait Hash<u8>, u8>) {
+    take_rev(y)
+    let same: Applied<trait Hash<u8>, u8> = x
+}

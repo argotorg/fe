@@ -1,0 +1,25 @@
+struct Fam<P: * -> Constraint> {}
+
+trait Shift<const N: usize, const M: usize = { N + 1 }> {
+    fn id<const K: usize>(_ x: own Fam<trait Shift<K>>) -> Fam<trait Shift<K>> {
+        x
+    }
+}
+
+impl Shift<1> for u8 {}
+
+fn caller<const K: usize>(x: own Fam<trait Shift<K>>) -> Fam<trait Shift<K>> {
+    <u8 as Shift<1>>::id<K>(x)
+}
+
+trait Tag {
+    fn tag() -> u256
+}
+impl<const K: usize> Tag for Fam<trait Shift<K>> {
+    fn tag() -> u256 { 20 }
+}
+
+#[test]
+fn test_static_trait_call() {
+    assert(Fam<trait Shift<4>>::tag() == 20)
+}

@@ -1,0 +1,40 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/qualified_hkt_calls.fe
+---
+error[2-0012]: invalid type argument kind for `EmptyHkt`
+   ┌─ qualified_hkt_calls.fe:26:16
+   │
+26 │     <String as EmptyHkt>::tag()
+   │                ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `EmptyHkt`
+   ┌─ qualified_hkt_calls.fe:30:16
+   │
+30 │     <String as EmptyHkt>::TAG
+   │                ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `EmptyHkt`
+   ┌─ qualified_hkt_calls.fe:33:34
+   │
+33 │ type BadStringAssoc = <String as EmptyHkt>::Out
+   │                                  ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `EmptyHkt`
+   ┌─ qualified_hkt_calls.fe:36:15
+   │
+36 │     <Fixed as EmptyHkt>::tag()
+   │               ^^^^^^^^ expected `(* -> *)` kind, but `Fixed` has `const usize -> * -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `EmptyHkt`
+   ┌─ qualified_hkt_calls.fe:40:17
+   │
+40 │     <Buf<u8> as EmptyHkt>::tag()
+   │                 ^^^^^^^^ expected `(* -> *)` kind, but `Buf<u8>` has `const usize -> *` kind: `Buf<u8>` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `Hkt2`
+   ┌─ qualified_hkt_calls.fe:44:15
+   │
+44 │     <Fixed as Hkt2>::tag()
+   │               ^^^^ expected `(* -> (* -> *))` kind, but `Fixed` has `const usize -> * -> *` kind: `Fixed` takes a const of type `usize` where a type is expected

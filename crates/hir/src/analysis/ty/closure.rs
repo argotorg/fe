@@ -53,7 +53,11 @@ impl CallableTrait {
         (this.trait_(db, trait_.scope()) == Some(trait_)).then_some(this)
     }
 
-    fn trait_<'db>(self, db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Trait<'db>> {
+    pub(crate) fn trait_<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+    ) -> Option<Trait<'db>> {
         let name = if self.mut_receiver { "FnMut" } else { "Fn" };
         resolve_core_trait(db, scope, &["functional", name])
     }
@@ -224,6 +228,36 @@ pub(crate) fn callable_implementor<'db>(
     ))
 }
 
+/// Functions and type values are unconditionally Copy. Closures require Copy captures.
+pub(crate) fn structural_copy_implementor<'db>(
+    db: &'db dyn HirAnalysisDb,
+    goal: TraitInstId<'db>,
+) -> Option<(ImplementorId<'db>, Vec<TraitInstId<'db>>)> {
+    let copy_trait = resolve_core_trait(db, goal.def(db).scope(), &["marker", "Copy"])?;
+    if goal.def(db) != copy_trait {
+        return None;
+    }
+    let components = match CallableValue::of(db, goal.self_ty(db)) {
+        Some(CallableValue::Func(..)) => Vec::new(),
+        None if goal.self_ty(db).is_type_val(db).is_some() => Vec::new(),
+        None => return None,
+        Some(CallableValue::Closure(closure)) => closure
+            .captures(db)
+            .iter()
+            .copied()
+            .map(|capture_ty| TraitInstId::new_simple(db, copy_trait, vec![capture_ty]))
+            .collect(),
+    };
+    let implementor = ImplementorId::new(
+        db,
+        goal,
+        Vec::new(),
+        IndexMap::new(),
+        ImplementorOrigin::Structural,
+    );
+    Some((implementor, components))
+}
+
 /// `Out` of the callable trait `trait_` at the shape `shape` for the
 /// callable value `self_ty`, unless the shape lists parameters of other
 /// modes than the value's.
@@ -342,6 +376,9 @@ impl<'db> RegionWalk<'db> {
                     .iter()
                     .for_each(|binding| self.expr(binding.value, region));
                 self.expr(*body, region);
+            }
+            Expr::ItemQuote { holes, .. } => {
+                holes.iter().for_each(|(hole, _)| self.expr(*hole, region));
             }
         }
     }

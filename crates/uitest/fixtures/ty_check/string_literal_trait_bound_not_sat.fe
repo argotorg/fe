@@ -5,12 +5,14 @@
 // diagnostic. The error then surfaced as an ICE during MIR lowering.
 use core::AsBytes
 
+struct NotBytes {}
+
 fn takes_asbytes<T: AsBytes>(_ x: T) -> u256 {
     0
 }
 
 fn tuple_with_unsatisfied_elem() -> u256 {
-    takes_asbytes(("a", true))
+    takes_asbytes(("a", NotBytes {}))
 }
 
 fn tuple_arity_above_asbytes_impls() -> u256 {

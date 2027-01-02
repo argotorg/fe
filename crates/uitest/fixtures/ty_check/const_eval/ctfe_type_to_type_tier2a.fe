@@ -1,0 +1,93 @@
+struct Leaf<T> {
+    val: T,
+}
+
+struct Node<L, R> {
+    left: L,
+    right: R,
+}
+
+trait Sum {
+    fn sum(self) -> u256
+}
+
+impl Sum for Leaf<u256> {
+    fn sum(self) -> u256 {
+        self.val
+    }
+}
+
+impl<L, R> Sum for Node<L, R>
+where
+    L: Sum,
+    R: Sum,
+{
+    fn sum(self) -> u256 {
+        self.left.sum() + self.right.sum()
+    }
+}
+
+fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+fn wrap_leaf<T>(_ x: tree(T, 0)) -> Leaf<T> {
+    x
+}
+
+fn wrap_node<T>(_ x: tree(T, 1)) -> Node<Leaf<T>, Leaf<T>> {
+    x
+}
+
+fn sum_tree<T, const N: usize>(_ x: tree(T, N)) -> u256
+where
+    tree(T, N): Sum,
+{
+    x.sum()
+}
+
+fn sum_tree_eq<T, const N: usize, const M: usize>(_ x: tree(T, N)) -> u256
+where
+    N == M,
+    tree(T, M): Sum,
+{
+    sum_tree<T, M>(x)
+}
+
+fn sum_tree_chain<T, const A: usize, const B: usize, const C: usize>(_ x: tree(T, A)) -> u256
+where
+    B == A,
+    B == C,
+    tree(T, C): Sum,
+{
+    x.sum()
+}
+
+type Pick<const BIG: bool> = if BIG { u256 } else { u64 }
+
+fn pick_id<const BIG: bool>(_ x: Pick<BIG>) -> Pick<BIG> {
+    x
+}
+
+fn exercise() -> u256 {
+    let l: Leaf<u256> = wrap_leaf(Leaf { val: 10 })
+    let n: Node<Leaf<u256>, Leaf<u256>> = wrap_node(Node {
+        left: Leaf { val: 1 },
+        right: Leaf { val: 2 },
+    })
+    let s0 = sum_tree<u256, 0>(l)
+    let s1 = sum_tree<u256, 1>(n)
+    let v3: u256 = 3
+    let s2 = sum_tree<_, 0>(Leaf { val: v3 })
+    let s3 = sum_tree_eq<u256, 0, 0>(Leaf { val: 4 })
+    let s4 = sum_tree_chain<u256, 0, 0, 0>(Leaf { val: 5 })
+    let big: u256 = pick_id<true>(6)
+    let small: u64 = pick_id<false>(7)
+    let _ = small
+    s0 + s1 + s2 + s3 + s4 + big
+}

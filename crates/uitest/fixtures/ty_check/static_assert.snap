@@ -1,14 +1,9 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/static_assert.fe
 ---
-error[3-0024]: non-const function call in const context
-   ┌─ static_assert.fe:31:15
-   │
-31 │ static_assert(runtime())
-   │               ^^^^^^^^^ calls in const context must be `const fn`
-
 error[3-0025]: division by zero in const context
    ┌─ static_assert.fe:16:15
    │

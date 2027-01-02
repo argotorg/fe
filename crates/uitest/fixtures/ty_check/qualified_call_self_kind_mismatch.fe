@@ -1,0 +1,130 @@
+struct Opt<A> {}
+struct Box<A> {}
+
+trait Tag {
+    type Item
+    const C: usize
+    fn v() -> u256
+    fn m(self) -> u256
+}
+
+trait Hkt
+where
+    Self: * -> *,
+{
+    fn hv() -> u256
+}
+
+trait HasShape {
+    shape S
+}
+
+// Ill-kinded impl headers must not enter implementor lookup.
+impl Tag for Opt {
+    type Item = u8
+    const C: usize = 1
+    fn v() -> u256 {
+        1
+    }
+    fn m(self) -> u256 {
+        1
+    }
+}
+
+impl Hkt for u8 {
+    fn hv() -> u256 {
+        1
+    }
+}
+
+// Valid higher-kinded impl and qualified call control.
+impl Hkt for Box {
+    fn hv() -> u256 {
+        42
+    }
+}
+
+fn valid_hkt_call() -> u256 {
+    <Box as Hkt>::hv()
+}
+
+// Qualified paths with ill-kinded Self (no panic, report 2-0012).
+fn qual_call_ctor() -> u256 {
+    <Opt as Tag>::v()
+}
+
+fn qual_fn_item() {
+    let _ = <Opt as Tag>::v
+}
+
+fn qual_method_call(x: Opt<u8>) -> u256 {
+    <Opt as Tag>::m(x)
+}
+
+fn qual_assoc_const() -> usize {
+    <Opt as Tag>::C
+}
+
+fn qual_assoc_type(_ x: <Opt as Tag>::Item) {}
+
+fn qual_star_for_hkt() -> u256 {
+    <u8 as Hkt>::hv()
+}
+
+fn qual_hkt_param<T: * -> *>() -> u256 {
+    <T as Tag>::v()
+}
+
+fn qual_shape_for_star<T: HasShape>() -> u256 {
+    <T::S as Tag>::v()
+}
+
+const CONST_QUAL: u256 = <Opt as Tag>::v()
+
+// Unqualified calls and method calls against ill-kinded impls or bounds must
+// not panic or leak invalid(KindMismatch).
+fn unqual_call_ctor() -> u256 {
+    Opt::v()
+}
+
+fn method_call_ctor(x: Opt<u8>) -> u256 {
+    x.m()
+}
+
+fn unqual_call_hkt_on_u8() -> u256 {
+    u8::hv()
+}
+
+fn bound_where_call<T: * -> *>() -> u256
+where
+    T: Tag,
+{
+    T::v()
+}
+
+fn bound_inline_call<T: (* -> *) + Tag>() -> u256 {
+    T::v()
+}
+
+fn bound_star_on_hkt<T: Hkt>() -> u256 {
+    T::hv()
+}
+
+trait Sub: Hkt {
+    fn g() -> u256 {
+        Self::hv()
+    }
+}
+
+trait HasOut {
+    type Out: Hkt
+}
+
+fn assoc_bound_call<X: HasOut>() -> u256 {
+    X::Out::hv()
+}
+
+// Unknown Self keeps its 2-0002 error without a secondary kind mismatch.
+fn unknown_self() -> u256 {
+    <Unknown as Tag>::v()
+}

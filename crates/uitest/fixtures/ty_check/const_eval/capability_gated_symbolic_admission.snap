@@ -1,0 +1,23 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/capability_gated_symbolic_admission.fe
+---
+error[3-0024]: unsupported call in const context
+  ┌─ capability_gated_symbolic_admission.fe:8:14
+  │
+8 │     unsafe { non_const_host(n) }
+  │              ^^^^^^^^^^^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+   ┌─ capability_gated_symbolic_admission.fe:12:14
+   │
+12 │     unsafe { non_const_zero() }
+   │              ^^^^^^^^^^^^^^^^ cannot be called in const context
+
+error[3-0024]: unsupported call in const context
+   ┌─ capability_gated_symbolic_admission.fe:26:46
+   │
+26 │ fn generic_no_leak<const N: usize>(_ x: [u8; wrap_non_const(N)]) -> [u8; 1] {
+   │                                              ^^^^^^^^^^^^^^^^^ cannot be called in const context

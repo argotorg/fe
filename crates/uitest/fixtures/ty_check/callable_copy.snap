@@ -1,0 +1,41 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/callable_copy.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ callable_copy.fe:77:5
+   │
+30 │ fn call_twice<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
+   │                  ---- required by this bound on `call_twice`
+   ·
+77 │     call_twice(f)
+   │     ^^^^^^^^^^
+   │     │
+   │     `|u32| -> u32` doesn't implement `Copy`
+   │     trait bound `NonCopyVal: Copy` is not satisfied
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ callable_copy.fe:86:5
+   │
+80 │ fn use_unbounded_copy<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
+   │                          ---- required by this bound on `use_unbounded_copy`
+   ·
+86 │     use_unbounded_copy(wrapped)
+   │     ^^^^^^^^^^^^^^^^^^
+   │     │
+   │     `|u32| -> u32` doesn't implement `Copy`
+   │     trait bound `T: Copy` is not satisfied
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ callable_copy.fe:93:5
+   │
+30 │ fn call_twice<F: Copy + Fn(u32) -> u32>(_ f: own F) -> u32 uses F::E {
+   │                  ---- required by this bound on `call_twice`
+   ·
+93 │     call_twice(outer)
+   │     ^^^^^^^^^^
+   │     │
+   │     `|u32| -> u32` doesn't implement `Copy`
+   │     trait bound `|u32| -> u32: Copy` is not satisfied

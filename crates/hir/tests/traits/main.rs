@@ -1,12 +1,15 @@
 mod const_param_assumptions;
 mod constraints;
 mod default_trait_methods;
+mod deferred_shape_lists;
 mod effect_binding_resolution;
 mod effect_key_normalization;
 mod evidence;
 mod generic_default_metadata;
 mod generic_elaboration_contracts;
 mod param_env;
+mod trait_families;
 mod trait_resolution_conformance;
 mod trait_resolution_cross_ingot;
 mod trait_sig_const_generic;
+mod wf_cycle_recovery;

@@ -155,6 +155,11 @@ A projection yields once on each path that completes, implicitly at its
 tail or with `yield`. The code after a `yield`, its *slide*, runs when the
 caller's last use of the access has passed. While the caller uses the
 access, the projection's session reserves the places its arguments named.
+`return v` yields `v` and finishes the projection with no slide, even
+inside a `yield` statement's operand; in a slide, a bare `return` ends it.
+A `with` block holds a provider that is a projection's result until control
+leaves the block, so its slide runs no earlier
+([effects](effects.md#providers)).
 
 A yield of a value, such as `-> ref u32 { self.word.low() }`, grants a
 temporary in the projection's frame holding it, as `let tmp = ..; ref tmp`
@@ -165,7 +170,14 @@ warning.
 
 A shape groups owned values and accesses, `-> (usize, ref T)`, and the
 caller destructures it with `let (i, x) = ..`. Two `mut` components must be
-structurally disjoint, as in `(mut self.a, mut self.b)`. An optional shape,
+structurally disjoint, as in `(mut self.a, mut self.b)`. An element that
+holds an access may branch, as in
+`Option::Some(if c { mut self.a } else { mut self.b })`: each branch yields
+its own value on its own path, which evaluates the elements after it, so the
+components must be disjoint on each path. Each path is its own code, so a
+tuple of `n` such elements that each branch `k` ways compiles to `k^n`
+paths. An owned element is an ordinary value, evaluated in place: its
+branches join, and it multiplies no paths. An optional shape,
 `-> Option<mut T>` or `-> Result<E, mut T>`, is consumed with `if let`,
 `match`, `let .. else` or `?`, or by a call of `is_some`, `is_none`,
 `is_ok`, `is_err` or `unwrap`: a test ends the access, and `unwrap` grants
@@ -372,6 +384,55 @@ two spans cannot exchange the owners they point into. A projection that
 yields a `mut` view must hold something mutably, a `mut` parameter or
 effect.
 
+## Borrowing message fields
+
+A `recv` arm can borrow a top-level field of a declared `msg` with the
+usual `ref` binding. The message still uses the owned type, so callers
+construct the same message and the ABI is unchanged.
+
+```fe
+use std::abi::{Bytes, sol}
+
+msg Checks {
+    #[selector = sol("verify(uint256,bytes)")]
+    Verify { size: u256, signature: Bytes } -> bool,
+}
+
+pub contract Reader {
+    recv Checks {
+        Verify { size, signature: ref sig } -> bool {
+            sig.len() as u256 == size
+        }
+    }
+}
+```
+
+Write `ref signature` to keep the field's name. A plain binding decodes
+the owned value. The borrowed binding reads the field's **input view**.
+For `Bytes` on the EVM this is `std::abi::CalldataBytesView`, an alias
+for `core::abi::BytesRef<CallData>`. It reads calldata directly.
+`start()` gives the byte offset of the payload in the underlying input.
+For receiver fields the input starts at the beginning of calldata,
+including the selector. A slice reports its own offset in
+the same input. For example, `sig.slice(offset: 1, len: 2).start()`
+is `sig.start() + 1`. The offset says nothing about the layout of
+other fields.
+
+Use `len()`, `is_empty()`, `byte_at(i)`, `word_at(i)` or
+`slice(offset: i, len: n)`. A word starting inside the view is zero-padded
+at its end. Call `to_owned()` to copy the bytes for a return or another
+message.
+
+A type opts in by implementing `core::abi::DecodeView<A, I>` alongside
+`Decode<A>`, where `A` is the ABI and `I` is the host's input type.
+Its associated `View` must be a `#[view]` type. The generated receiver
+validates the message head, resolves each dynamic offset and checks room
+for the field's head before calling `decode_view_from_prechecked_head`.
+The implementation must validate the remaining payload and enforce the
+same type-specific rules as owned decoding. The receiver visits fields
+in declaration order, including omitted fields. Handwritten `MsgVariant`
+decoders retain whole-message decoding.
+
 ## Unsafe fields
 
 A field marked `unsafe` holds a value its type's safe methods trust, such as
@@ -416,7 +477,17 @@ implementations keep without checking it, and each implementation is an
 entries inside the collection's region. The methods of an `unsafe impl` are
 ordinary safe code, and calling them is safe. A dependency's `unsafe impl`
 counts as unsafe code where it is used, as its `unsafe` blocks do, so it needs
-`allow_unsafe = true`.
+`allow_unsafe = true`. Only the embedded `core` and `std` are trusted without `allow_unsafe = true`,
+and a checked workspace member trusts same-workspace dependencies and
+dependencies reachable through `allow_unsafe = true` from itself, not an
+unrelated sibling's `allow_unsafe = true`.
+
+A non-`const` foreign function requires `unsafe` to call unless the embedded
+`core` or `std` or a checked workspace's unique registered `core` or `std`
+member declares it. The caller's package does not affect this rule. Naming a
+package `core` or `std` in its manifest alone does not grant this exemption.
+Foreign `const fn` declarations are safe to call by default. An explicit
+`unsafe` declaration always requires `unsafe` at the call site.
 
 ```fe
 unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {

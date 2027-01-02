@@ -1,6 +1,6 @@
 [package]
 name = "fe-hir"
-version = "26.6.0"
+version = "26.7.0"
 edition.workspace = true
 license = "Apache-2.0"
 repository = "https://github.com/argotorg/fe"
@@ -28,7 +28,7 @@ petgraph.workspace = true
 rayon = "1"
 rustc-hash.workspace = true
 ruint.workspace = true
-salsa.workspace = true
+salsa = { workspace = true, features = ["accumulator"] }
 smallvec.workspace = true
 smallvec1.workspace = true
 thin-vec.workspace = true

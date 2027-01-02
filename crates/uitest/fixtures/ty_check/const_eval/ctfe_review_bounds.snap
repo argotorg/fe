@@ -1,0 +1,25 @@
+---
+source: tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_review_bounds.fe
+---
+error[3-0052]: invalid operation in const context
+  ┌─ ctfe_review_bounds.fe:9:19
+  │
+9 │     let t: Type = Bounded<n>
+  │                   ^^^^^^^^^^ compile-time type application does not satisfy its declaration requirements
+
+error[3-0052]: invalid operation in const context
+   ┌─ ctfe_review_bounds.fe:23:24
+   │
+23 │     let unused: Type = Restricted<t>
+   │                        ^^^^^^^^^^^^^ compile-time type application does not satisfy its declaration requirements
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ ctfe_review_bounds.fe:30:19
+   │
+ 3 │     N > 0,
+   │     ----- required by this predicate
+   ·
+30 │     let t: Type = Bounded<0>
+   │                   ^^^^^^^^^^ condition evaluated to `false`

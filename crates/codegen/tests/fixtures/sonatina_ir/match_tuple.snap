@@ -1,10 +1,11 @@
 ---
 source: crates/codegen/tests/sonatina_ir.rs
-assertion_line: 416
+assertion_line: 588
 expression: output
 input_file: crates/codegen/tests/fixtures/match_tuple.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i8, i8, i8};
 type @layout_1 = {i1, i1};
@@ -25,10 +26,8 @@ func private %main() -> @layout_0 {
         v5.i8 = call %match_tuple_with_wildcard v4;
         v7.constref<@layout_2> = const.ref $const_region_2;
         v8.i8 = call %match_mixed_tuple v7;
-        v11.@layout_0 = insert_value undef.@layout_0 0.i256 v3;
-        v13.@layout_0 = insert_value v11 1.i256 v5;
-        v15.@layout_0 = insert_value v13 2.i256 v8;
-        return v15;
+        v9.@layout_0 = agg.make @layout_0 v3 v5 v8;
+        return v9;
 }
 
 func private %main_root() {
@@ -114,10 +113,9 @@ func private %match_mixed_tuple(v0.constref<@layout_2>) -> i8 {
 
     block4:
         v11.constref<i8> = const.proj v0 1.i256;
-        v13.constref<i8> = const.proj v0 1.i256;
-        v14.i8 = const.load v13;
-        v15.i1 = eq v14 0.i8;
-        br v15 block7 block10;
+        v12.constref<i8> = const.proj v0 1.i256;
+        v13.i8 = const.load v12;
+        br_table v13 block9 (0.i8 block7) (1.i8 block8);
 
     block5:
         jump block2;
@@ -133,15 +131,6 @@ func private %match_mixed_tuple(v0.constref<@layout_2>) -> i8 {
 
     block9:
         jump block2;
-
-    block10:
-        v21.constref<i8> = const.proj v0 1.i256;
-        v22.i8 = const.load v21;
-        v23.i1 = eq v22 1.i8;
-        br v23 block8 block11;
-
-    block11:
-        jump block9;
 }
 
 func private %match_tuple_with_wildcard(v0.constref<@layout_1>) -> i8 {

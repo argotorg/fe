@@ -1,0 +1,39 @@
+---
+source: crates/parser/tests/error_recovery.rs
+expression: node
+input_file: test_files/error_recovery/stmts/let_record_comment_then_brace.fe
+---
+Root@0..31
+  LetStmt@0..13
+    LetKw@0..3 "let"
+    WhiteSpace@3..4 " "
+    PathPat@4..5
+      Path@4..5
+        PathSegment@4..5
+          Ident@4..5 "p"
+    WhiteSpace@5..6 " "
+    Eq@6..7 "="
+    WhiteSpace@7..8 " "
+    PathExpr@8..13
+      Path@8..13
+        PathSegment@8..13
+          Ident@8..13 "Point"
+  WhiteSpace@13..14 " "
+  Comment@14..21 "// note"
+  Newline@21..22 "\n"
+  ExprStmt@22..30
+    BlockExpr@22..30
+      LBrace@22..23 "{"
+      WhiteSpace@23..24 " "
+      ExprStmt@24..25
+        PathExpr@24..25
+          Path@24..25
+            PathSegment@24..25
+              Ident@24..25 "x"
+      Error@25..28
+        Colon@25..26 ":"
+        WhiteSpace@26..27 " "
+        Int@27..28 "1"
+      WhiteSpace@28..29 " "
+      RBrace@29..30 "}"
+  Newline@30..31 "\n"

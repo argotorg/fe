@@ -1,0 +1,42 @@
+// Lowering a trait family inside a deferred impl header must keep its
+// shape bindings and shape arguments in deferred mode, matching an ordinary
+// trait reference and avoiding eager re-entry into `impls_for_trait_def`.
+
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+trait HasShape {
+    shape Step
+}
+
+trait Tag {
+    const V: usize
+}
+
+impl Tag for u8 {
+    const V: usize = 1
+}
+
+trait Loop<const N: usize = { <u8 as Tag>::V }> {
+    type A
+}
+
+impl<const N: usize> Loop<N> for u8 {
+    type A = u8
+}
+
+impl Tag for App<trait HasShape<Step<ref> = <u8 as Loop>::A>, u8> {
+    const V: usize = 2
+}
+
+impl Tag for App<trait HasShape<Step<ref> = [u8; { <u8 as Tag>::V + 1 }]>, u8> {
+    const V: usize = 3
+}
+
+impl Tag for App<trait core::functional::Fn<(own [u8; { <u8 as Tag>::V + 1 }], u8)>, u8> {
+    const V: usize = 4
+}
+
+fn use_it() -> usize {
+    <u8 as Tag>::V
+}

@@ -1,0 +1,64 @@
+// Non-final segment generic arguments on a trait family path follow the same
+// path-resolution rules as an ordinary trait bound: empty `<>` on a module
+// segment never silently forms an invalid family that bypasses trait bounds,
+// shape rules, associated-type binding checks, or parent visibility checks, and
+// non-empty arguments on a module segment report 2-0011 at that segment.
+mod m {
+    pub trait Tr {}
+    pub trait HasShape {
+        shape Step
+    }
+    pub trait HasItem {
+        type Item
+    }
+}
+
+mod outer {
+    mod hidden {
+        pub trait Tr {}
+    }
+}
+
+pub trait RootTr {}
+struct S {}
+type A = S
+trait Base {}
+trait Unimplemented {}
+struct Fam<P: * -> Constraint> {}
+
+fn require<X: Unimplemented>() {}
+
+// Empty generic arguments on module, self, super, ingot, and library root
+// segments must resolve the trait (matching ordinary bounds) and never silently
+// satisfy `Unimplemented`.
+fn empty_mod_no_hijack() {
+    require<Fam<trait m<>::Tr>>()
+    require<Fam<trait self<>::RootTr>>()
+    require<Fam<trait ingot<>::RootTr>>()
+    require<Fam<trait core<>::functional::Fn<(u8,), Out = u8>>>()
+}
+
+// Non-empty generic arguments on non-final module segments report 2-0011.
+type NonEmptyMod = Fam<trait m<u8>::Tr>
+type NonEmptySelf = Fam<trait self<u8>::RootTr>
+type NonEmptyIngot = Fam<trait ingot<u8>::RootTr>
+type NonEmptyCore = Fam<trait core<u8>::functional::Fn<(u8,), Out = u8>>
+
+// Empty generic arguments on a module segment must not bypass shape or binding
+// checks, and parent visibility must blame the private module segment.
+type EmptyModShape = Fam<trait m<>::HasShape<Step<ref> = mut u8>>
+type EmptyModBindings = Fam<trait m<>::HasItem<NoSuch = u8, Item = u8, Item = u16>>
+fn private_mod_empty(_ x: Fam<trait outer::hidden<>::Tr>) {}
+
+// Non-module non-final segments (type, alias, trait) with empty args match
+// ordinary trait bounds.
+type TypeSeg = Fam<trait S<>::Tr>
+type AliasSeg = Fam<trait A<>::Tr>
+type TraitSeg = Fam<trait Base<>::Tr>
+
+mod sub {
+    fn super_empty_no_hijack() {
+        super::require<super::Fam<trait super<>::RootTr>>()
+    }
+    type SuperNonEmpty = super::Fam<trait super<u8>::RootTr>
+}

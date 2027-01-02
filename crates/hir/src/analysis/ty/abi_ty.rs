@@ -6,6 +6,7 @@
 use std::fmt;
 
 use common::ingot::IngotKind;
+use num_traits::ToPrimitive;
 use ruint::aliases::U256;
 
 use crate::analysis::HirAnalysisDb;
@@ -13,7 +14,7 @@ use crate::analysis::semantic::{
     EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     eval_body_owner_const_with_args, sem_const_ty,
 };
-use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path};
+use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path, resolve_lib_type_path};
 use crate::analysis::ty::evidence::prove;
 use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::{TraitInstId, assoc_const_body_template_for_trait_inst};
@@ -53,7 +54,12 @@ pub struct AbiComponent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AbiTypeError<'db> {
     /// The type contains an invalid nominal recursion cycle.
-    Recursive(String),
+    Recursive {
+        message: String,
+        /// Whether `AdtDefAnalysisPass` already reports this cycle at a cycle
+        /// member's definition.
+        reported_at_definition: bool,
+    },
     /// The type has no supported Solidity ABI representation.
     Unsupported(String),
     /// A concrete const in the ABI shape failed evaluation at its source.
@@ -72,7 +78,7 @@ impl AbiTypeError<'_> {
 impl fmt::Display for AbiTypeError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Recursive(message)
+            Self::Recursive { message, .. }
             | Self::Unsupported(message)
             | Self::InvalidConst { message, .. } => message.fmt(f),
         }
@@ -147,6 +153,22 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
         return Err(AbiTypeError::unsupported(
             "unit type is not a valid external ABI parameter",
         ));
+    }
+
+    match ty.runtime_shape(db, PredicateListId::empty_list(db)) {
+        crate::analysis::ty::adt_def::RuntimeShape::Representable => {}
+        crate::analysis::ty::adt_def::RuntimeShape::CompileTimeOnly => {
+            return Err(AbiTypeError::unsupported(format!(
+                "compile-time-only type `{}` is not a valid ABI type",
+                ty.pretty_print(db)
+            )));
+        }
+        crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded => {
+            return Err(AbiTypeError::unsupported(format!(
+                "runtime shape traversal limit exceeded for `{}`",
+                ty.pretty_print(db)
+            )));
+        }
     }
 
     if ty.is_tuple(db) {
@@ -247,7 +269,7 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
         },
         TyData::TyBase(TyBase::Adt(adt)) => {
             let adt_ref = adt.adt_ref(db);
-            if is_std_address_ty(db, ty, adt_ref) {
+            if is_std_address_ty(db, adt_ref) {
                 return Ok(AbiTypeDesc::simple("address"));
             }
             if let Some(sol_type) = std_sol_compat_abi_type(db, ty, source, adt_ref)? {
@@ -271,15 +293,15 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
                     {
                         return Ok(AbiTypeDesc::simple(sol_type));
                     }
-                    if adt_ref
-                        .as_adt(db)
-                        .recursive_cycle_through_arguments(db)
-                        .is_some()
-                    {
-                        return Err(AbiTypeError::Recursive(format!(
-                            "recursive ABI type `{}`",
-                            ty.pretty_print(db)
-                        )));
+                    if let Some(cycle) = adt_ref.as_adt(db).recursive_cycle_through_arguments(db) {
+                        let reported_at_definition = cycle.iter().any(|member| {
+                            crate::analysis::ty::adt_reported_recursive_cycle(db, member.adt)
+                                .is_some()
+                        });
+                        return Err(AbiTypeError::Recursive {
+                            message: format!("recursive ABI type `{}`", ty.pretty_print(db)),
+                            reported_at_definition,
+                        });
                     }
                     if source.adt_def(db) != Some(adt_ref.as_adt(db))
                         || source.generic_args(db).len() != ty.generic_args(db).len()
@@ -387,24 +409,34 @@ fn array_len_to_string<'db>(
             message: cause.pretty_print(db),
             cause,
         }),
-        Ok(None) | Err(ConcreteArrayLengthError::Mismatch) => {
-            Err(AbiTypeError::unsupported(format!(
-                "array length `{}` is not a concrete integer",
-                ty.pretty_print(db)
-            )))
-        }
+        Err(ConcreteArrayLengthError::Mismatch) => Err(AbiTypeError::unsupported(format!(
+            "ABI source and canonical array lengths differ: `{}` vs `{}`",
+            source.pretty_print(db),
+            ty.pretty_print(db)
+        ))),
+        Ok(None) => Err(AbiTypeError::unsupported(format!(
+            "array length `{}` is not a concrete integer",
+            ty.pretty_print(db)
+        ))),
     }
 }
 
-fn is_std_address_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>, adt_ref: AdtRef<'_>) -> bool {
-    let Some(name) = adt_ref.name(db) else {
-        return false;
-    };
-    if name.data(db) != "Address" {
-        return false;
-    }
-    ty.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
+fn is_lib_adt_at<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt_ref: AdtRef<'db>,
+    kind: IngotKind,
+    path: &str,
+) -> bool {
+    adt_ref.scope().ingot(db).kind(db) == kind
+        && resolve_lib_type_path(db, adt_ref.scope(), path).and_then(|ty| ty.adt_def(db))
+            == Some(adt_ref.as_adt(db))
+}
+
+fn is_std_address_ty<'db>(db: &'db dyn HirAnalysisDb, adt_ref: AdtRef<'db>) -> bool {
+    adt_ref
+        .name(db)
+        .is_some_and(|name| name.data(db) == "Address")
+        && is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::evm::Address")
 }
 
 fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
@@ -418,12 +450,8 @@ fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     };
     let adt_ref = adt.adt_ref(db);
     let name = adt_ref.name(db)?;
-    if name.data(db) != "DynArray" {
-        return None;
-    }
-    if !base
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
+    if name.data(db) != "DynArray"
+        || !is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::abi::DynArray")
     {
         return None;
     }
@@ -431,9 +459,9 @@ fn std_dyn_array_elem_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Opti
     args.first().copied()
 }
 
-fn is_core_adt_named(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str) -> bool {
+fn is_core_abi_adt(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str, path: &str) -> bool {
     if let Some((_, inner)) = ty.as_capability(db) {
-        return is_core_adt_named(db, inner, expected_name);
+        return is_core_abi_adt(db, inner, expected_name, path);
     }
 
     let base = ty.base_ty(db);
@@ -441,23 +469,18 @@ fn is_core_adt_named(db: &dyn HirAnalysisDb, ty: TyId<'_>, expected_name: &str) 
         return false;
     };
     let adt_ref = adt.adt_ref(db);
-    let Some(name) = adt_ref.name(db) else {
-        return false;
-    };
-    if name.data(db) != expected_name {
-        return false;
-    }
-
-    base.ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+    adt_ref
+        .name(db)
+        .is_some_and(|name| name.data(db) == expected_name)
+        && is_lib_adt_at(db, adt_ref, IngotKind::Core, path)
 }
 
 fn is_core_bytes_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
-    is_core_adt_named(db, ty, "Bytes")
+    is_core_abi_adt(db, ty, "Bytes", "core::abi::Bytes")
 }
 
 fn is_core_dyn_string_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
-    is_core_adt_named(db, ty, "DynString")
+    is_core_abi_adt(db, ty, "DynString", "core::abi::DynString")
 }
 
 pub(crate) fn is_dynamic_event_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
@@ -620,10 +643,7 @@ fn std_sol_compat_abi_type<'db>(
     source: TyId<'db>,
     adt_ref: AdtRef<'db>,
 ) -> Result<Option<String>, AbiTypeError<'db>> {
-    if !ty
-        .ingot(db)
-        .is_some_and(|ingot| ingot.kind(db) == IngotKind::Std)
-    {
+    if adt_ref.scope().ingot(db).kind(db) != IngotKind::Std {
         return Ok(None);
     }
     let Some(name) = adt_ref.name(db) else {
@@ -632,31 +652,33 @@ fn std_sol_compat_abi_type<'db>(
     let name = name.data(db).to_string();
 
     // The `std::evm::units` newtypes are plain `uint256` words.
-    if matches!(name.as_str(), "Wei" | "Timestamp" | "Duration") {
+    if matches!(name.as_str(), "Wei" | "Timestamp" | "Duration")
+        && is_lib_adt_at(
+            db,
+            adt_ref,
+            IngotKind::Std,
+            &format!("std::evm::units::{name}"),
+        )
+    {
         return Ok(Some("uint256".to_string()));
     }
 
-    if name == "FixedBytes" {
+    if name == "FixedBytes" && is_lib_adt_at(db, adt_ref, IngotKind::Std, "std::abi::FixedBytes") {
         let (_, args) = ty.decompose_ty_app(db);
-        let source_args = source.generic_args(db);
-        let (Some(&len_ty), Some(&source_len)) = (
-            args.first().or_else(|| args.get(1)),
-            source_args.first().or_else(|| source_args.get(1)),
-        ) else {
-            return Ok(None);
-        };
-        let len = fixed_bytes_len_to_string(db, len_ty, source_len)?;
-        return Ok(len.map(|len| format!("bytes{len}")));
-    }
-
-    if let Some(rest) = name.strip_prefix("Bytes") {
-        let Ok(len) = rest.parse::<u16>() else {
-            return Ok(None);
-        };
-        if (1..=32).contains(&len) {
-            return Ok(Some(format!("bytes{len}")));
+        let (_, source_args) = source.decompose_ty_app(db);
+        if source.adt_def(db) != Some(adt_ref.as_adt(db)) || args.len() != source_args.len() {
+            return Err(AbiTypeError::unsupported(
+                "ABI source and canonical `FixedBytes` shapes differ",
+            ));
         }
-        return Ok(None);
+        let (Some(&len_ty), Some(&source_len)) = (args.first(), source_args.first()) else {
+            return Err(AbiTypeError::unsupported(format!(
+                "unsupported ABI type `{}`: `FixedBytes` is missing its byte width",
+                ty.pretty_print(db)
+            )));
+        };
+        let len = fixed_bytes_len(db, ty, len_ty, source_len)?;
+        return Ok(Some(format!("bytes{len}")));
     }
 
     // Match Uint{N} or Int{N} where N is a valid Solidity bit width (8..=256, multiple of 8)
@@ -672,23 +694,55 @@ fn std_sol_compat_abi_type<'db>(
     let Ok(bits) = digits.parse::<u16>() else {
         return Ok(None);
     };
-    if (8..=256).contains(&bits) && bits.is_multiple_of(8) {
+    if (8..=256).contains(&bits)
+        && bits.is_multiple_of(8)
+        && is_lib_adt_at(
+            db,
+            adt_ref,
+            IngotKind::Std,
+            &format!("std::abi::sol::{name}"),
+        )
+    {
         Ok(Some(format!("{prefix}{bits}")))
     } else {
         Ok(None)
     }
 }
 
-fn fixed_bytes_len_to_string<'db>(
+fn fixed_bytes_len<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
-    source: TyId<'db>,
-) -> Result<Option<String>, AbiTypeError<'db>> {
-    let len = array_len_to_string(db, ty, source)?;
-    let Ok(len) = len.parse::<u16>() else {
-        return Ok(None);
-    };
-    Ok((1..=32).contains(&len).then(|| len.to_string()))
+    len_ty: TyId<'db>,
+    source_len: TyId<'db>,
+) -> Result<u16, AbiTypeError<'db>> {
+    match demand_concrete_array_length(db, len_ty, source_len) {
+        Ok(Some(value)) => {
+            if let Some(len) = value.to_u16()
+                && (1..=32).contains(&len)
+            {
+                Ok(len)
+            } else {
+                Err(AbiTypeError::unsupported(format!(
+                    "unsupported ABI type `{}`: `FixedBytes` width must be between 1 and 32, got {value}",
+                    ty.pretty_print(db)
+                )))
+            }
+        }
+        Err(ConcreteArrayLengthError::Invalid(cause)) => Err(AbiTypeError::InvalidConst {
+            message: cause.pretty_print(db),
+            cause,
+        }),
+        Err(ConcreteArrayLengthError::Mismatch) => Err(AbiTypeError::unsupported(format!(
+            "ABI source and canonical `FixedBytes` widths differ: `{}` vs `{}`",
+            source_len.pretty_print(db),
+            len_ty.pretty_print(db)
+        ))),
+        Ok(None) => Err(AbiTypeError::unsupported(format!(
+            "unsupported ABI type `{}`: `FixedBytes` width `{}` is not a concrete integer",
+            ty.pretty_print(db),
+            len_ty.pretty_print(db)
+        ))),
+    }
 }
 
 /// A selector signature literal such as `transfer(address,uint256)`, split
@@ -811,5 +865,50 @@ pub fn suggested_fe_type_for_sol_type(sol_ty: &str) -> Option<String> {
         Some(format!("{native_prefix}{bits}"))
     } else {
         Some(format!("std::abi::{wrapper_prefix}{bits}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::ty::ty_check::check_func_body;
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    #[test]
+    fn mismatched_concrete_lengths_report_disagreement() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "mismatched_lengths.fe".into(),
+            "fn pair(a: [u8; 2], b: [u8; 3]) { let _ = (a, b) }\n",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let func = find_func(&db, top_mod, "pair");
+        let (_, typed_body) = check_func_body(&db, func);
+        let arr_a = typed_body.binding_ty(&db, typed_body.param_binding(0).expect("param 0"));
+        let arr_b = typed_body.binding_ty(&db, typed_body.param_binding(1).expect("param 1"));
+
+        let err = semantic_ty_to_abi_desc_with_source(&db, ConcreteTypeView::new(arr_a, arr_b))
+            .expect_err("mismatched array lengths");
+        assert!(
+            matches!(
+                &err,
+                AbiTypeError::Unsupported(msg)
+                    if msg.contains("ABI source and canonical array lengths differ")
+            ),
+            "unexpected array mismatch error: {err:?}"
+        );
+
+        let (_, args_a) = arr_a.decompose_ty_app(&db);
+        let (_, args_b) = arr_b.decompose_ty_app(&db);
+        let err = fixed_bytes_len(&db, arr_a, args_a[1], args_b[1])
+            .expect_err("mismatched FixedBytes widths");
+        assert!(
+            matches!(
+                &err,
+                AbiTypeError::Unsupported(msg)
+                    if msg.contains("ABI source and canonical `FixedBytes` widths differ")
+            ),
+            "unexpected FixedBytes mismatch error: {err:?}"
+        );
     }
 }

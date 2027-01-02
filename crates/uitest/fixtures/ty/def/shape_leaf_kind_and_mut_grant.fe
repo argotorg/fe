@@ -1,0 +1,55 @@
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+trait HasShape {
+    shape Step
+}
+
+// Single bare and mode-wrapped type constructors in associated shape bindings
+// must report `3-0000`, with no fabricated `6-0039` on `ref` bounds.
+pub fn mut_bare_ctor<T: HasShape<Step<mut> = Opt>>() {}
+pub fn mut_ref_ctor<T: HasShape<Step<mut> = ref Opt>>() {}
+pub fn ref_ref_ctor<T: HasShape<Step<ref> = ref Opt>>() {}
+pub fn ref_bare_ctor<T: HasShape<Step<ref> = Opt>>() {}
+
+// Single bare and mode-wrapped const parameters in associated shape bindings
+// must report `3-0013`, with no fabricated `6-0039`.
+pub fn ref_ref_const<const N: usize, T: HasShape<Step<ref> = ref N>>() {}
+pub fn ref_bare_const<const N: usize, T: HasShape<Step<ref> = N>>() {}
+pub fn mut_ref_const<const N: usize, T: HasShape<Step<mut> = ref N>>() {}
+pub fn mut_bare_const<const N: usize, T: HasShape<Step<mut> = N>>() {}
+
+// Independently known `mut` siblings must still report `6-0039` alongside an
+// invalid sibling leaf.
+pub fn ref_tuple_mut_and_ctor<T: HasShape<Step<ref> = (mut u8, ref Opt)>>() {}
+pub fn ref_tuple_mut_and_oversized<T: HasShape<Step<ref> = (mut u8, ref String<32>)>>() {}
+
+// Impl definitions and trait defaults use `check_shape_value` too.
+struct S1 {}
+impl HasShape for S1 {
+    shape Step = Opt
+}
+
+struct S2 {}
+impl HasShape for S2 {
+    shape Step = ref Opt
+}
+
+struct S3<const N: usize> {}
+impl<const N: usize> HasShape for S3<N> {
+    shape Step = ref N
+}
+
+trait BadDefault {
+    shape Step = Opt
+}
+
+// Controls: valid star-kinded leaves, valid shape parameters at `mut`, and
+// real shape parameters at `ref` (which legitimately report `6-0039`).
+pub fn ok_ref_leaf<T: HasShape<Step<ref> = ref u8>>() {}
+pub fn ok_mut_leaf<T: HasShape<Step<mut> = u8>>() {}
+pub fn ok_mut_shape_param<shape S, T: HasShape<Step<mut> = S>>() {}
+pub fn real_ref_shape_param<shape S, T: HasShape<Step<ref> = S>>() {}
+pub fn ok_ref_assoc_shape<U: HasShape, T: HasShape<Step<ref> = U::Step<ref>>>() {}

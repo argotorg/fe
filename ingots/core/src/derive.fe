@@ -1,0 +1,25 @@
+use ingot::meta::{Code, Item, Where, empty}
+use ingot::reflect::Reflect
+
+/// Compile-time derivation protocol for `impl<...> Tr for T with (Provider)`.
+///
+/// Providers implement `Derive<trait Tr>`. The kind `K` is inferred from
+/// the trait's subject. It is `*` for ordinary types and `* -> *` for unary
+/// type constructors. The sealed `Reflect` capability permits three hooks.
+/// - `requires` emits additional `where` predicates checked on the derived impl header.
+/// - `interface` emits associated types and signature declarations visible during
+///   interface closure.
+/// - `derive` emits the full member implementations installed in `Stage::Prepared`.
+pub trait Derive<kind K, P: K -> Constraint> {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        empty<Where>()
+    }
+
+    fn interface(_ subject: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        empty<Item>()
+    }
+}

@@ -2,10 +2,10 @@ use std::convert::Infallible;
 
 use super::{
     Checkpoint, ErrProof, Parser, Recovery, define_scope,
-    expr::parse_expr,
-    param::GenericArgListScope,
+    expr::{parse_const_generic_expr, parse_expr},
+    param::{CallArgListScope, GenericArgListScope, TraitRefScope},
     parse_list,
-    path::{PathScope, is_path_segment},
+    path::{PathScope, is_paren_type_path, is_path_segment},
     token_stream::TokenStream,
 };
 use crate::{ExpectedKind, ParseError, SyntaxKind};
@@ -21,12 +21,34 @@ pub fn parse_type<S: TokenStream>(
         Some(
             SyntaxKind::MutKw | SyntaxKind::MaybeMutKw | SyntaxKind::RefKw | SyntaxKind::OwnKw,
         ) => parser.parse_cp(ModeTypeScope::new(false), checkpoint),
+        Some(SyntaxKind::LParen) if is_paren_type_path(parser) => {
+            parser.parse_cp(PathTypeScope::default(), checkpoint)
+        }
         Some(SyntaxKind::LParen) => parser.parse_cp(TupleTypeScope::default(), checkpoint),
         Some(SyntaxKind::LBracket) => parser.parse_cp(ArrayTypeScope::default(), checkpoint),
+        Some(SyntaxKind::TraitKw) => parser.parse_cp(TraitFamilyTypeScope::default(), checkpoint),
+        Some(SyntaxKind::IfKw | SyntaxKind::MatchKw) => {
+            parser.parse_cp(ExprTypeScope::default(), checkpoint)
+        }
         Some(SyntaxKind::Not) => parser
             .parse_cp(NeverTypeScope::default(), checkpoint)
             .map_err(|e| e.into()),
-        _ => parser.parse_cp(PathTypeScope::default(), checkpoint),
+        Some(SyntaxKind::Dollar)
+            if !super::expr_atom::quote_hole_followed_by(
+                parser,
+                &[SyntaxKind::Colon2, SyntaxKind::Lt],
+            ) =>
+        {
+            parser.parse_cp(super::expr_atom::QuoteHoleTypeScope::default(), checkpoint)
+        }
+        _ => {
+            let cp = parser.parse_cp(PathTypeScope::default(), checkpoint)?;
+            if parser.current_kind() == Some(SyntaxKind::LParen) {
+                parser.parse_cp(CallTypeScope::default(), Some(cp))
+            } else {
+                Ok(cp)
+            }
+        }
     }
 }
 
@@ -51,10 +73,34 @@ pub(crate) fn is_type_start(kind: SyntaxKind) -> bool {
         | SyntaxKind::Star2
         | SyntaxKind::SelfTypeKw
         | SyntaxKind::LParen
-        | SyntaxKind::LBracket => true,
+        | SyntaxKind::LBracket
+        | SyntaxKind::TraitKw
+        | SyntaxKind::IfKw
+        | SyntaxKind::MatchKw
+        | SyntaxKind::Dollar => true,
         SyntaxKind::MutKw | SyntaxKind::MaybeMutKw | SyntaxKind::RefKw | SyntaxKind::OwnKw => true,
         kind if is_path_segment(kind) => true,
         _ => false,
+    }
+}
+
+define_scope!(TraitFamilyTypeScope, TraitFamilyType);
+impl super::Parse for TraitFamilyTypeScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.bump_expected(SyntaxKind::TraitKw);
+        // A trait is named by a path. A qualified type, `<u8 as Eq>`, names none.
+        if parser.current_kind() == Some(SyntaxKind::Lt) {
+            return parser.or_recover(|parser| {
+                Err(ParseError::expected(
+                    &[SyntaxKind::TraitRef],
+                    None,
+                    parser.end_of_prev_token,
+                ))
+            });
+        }
+        parser.parse_or_recover(TraitRefScope::default())
     }
 }
 
@@ -104,14 +150,15 @@ impl super::Parse for ModeTypeScope {
     }
 }
 
-define_scope!(pub(crate) PathTypeScope , PathType);
+define_scope!(pub(crate) PathTypeScope { no_computed_root: bool }, PathType);
 impl super::Parse for PathTypeScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        let path_scope = PathScope::new(false, self.no_computed_root);
         parser.or_recover(|p| {
-            p.parse(PathScope::default()).map_err(|_| {
+            p.parse(path_scope).map_err(|_| {
                 ParseError::expected(&[SyntaxKind::PathType], None, p.end_of_prev_token)
             })
         })?;
@@ -119,6 +166,29 @@ impl super::Parse for PathTypeScope {
         if parser.current_kind() == Some(SyntaxKind::Lt) {
             parser.parse(GenericArgListScope::default())?;
         }
+        Ok(())
+    }
+}
+
+define_scope!(pub(crate) CallTypeScope, CallType);
+impl super::Parse for CallTypeScope {
+    type Error = Recovery<ErrProof>;
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.set_newline_as_trivia(false);
+        parser.parse(CallArgListScope::default())?;
+        if parser.current_kind() == Some(SyntaxKind::Lt) {
+            parser.parse(GenericArgListScope::default())?;
+        }
+        Ok(())
+    }
+}
+
+define_scope!(ExprTypeScope, ExprType);
+impl super::Parse for ExprTypeScope {
+    type Error = Recovery<ErrProof>;
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.set_newline_as_trivia(false);
+        parse_const_generic_expr(parser)?;
         Ok(())
     }
 }
@@ -133,6 +203,9 @@ impl super::Parse for TupleTypeScope {
             SyntaxKind::TupleType,
             (SyntaxKind::LParen, SyntaxKind::RParen),
             |parser| {
+                if super::expr_atom::at_spread_hole(parser) {
+                    return parser.parse(super::expr_atom::QuoteHoleTypeScope::new(true));
+                }
                 parse_type(parser, None)?;
                 Ok(())
             },

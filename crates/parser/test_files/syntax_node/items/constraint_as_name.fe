@@ -1,0 +1,11 @@
+trait Constraint {}
+
+struct S<Constraint> {}
+
+fn bounded<T: Constraint, U: Constraint + Other>() where T: Constraint {}
+
+impl Constraint for S<u8> {}
+
+fn arguments(Constraint: u8) -> Constraint {
+    let Constraint = 1
+}

@@ -4,18 +4,21 @@ use crate::core::hir_def::{
     BindingMarker, Func, IdentId, IntegerId, ItemKind, LitKind, Partial, Pat, PatId, PathId,
     TupleTypeId, VariantKind, scope_graph::ScopeId,
 };
+use crate::semantic::RecvArmView;
 use crate::span::{DynLazySpan, HirOrigin};
 use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, path::RecordInitChecker,
+    BodyOwner, BodyPathSite, ConstRef, PathUse, RecordLike, TyChecker,
+    env::{LocalBinding, PatBindingMode},
+    path::RecordInitChecker,
 };
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes, PathResError,
-        ResolvedVariant, resolve_ident_to_bucket,
+        EarlyNameQueryId, ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes,
+        PathResError, QueryDirective, ResolvedVariant,
     },
     semantic::{
         EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
@@ -24,9 +27,7 @@ use crate::analysis::{
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{
-            LoweringContext, instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure,
-        },
+        const_ty::invalid_cause_from_eval_failure,
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -34,7 +35,7 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-        ty_def::{InvalidCause, Kind, TyFlags, TyId, TyVarSort},
+        ty_def::{BorrowKind, InvalidCause, Kind, TyFlags, TyId, TyVarSort},
         visitor::collect_flags,
     },
 };
@@ -66,6 +67,17 @@ fn is_generated_func<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_refutable_pat(
+        &mut self,
+        pat: PatId,
+        expected: TyId<'db>,
+    ) -> PatCheckResult<'db> {
+        let previous = std::mem::replace(&mut self.refutable_pattern, true);
+        let result = self.check_pat(pat, expected);
+        self.refutable_pattern = previous;
+        result
+    }
+
     pub(super) fn check_pat(&mut self, pat: PatId, expected: TyId<'db>) -> PatCheckResult<'db> {
         let Partial::Present(pat_data) = pat.data(self.db, self.body()) else {
             return self.finish_pat_check(
@@ -78,9 +90,14 @@ impl<'db> TyChecker<'db> {
 
         match pat_data {
             Pat::WildCard => {
-                let ty_var = self.table.new_var(TyVarSort::General, &Kind::Star);
+                let expected_resolved = expected.fold_with(self.db, &mut self.table);
+                let ty = if expected_resolved.is_never(self.db) {
+                    expected_resolved
+                } else {
+                    self.table.new_var(TyVarSort::General, &Kind::Star)
+                };
                 let analysis = self.ready_wildcard(expected, None);
-                self.finish_pat_check(pat, expected, ty_var, analysis)
+                self.finish_pat_check(pat, expected, ty, analysis)
             }
 
             Pat::Rest => {
@@ -99,8 +116,8 @@ impl<'db> TyChecker<'db> {
             Pat::Record(..) => self.check_record_pat(pat, pat_data, expected),
 
             Pat::Or(lhs_pat, rhs_pat) => {
-                let lhs = self.check_pat(*lhs_pat, expected);
-                let rhs = self.check_pat(*rhs_pat, expected);
+                let lhs = self.check_refutable_pat(*lhs_pat, expected);
+                let rhs = self.check_refutable_pat(*rhs_pat, expected);
                 let analysis =
                     if self.pattern_binds_any(*lhs_pat) || self.pattern_binds_any(*rhs_pat) {
                         self.push_diag(BodyDiag::BindingsInOrPat(pat.span(self.body()).into()));
@@ -265,6 +282,8 @@ impl<'db> TyChecker<'db> {
                     ..
                 } => LitKind::Bool(*flag),
                 SemConstValue::Unit
+                | SemConstValue::Type(_)
+                | SemConstValue::Meta { .. }
                 | SemConstValue::Description(..)
                 | SemConstValue::Tuple { .. }
                 | SemConstValue::Struct { .. }
@@ -283,6 +302,11 @@ impl<'db> TyChecker<'db> {
                 // failure can depend on the generic arguments of this use,
                 // as `G<0>::C` does with `const C: u256 = 1 / N`.
                 let cause = invalid_cause_from_eval_failure(self.db, owner, failure);
+                if matches!(cause, InvalidCause::PendingDependency(..)) {
+                    self.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return PatternAnalysisStatus::Invalid;
+                }
                 match TyId::invalid(self.db, cause).emit_diag(self.db, primary.clone()) {
                     Some(fault) => {
                         self.push_diag(TyDiagCollection::from(TyLowerDiag::RevealedConstFault {
@@ -393,6 +417,17 @@ impl<'db> TyChecker<'db> {
         let Pat::Tuple(pat_tup) = pat_data else {
             unreachable!()
         };
+        let expected = if let Some(ty) = self.body().quote_info(self.db).tuple_patterns.get(&pat) {
+            let ty = crate::analysis::ty::ty_lower::lower_hir_ty(
+                self.db,
+                *ty,
+                self.env.scope(),
+                self.env.assumptions(),
+            );
+            self.equate_ty(ty, expected, pat.span(self.body()).into())
+        } else {
+            expected
+        };
         // Against an invalid type, the elements are invalid too, so they do
         // not report unknown types of their own.
         if expected.invalid_cause(self.db).is_some() {
@@ -486,7 +521,29 @@ impl<'db> TyChecker<'db> {
             let named = if generated {
                 None
             } else {
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                let query =
+                    EarlyNameQueryId::new(self.db, name, self.env.scope(), QueryDirective::new());
+                let bucket = match crate::core::meta_pending::lookup_pattern(
+                    self.db,
+                    query,
+                    self.refutable_pattern,
+                ) {
+                    Ok(bucket) => bucket,
+                    Err(module) => {
+                        let reason =
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule;
+                        self.defer_path(*path, module);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(
+                                self.db,
+                                InvalidCause::PendingDependency(reason, Some(module)),
+                            ),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
+                };
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {
@@ -548,17 +605,18 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let res = self.resolve_path(
             *path,
-            true,
+            PathUse::Value,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         );
 
         let (actual, analysis) = match res {
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty) | PathRes::Func(ty)) => {
+            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty)) => {
                 let record_like = RecordLike::from_ty(ty);
                 // Tuple structs must be destructured with `Name(..)`.
                 if record_like.is_record(self.db) || ty.as_tuple_struct(self.db).is_some() {
@@ -620,6 +678,23 @@ impl<'db> TyChecker<'db> {
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {
+                    let cx = crate::analysis::ty::trait_resolution::TraitSolveCx::new(
+                        self.db,
+                        self.env.scope(),
+                    )
+                    .with_assumptions(self.env.assumptions());
+                    if let crate::analysis::ty::trait_resolution::Selection::PendingDependency(
+                        reason,
+                    ) = cx.select_impl(self.db, inst)
+                    {
+                        self.env.defer_for(reason);
+                        return self.finish_pat_check(
+                            pat,
+                            expected,
+                            TyId::invalid(self.db, InvalidCause::PendingDependency(reason, None)),
+                            PatternAnalysisStatus::Invalid,
+                        );
+                    }
                     let instantiated = ty_binder.instantiate(self.db, inst.args(self.db));
                     let ty = self.table.instantiate_to_term(instantiated);
                     let cref = ConstRef::TraitConst {
@@ -642,13 +717,9 @@ impl<'db> TyChecker<'db> {
             }
 
             Ok(PathRes::InherentConst(recv_ty, impl_, name)) => {
-                if let Some(ty) = instantiate_inherent_const_decl_ty(
-                    self.db,
-                    &mut self.table,
-                    impl_,
-                    recv_ty,
-                    name,
-                ) {
+                if let Some(ty) =
+                    self.check_inherent_const(impl_, recv_ty, name, span.clone().into())
+                {
                     let cref = ConstRef::InherentConst(InherentConstUse::new(
                         self.env.scope(),
                         self.env.assumptions(),
@@ -877,26 +948,36 @@ impl<'db> TyChecker<'db> {
         self.finish_pat_check(pat, expected, semantic_ty, analysis)
     }
 
+    fn normalize_pattern_path(&mut self, res: PathRes<'db>) -> PathRes<'db> {
+        match res {
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                PathRes::Ty(self.normalize_nominal_receiver(ty))
+            }
+            other => other,
+        }
+    }
+
     fn resolve_tuple_variant_pat(
         &mut self,
         pat: PatId,
         path: PathId<'db>,
     ) -> TupleVariantResolution<'db> {
         let span = pat.span(self.body()).into_path_tuple_pat();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         match self.resolve_path(
             path,
-            true,
+            PathUse::Value,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
-            Ok(res) => match res {
+            Ok(res) => match self.normalize_pattern_path(res) {
                 PathRes::Ty(ty) if ty.as_tuple_struct(self.db).is_some() => {
                     TupleVariantResolution::TupleStruct(ty)
                 }
                 PathRes::Ty(ty)
-                | PathRes::TyAlias(_, ty)
+                | PathRes::TyAlias(_, ty, _)
                 | PathRes::Func(ty)
                 | PathRes::Const(_, ty)
                 | PathRes::TraitConst(ty, ..)
@@ -1043,17 +1124,19 @@ impl<'db> TyChecker<'db> {
 
         // The record the pattern names, with its type, or the diagnostic for
         // a path that names no record.
-        let lowering_cx = LoweringContext::new();
-        let (actual, record_like) = match self.resolve_path(
-            *path,
-            true,
-            span.clone().path(),
-            span.clone().into(),
-            &lowering_cx,
-        ) {
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty))
-                if RecordLike::from_ty(ty).is_record(self.db) =>
-            {
+        let lowering_cx = self.operand_lowering_context();
+        let (actual, record_like) = match self
+            .resolve_path(
+                *path,
+                PathUse::Value,
+                span.clone().path(),
+                span.clone().into(),
+                BodyPathSite::Pat(self.body(), pat),
+                &lowering_cx,
+            )
+            .map(|res| self.normalize_pattern_path(res))
+        {
+            Ok(PathRes::Ty(ty)) if RecordLike::from_ty(ty).is_record(self.db) => {
                 let (semantic_ty, record_ty) = self.equate_nominal_pat_ty(ty, expected, pat_span);
                 (semantic_ty, Some(RecordLike::Type(record_ty)))
             }
@@ -1082,7 +1165,7 @@ impl<'db> TyChecker<'db> {
                         Some(RecordLike::from_variant(variant)),
                     ),
                     PathRes::Ty(ty)
-                    | PathRes::TyAlias(_, ty)
+                    | PathRes::TyAlias(_, ty, _)
                     | PathRes::Func(ty)
                     | PathRes::Const(_, ty)
                     | PathRes::TraitConst(ty, ..)
@@ -1107,7 +1190,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let analysis = match record_like {
-            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual),
+            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual, None),
             None => {
                 self.check_unknown_record_pat_fields(pat);
                 PatternAnalysisStatus::Invalid
@@ -1123,6 +1206,7 @@ impl<'db> TyChecker<'db> {
     /// the recv block reports.
     pub(super) fn check_recv_arm_pat(
         &mut self,
+        arm: RecvArmView<'db>,
         pat: PatId,
         expected: TyId<'db>,
     ) -> PatCheckResult<'db> {
@@ -1142,7 +1226,7 @@ impl<'db> TyChecker<'db> {
             ),
             Partial::Present(Pat::Record(..)) if record_like.is_record(self.db) => (
                 expected,
-                self.check_record_pat_fields(record_like, pat, expected),
+                self.check_record_pat_fields(record_like, pat, expected, Some(arm)),
             ),
             Partial::Present(Pat::Record(..)) => {
                 self.check_unknown_record_pat_fields(pat);
@@ -1179,6 +1263,7 @@ impl<'db> TyChecker<'db> {
         record_like: RecordLike<'db>,
         pat: PatId,
         semantic_ty: TyId<'db>,
+        recv: Option<RecvArmView<'db>>,
     ) -> PatternAnalysisStatus {
         let Partial::Present(Pat::Record(_, fields)) = pat.data(self.db, self.body()) else {
             unreachable!()
@@ -1223,7 +1308,34 @@ impl<'db> TyChecker<'db> {
                 };
             let field_idx = label.and_then(|label| record_like.record_field_idx(hir_db, label));
 
-            let result = rec_checker.tc.check_pat(field_pat.pat, expected);
+            let binding = field_pat.pat;
+            let result = if let Some(arm) = recv
+                && matches!(
+                    binding.data(hir_db, rec_checker.tc.body()),
+                    Partial::Present(Pat::Path(_, BindingMarker::Ref))
+                )
+                && arm.has_generated_decoder(hir_db)
+                && !expected.has_invalid(hir_db)
+            {
+                let view = arm.field_view_ty(hir_db, expected).unwrap_or_else(|| {
+                    rec_checker.tc.push_diag(BodyDiag::MissingRecvView {
+                        primary: binding.span(rec_checker.tc.body()).into(),
+                        ty: expected,
+                    });
+                    TyId::invalid(hir_db, InvalidCause::Other)
+                });
+                let result = rec_checker.tc.check_pat(binding, view);
+                rec_checker.tc.env.set_pat_binding_mode(
+                    binding,
+                    PatBindingMode::Access {
+                        kind: BorrowKind::Ref,
+                        authority: false,
+                    },
+                );
+                result
+            } else {
+                rec_checker.tc.check_pat(binding, expected)
+            };
             if let Some(field_idx) = field_idx {
                 field_status_by_idx.insert(field_idx, result.analysis);
             }

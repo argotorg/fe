@@ -15,6 +15,7 @@ use super::option::Option
 use super::panic_code
 use super::panics::PANIC_ASSERT
 use super::ptr::{self, MemArray, MemBuffer, MemSlice, MemSpan}
+use super::string::StringBytes
 
 /// Text the parsers read in place, and a span's searches look for: a
 /// literal, a `String<N>`, a `DynString`, a `MemSpan` or a `MemBuffer`.
@@ -27,16 +28,15 @@ pub trait Text {
     /// `text_len()` on zero. `offset` is below `text_len()`.
     fn text_word_at(self, _ offset: usize) -> u256 {
         let len = self.text_len()
+        if offset >= len { return 0 }
+        let remaining = len - offset
         var word: u256 = 0
         var i: usize = 0
-        while i < 32 {
-            word <<= 8
-            if offset + i < len {
-                word |= self.text_byte(offset + i) as u256
-            }
+        while i < 32 && i < remaining {
+            word = (word << 8) | (self.text_byte(offset + i) as u256)
             i += 1
         }
-        word
+        word << (((32 - i) * 8) as u256)
     }
 
     /// Whether the text is the bytes of `span` from `offset` on, of which
@@ -56,8 +56,11 @@ pub trait Text {
     /// The first match in `span` at or after `from`.
     fn text_find(self, _ span: MemSpan, from: usize) -> Option<usize> {
         let len = self.text_len()
+        let end = span.len()
+        if len > end { return Option::None }
+        let last = end - len
         var offset = from
-        while offset + len <= span.len() {
+        while offset <= last {
             if self.text_matches_at(span, offset) {
                 return Option::Some(offset)
             }
@@ -870,6 +873,11 @@ impl<P: Pattern> Driver for Split<P> {
     }
 
     fn next(self, _ base: MemSpan, _ s: (usize, usize)) -> (usize, usize) {
+        // No separator followed the final part. End the traversal without
+        // adding a possibly enormous pattern length to the span length.
+        if s.1 == base.len() {
+            return (base.len() + 1, base.len())
+        }
         part_from(base, self.separator, start: s.1 + self.separator.pattern_len())
     }
 
@@ -923,13 +931,14 @@ fn part_from<P: Pattern>(_ text: MemSpan, _ separator: P, start: usize) -> (usiz
 // avoids most of the word reads.
 fn find_word(_ text: MemSpan, word: u256, len: usize, from: usize) -> Option<usize> {
     let end = text.len()
-    if len == 0 && from <= end {
-        return Option::Some(from)
-    }
+    if len > end { return Option::None }
+    let last = end - len
+    if from > last { return Option::None }
+    if len == 0 { return Option::Some(from) }
     let base = text.ptr()
     let first: u8 = (word >> 248).downcast_truncate()
     var offset = from
-    while offset + len <= end {
+    while offset <= last {
         let at = ptr::offset_bytes(base, offset)
         if unsafe { *at } == first && unsafe { ptr::read_padded_word(at, len) } == word {
             return Option::Some(offset)

@@ -1,0 +1,10 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/trait_family_kind_parens.fe
+---
+struct A<G: (Constraint)> {}
+struct B<P: * -> (Constraint)> {}
+struct C<F: (Constraint) -> *> {}
+struct D<G> where G: (Constraint) {}
+struct E<F: Constraint -> *> {}

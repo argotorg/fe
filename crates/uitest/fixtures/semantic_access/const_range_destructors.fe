@@ -1,0 +1,71 @@
+use core::ops::Drop
+use core::range::{Bound, Known, Range, Unknown}
+
+struct Token {
+    id: u256,
+}
+
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+struct Plain {
+    v: usize,
+}
+
+struct DropBound {}
+impl Bound for DropBound {
+    type Repr = Token
+}
+
+// Accepted: conditional `Copy` on `Range` when both bounds are `Copy`.
+const fn drop_copy_range<S: Bound, E: Bound>(_ r: own Range<S, E>)
+    where S::Repr: Copy, E::Repr: Copy
+{}
+
+// Accepted: non-`Copy` trivial local constructed inside a const range loop.
+const fn range_with_plain_local() -> usize {
+    var total: usize = 0
+    for i in 0..3 {
+        let p = Plain { v: i }
+        total += p.v
+    }
+    total
+}
+
+// Accepted: concrete zero-sized and `usize` ranges are `Copy` and trivial.
+const fn use_concrete_ranges(_ dyn_r: own Range<Unknown, Known<4>>) {
+    let static_r: Range<Known<0>, Known<4>> = 0..4
+    drop_copy_range(static_r)
+    drop_copy_range(dyn_r)
+}
+
+// Rejected: local `Drop` value inside a const range loop.
+const fn range_with_drop_local() -> usize {
+    var count: usize = 0
+    for i in 0..3 {
+        let _t = Token { id: i as u256 }
+        count += 1
+    }
+    count
+}
+
+// Rejected: local `Drop` value inside a const range loop with early break/return.
+const fn range_with_drop_early_exit(_ stop: bool) -> usize {
+    for i in 0..4 {
+        let _t = Token { id: i as u256 }
+        if stop {
+            return i
+        }
+        if i == 2 {
+            break
+        }
+    }
+    0
+}
+
+// Rejected: `Range` carrying a `Drop` bound representation cannot be dropped in const.
+const fn drop_noncopy_drop_range(_ r: own Range<DropBound, DropBound>) {}
+
+// Rejected: generic `Range<S, E>` without `Copy` bounds has unresolved destructor status.
+const fn drop_generic_range<S: Bound, E: Bound>(_ r: own Range<S, E>) {}

@@ -12,8 +12,8 @@ use crate::{
 use salsa::SalsaValue;
 
 use super::{
-    BodyOwner, EffectParamSite, ExprProp, LocalBinding, TraitObligationOutcome, TyChecker,
-    ValuePathRef,
+    BodyOwner, BodyPathSite, EffectParamSite, ExprProp, LocalBinding, TraitObligationOutcome,
+    TyChecker, ValuePathRef,
     env::{ClosureExpectation, func_declared_bounds, func_signature},
 };
 use crate::analysis::{
@@ -24,7 +24,8 @@ use crate::analysis::{
         corelib::resolve_lib_func_path,
         diagnostics::{BodyDiag, FuncBodyDiag},
         evidence::{
-            EvidenceId, EvidenceList, declared_bound_evidence, instantiated_selection, prove,
+            EvidenceId, EvidenceList, declared_bound_evidence, instantiated_selection,
+            prove_reporting,
         },
         fold::{TyFoldable, TyFolder},
         generic_defaults::{DefaultApplication, GenericArgError},
@@ -33,12 +34,10 @@ use crate::analysis::{
         shape::Shape,
         trait_def::{AssocBinding, ResolvedMethodInstance, TraitInstId},
         trait_resolution::{
-            TraitSolveCx, check_trait_inst_wf, constraint::collect_func_decl_constraints,
+            PendingReason, TraitSolveCx, check_trait_inst_wf,
+            constraint::collect_func_decl_constraints,
         },
-        ty_def::{
-            BorrowKind, InvalidCause, Kind, ShapeCon, StringFallback, TyBase, TyData, TyFlags,
-            TyId, TyVarSort,
-        },
+        ty_def::{BorrowKind, InvalidCause, Kind, ShapeCon, TyBase, TyData, TyFlags, TyId},
         ty_error::emit_invalid_ty_error,
         ty_lower::{CompleteSubst, collect_generic_params, lower_generic_arg_list},
         visitor::{TyVisitable, TyVisitor, collect_flags},
@@ -58,7 +57,7 @@ pub(super) enum CallGenericArgUnifyError<'db> {
 #[derive(Clone, Copy)]
 pub(super) enum CallGenericArgPhase {
     Probe,
-    Check,
+    Check(ExprId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -285,7 +284,10 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     mut unify_arg: impl FnMut(&mut TyChecker<'db>, usize, TyId<'db>, &mut TyId<'db>) -> bool,
 ) -> Result<(), CallGenericArgUnifyError<'db>> {
     let db = tc.db;
-    let lowering_cx = LoweringContext::new();
+    let lowering_cx = match phase {
+        CallGenericArgPhase::Probe => LoweringContext::new(),
+        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
+    };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
     let given = args.data(db);
@@ -301,43 +303,63 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     // stays the inference variable the callee was instantiated with, as does
     // an omitted parameter without a default; one with a default takes it.
     let inferred = &callable.generic_args[offset..];
-    let mut provided: Vec<_> =
-        lower_generic_arg_list(db, args, tc.env.scope(), tc.env.assumptions(), &lowering_cx)
-            .into_iter()
-            .zip(given)
-            .zip(inferred)
-            .map(|((lowered, arg), &var)| match arg {
-                GenericArg::Infer => var,
-                _ => lowered,
-            })
-            .collect();
+    let mut provided: Vec<_> = lower_generic_arg_list(
+        db,
+        args,
+        Some(callable.callable_def.generic_owner()),
+        tc.env.scope(),
+        tc.env.assumptions(),
+        &lowering_cx,
+    )
+    .into_iter()
+    .zip(given)
+    .zip(inferred)
+    .map(|((lowered, arg), &var)| match arg {
+        GenericArg::Infer => var,
+        _ => lowered,
+    })
+    .collect();
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());
             let required = param_set.required_explicit_param_count(db);
             provided.extend_from_slice(&inferred[given_count.min(required)..required]);
             param_set
-                .complete_args(
+                .complete_call_args(
                     db,
                     &callable.generic_args[..offset],
                     &provided,
                     match phase {
-                        CallGenericArgPhase::Probe => {
-                            DefaultApplication::StructuralMetadata(&lowering_cx)
-                        }
-                        CallGenericArgPhase::Check => {
+                        CallGenericArgPhase::Probe => DefaultApplication::CallProbe(&lowering_cx),
+                        CallGenericArgPhase::Check(_) => {
                             DefaultApplication::CheckedMetadata(&lowering_cx)
                         }
                     },
+                    &mut tc.table,
                 )
-                .map_err(CallGenericArgUnifyError::InvalidArgument)?
+                .map_err(CallGenericArgUnifyError::InvalidArgument)
         }
         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_) => {
             provided.extend_from_slice(&inferred[given_count..]);
-            provided
+            Ok(provided)
         }
     };
+    if let CallGenericArgPhase::Check(expr) = phase {
+        let site = BodyPathSite::Expr(tc.body(), expr);
+        tc.env
+            .register_path_formed_types(site, lowering_cx.take_formed_types());
+        tc.env
+            .const_dependencies
+            .extend(lowering_cx.take_const_dependencies());
+    }
+    let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
+    if matches!(phase, CallGenericArgPhase::Probe)
+        && completed_args.iter().any(|arg| arg.has_pending(db))
+    {
+        tc.env
+            .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+    }
 
     for (idx, (completed, current)) in completed_args
         .into_iter()
@@ -363,6 +385,11 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
 pub struct CallParam<'db> {
     pub label: Option<IdentId<'db>>,
     pub shape: Shape<'db>,
+}
+
+pub(super) struct UnresolvedSpread<'db> {
+    pub prefix: Vec<CallParam<'db>>,
+    pub shape: TyId<'db>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -551,8 +578,17 @@ impl<'db> Callable<'db> {
         &mut self,
         db: &'db dyn HirAnalysisDb,
         solve_cx: TraitSolveCx<'db>,
+        pending: &mut Option<PendingReason>,
     ) {
-        self.evidence = self.trait_inst.and_then(|inst| prove(db, solve_cx, inst));
+        self.evidence = self
+            .trait_inst
+            .and_then(|inst| prove_reporting(db, solve_cx, inst, pending));
+    }
+
+    /// Installs an already-constructed proof for the call's trait goal without
+    /// repeating top-level trait selection.
+    pub(crate) fn set_evidence(&mut self, evidence: Option<EvidenceId<'db>>) {
+        self.evidence = evidence;
     }
 
     /// The checker's proof of the call's trait goal.
@@ -699,13 +735,13 @@ impl<'db> Callable<'db> {
 
     /// The parameters the call passes arguments to, at its mode: those the
     /// callee declares, with a spread expanded into those its instantiated
-    /// shape lists once `resolve` resolves it. The shape is the error if it
-    /// is no parameter list.
+    /// shape lists once `resolve` resolves it. If expansion is unresolved,
+    /// retain the known fixed parameters with the unresolved shape.
     pub(super) fn params_resolving(
         &self,
         db: &'db dyn HirAnalysisDb,
         resolve: impl FnOnce(TyId<'db>) -> TyId<'db>,
-    ) -> Result<Vec<CallParam<'db>>, TyId<'db>> {
+    ) -> Result<Vec<CallParam<'db>>, UnresolvedSpread<'db>> {
         let def = self.callable_def;
         let (declared, spread) = def.param_shapes(db, self.mode);
         let mut params: Vec<_> = declared
@@ -720,7 +756,12 @@ impl<'db> Callable<'db> {
         if let Some(spread) = spread {
             let shape = spread.instantiate(db, &self.generic_args);
             let shape = resolve(self.normalize_with_trait_evidence(db, shape));
-            let listed = shape.as_params_shape(db).ok_or(shape)?;
+            let Some(listed) = shape.as_params_shape(db) else {
+                return Err(UnresolvedSpread {
+                    prefix: params,
+                    shape,
+                });
+            };
             params.extend(
                 listed
                     .into_iter()
@@ -738,6 +779,7 @@ impl<'db> Callable<'db> {
     pub(super) fn unify_generic_args(
         &mut self,
         tc: &mut TyChecker<'db>,
+        expr: ExprId,
         args: GenericArgListId<'db>,
         span: LazyGenericArgListSpan<'db>,
     ) -> bool {
@@ -745,7 +787,7 @@ impl<'db> Callable<'db> {
             self,
             tc,
             args,
-            CallGenericArgPhase::Check,
+            CallGenericArgPhase::Check(expr),
             |tc, idx, given, current| {
                 *current = tc.equate_ty(given, *current, span.clone().arg(idx).into());
                 true
@@ -763,6 +805,11 @@ impl<'db> Callable<'db> {
             }
             Err(CallGenericArgUnifyError::UnificationFailed) => false,
             Err(CallGenericArgUnifyError::InvalidArgument(error)) => {
+                if matches!(error.cause, InvalidCause::PendingDependency(..)) {
+                    tc.env
+                        .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
+                    return false;
+                }
                 // Invalid declarations are diagnosed once, at their default.
                 if error.diagnostic_owner.is_none() {
                     let error_span = if error.from_default {
@@ -784,6 +831,7 @@ impl<'db> Callable<'db> {
     pub(super) fn check_args(
         &mut self,
         tc: &mut TyChecker<'db>,
+        expr: ExprId,
         call_args: &[HirCallArg<'db>],
         span: LazyCallArgListSpan<'db>,
         receiver: Option<(ExprId, ExprProp<'db>)>,
@@ -792,6 +840,7 @@ impl<'db> Callable<'db> {
         let db = tc.db;
 
         let Some(params) = tc.call_params(self, span.clone().into()) else {
+            tc.env.reject_expr_for_lowering(expr);
             return;
         };
         let expected_arity = params.len();
@@ -811,6 +860,7 @@ impl<'db> Callable<'db> {
                 expected: expected_arity,
             };
             tc.push_diag(diag);
+            tc.env.reject_expr_for_lowering(expr);
             return;
         }
 
@@ -830,6 +880,7 @@ impl<'db> Callable<'db> {
         };
 
         for (i, hir_arg) in call_args.iter().enumerate() {
+            let already_typed = already_typed && tc.env.typed_expr(hir_arg.expr).is_some();
             let arg_idx = if has_receiver { i + 1 } else { i };
             // An extra argument of a variadic call takes its own type.
             let Some(param) = params.get(arg_idx) else {
@@ -850,11 +901,12 @@ impl<'db> Callable<'db> {
             let expected_hint = self
                 .compile_time_string_literal_arg_expected(tc, hir_arg.expr, param_ty)
                 .or_else(|| {
-                    matches!(
+                    let norm_param = tc.normalize_ty(param_ty);
+                    (matches!(
                         self.callable_def,
                         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_)
-                    )
-                    .then(|| tc.normalize_ty(param_ty))
+                    ) || norm_param.is_type_val(db).is_some())
+                    .then_some(norm_param)
                 });
             if !already_typed
                 && matches!(
@@ -876,13 +928,25 @@ impl<'db> Callable<'db> {
                     tc.env.expect_closure(hir_arg.expr, expectation);
                 }
             }
-            args.push(CallArg::from_hir_arg(
+            // Infer the operand at its own kind. Only the call sees opaque
+            // Type, so a block and its tail still have the same precise type.
+            let reflected = matches!(param_ty.is_type_val(db), Some(Kind::Star))
+                && matches!(self.callable_def, CallableDef::Func(func)
+                    if crate::analysis::ty::corelib::reflected_type_input(db, func, arg_idx));
+            let result = reflected.then(|| tc.fresh_ty());
+            let previous = std::mem::replace(&mut tc.reflected_type_input, result);
+            let mut arg = CallArg::from_hir_arg(
                 tc,
                 hir_arg,
                 span.clone().arg(i),
                 already_typed,
-                expected_hint,
-            ));
+                result.or(expected_hint),
+            );
+            tc.reflected_type_input = previous;
+            if reflected && tc.normalize_ty(arg.expr_prop.ty).is_type_val(db).is_some() {
+                arg.expr_prop.ty = param_ty;
+            }
+            args.push(arg);
         }
 
         // No parameter names an extra argument, and the finalizer checks
@@ -923,33 +987,39 @@ impl<'db> Callable<'db> {
 
             // A concrete caller knows a shape the callee names opaquely:
             // `take<Pair>(p.at())` passes `Pair`'s step.
+            let had_type_eval = param.shape.erased_ty(db).contains_type_eval(db);
             let shape = param.shape.map_tys(db, &mut |ty| tc.normalize_ty(ty));
             let expected = tc.normalize_ty(shape.erased_ty(db));
-            let given_ty = tc.normalize_ty(given.expr_prop.ty);
-            let given_string_source_ty = given.expr_prop.binding.map_or(given_ty, |binding| {
-                tc.normalize_ty(tc.env.lookup_binding_ty(&binding))
-            });
-            let mut actual = if matches!(self.callable_def, CallableDef::Func(func) if func.is_const(db))
-                && expected.is_ty_var(db)
-                && let TyData::TyVar(var) = given_string_source_ty.base_ty(db).data(db)
-                && let TyVarSort::String {
-                    min_len,
-                    fallback: StringFallback::Fixed,
-                } = var.sort
-            {
-                let fixed_string_ty = TyId::string_with_len(db, min_len);
-                if let Some(binding) = given.expr_prop.binding {
-                    tc.equate_ty(
-                        tc.env.lookup_binding_ty(&binding),
-                        fixed_string_ty,
-                        given.expr_span.clone(),
-                    );
+            if expected.has_invalid(db) {
+                let is_ctor = matches!(
+                    self.callable_def,
+                    CallableDef::StructCtor(_) | CallableDef::VariantCtor(_)
+                );
+                if had_type_eval || is_ctor {
+                    tc.env.reject_expr_for_lowering(expr);
+                    let declared_invalid = self
+                        .callable_def
+                        .param_shapes(db, self.mode)
+                        .0
+                        .into_iter()
+                        .nth(i)
+                        .is_some_and(|declared| {
+                            declared
+                                .instantiate_identity()
+                                .erased_ty(db)
+                                .has_invalid(db)
+                        });
+                    if had_type_eval || !declared_invalid {
+                        let norm_ret = tc.normalize_ty(self.ret_ty(db));
+                        tc.report_instantiated_param_const_fault(
+                            expected,
+                            norm_ret,
+                            given.expr_span.clone(),
+                        );
+                    }
                 }
-                tc.equate_ty(given.expr_prop.ty, fixed_string_ty, given.expr_span.clone());
-                fixed_string_ty
-            } else {
-                given.expr_prop.ty
-            };
+            }
+            let mut actual = given.expr_prop.ty;
 
             let is_receiver = has_receiver && i == 0;
             let diagnosed = check_param_arg(tc, &mut given, &shape, is_receiver);
@@ -964,7 +1034,7 @@ impl<'db> Callable<'db> {
 
     /// The type of a string literal `expr` passed to a parameter of type
     /// `expected`, when it is a byte array.
-    fn compile_time_string_literal_arg_expected(
+    pub(super) fn compile_time_string_literal_arg_expected(
         &self,
         tc: &mut TyChecker<'db>,
         expr: ExprId,
@@ -1342,7 +1412,7 @@ impl<'db> TyChecker<'db> {
         let db = self.db;
         callable
             .params_resolving(db, |shape| self.normalize_ty(shape))
-            .map_err(|shape| {
+            .map_err(|UnresolvedSpread { shape, .. }| {
                 if *shape.kind(db) == Kind::Shape && !shape.has_invalid(db) {
                     self.push_diag(BodyDiag::SpreadNotKnown {
                         primary: span,
@@ -1427,6 +1497,14 @@ impl<'db> Callable<'db> {
     ) -> bool {
         let mut progressed = false;
         let db = tc.db;
+        if let Some(reason) =
+            crate::analysis::ty::trait_resolution::constraint::pending_callable_bound(
+                db,
+                self.callable_def,
+            )
+        {
+            tc.env.defer_for(reason);
+        }
         let constraints = collect_func_decl_constraints(db, self.callable_def, true);
         let declared = constraints.instantiate_identity();
         let instantiated = constraints.instantiate(db, &self.generic_args);
@@ -1449,7 +1527,7 @@ impl<'db> Callable<'db> {
             // error merely because candidate signatures are intentionally
             // deferred during lookup.
             if !keep(declared_constraint.mode(db))
-                || !check_trait_inst_wf(db, definition_solve_cx, declared_constraint).is_wf()
+                || check_trait_inst_wf(db, definition_solve_cx, declared_constraint).is_ill_formed()
             {
                 continue;
             }

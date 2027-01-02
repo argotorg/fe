@@ -1,0 +1,4 @@
+// `Constraint` before a newline names a trait, as on master, so the arrow on
+// the next line is a syntax error of its own and `Constraint` is not found.
+struct S<F> where F: Constraint
+-> * {}

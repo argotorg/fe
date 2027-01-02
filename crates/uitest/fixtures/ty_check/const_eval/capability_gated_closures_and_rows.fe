@@ -1,0 +1,127 @@
+use core::marker::Copy
+use core::ops::Drop
+
+struct Config {
+    bias: u256,
+}
+
+struct Counter {
+    value: u256,
+}
+
+fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E {
+    f(x)
+}
+
+fn wrap<F: Fn(u256) -> u256 + Copy>(_ f: F, _ x: u256) -> u256 uses F::E {
+    let g = |y: u256| apply(f, y)
+    g(x)
+}
+
+const DIRECT_CLOSURE: u256 = {
+    let k: u256 = 10
+    let f = |x: u256| x + k
+    f(32)
+}
+
+const PURE_HOF: u256 = {
+    let k: u256 = 2
+    apply(|x: u256| x * k, 21)
+}
+
+fn read_cfg() -> u256 uses (cfg: Config) {
+    cfg.bias
+}
+
+const IMMUT_EFFECT_CLOSURE: u256 = {
+    let cfg = Config { bias: 12 }
+    with (cfg) {
+        apply(|x: u256| x + read_cfg(), 30)
+    }
+}
+
+fn bump(_ delta: u256) -> u256 uses (c: mut Counter) {
+    c.value += delta
+    c.value
+}
+
+const MUT_EFFECT_CLOSURE: u256 = {
+    var c = Counter { value: 20 }
+    with (c) {
+        apply(|x: u256| bump(x), 22)
+    }
+}
+
+const WRAPPED_MUT_EFFECT_CLOSURE: u256 = {
+    var c = Counter { value: 20 }
+    with (c) {
+        wrap(|z: u256| bump(z), 22)
+    }
+}
+
+struct Mid {
+    v: u256,
+}
+
+struct Then<F, G> {
+    first: F,
+    second: G,
+}
+
+fn then<F, G>(_ first: own F, _ second: own G) -> Then<F, G> {
+    Then { first, second }
+}
+
+impl<A, F: Fn(A) -> _, G: Fn(F::Out) -> _> Fn(A) -> _ for Then<F, G> {
+    uses E = (F::E, G::E)
+    type Out = G::Out
+
+    fn call(self, _ x: A) -> G::Out uses E {
+        let f = ref self.first
+        let g = ref self.second
+        g(f(x))
+    }
+}
+
+const THEN_NON_COPY: u256 = {
+    let composed = then(|x: u256| Mid { v: x + 1 }, |m: Mid| m.v * 2)
+    composed(20)
+}
+
+static_assert(
+    DIRECT_CLOSURE == 42
+        && PURE_HOF == 42
+        && IMMUT_EFFECT_CLOSURE == 42
+        && MUT_EFFECT_CLOSURE == 42
+        && WRAPPED_MUT_EFFECT_CLOSURE == 42
+        && THEN_NON_COPY == 42
+)
+
+struct Token {
+    id: u256,
+}
+
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+const BAD_CLOSURE_DROP: u256 = apply(
+    |x: u256| {
+        let t = Token { id: x }
+        t.id
+    },
+    1,
+)
+
+extern {
+    fn host_tick() -> u256
+}
+
+const BAD_CLOSURE_EXTERN: u256 = apply(|x: u256| x + unsafe { host_tick() }, 1)
+
+fn bad_anon() {
+    let _: [u8; {
+        let f = |x: usize| x
+        f(1)
+    }] = [0; 1]
+}

@@ -1,0 +1,45 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Where, append, empty}
+use core::reflect::{Reflect, field, field_count, field_ty}
+
+pub trait Weigh {
+    fn weight(self) -> u256
+}
+
+pub struct WeighDerive {}
+
+impl Derive<trait Weigh> for WeighDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let count = field_count(subject)
+        var preds: Code<Where> = empty<Where>()
+        var i: usize = 0
+        while i < count {
+            let ft = field_ty(field(subject, i))
+            let p: Code<Where> = quote { where ${ft}: Weigh }
+            preds = append<Where>(preds, p)
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let _ = subject
+        quote {
+            fn weight(self) -> u256 {
+                0
+            }
+        }
+    }
+}
+
+pub struct Wrap<T> {
+    pub inner: T,
+}
+
+impl<T> Weigh for Wrap<T> with (WeighDerive)
+
+pub struct NoWeigh {}
+
+fn bad_weigh_call(w: Wrap<NoWeigh>) -> u256 {
+    w.weight()
+}

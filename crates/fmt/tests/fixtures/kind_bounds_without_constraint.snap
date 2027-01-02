@@ -1,0 +1,12 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/kind_bounds_without_constraint.fe
+---
+struct A<F: * -> *> {}
+
+struct B<F: *> {}
+
+struct C<F: *   ->   *> {}
+
+struct D<F: (* -> *) -> *> {}

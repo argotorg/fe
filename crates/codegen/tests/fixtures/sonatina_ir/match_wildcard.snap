@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/match_wildcard.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i8, i8, i8};
 type @layout_1 = enum {
@@ -22,10 +23,8 @@ func private %main() -> @layout_0 {
         v3.i8 = call %wildcard_not_last 1.i8;
         v4.@layout_1 = enum.make @layout_1 #variant_1;
         v5.i8 = call %multiple_before_wildcard v4;
-        v8.@layout_0 = insert_value undef.@layout_0 0.i256 v1;
-        v10.@layout_0 = insert_value v8 1.i256 v3;
-        v12.@layout_0 = insert_value v10 2.i256 v5;
-        return v12;
+        v6.@layout_0 = agg.make @layout_0 v1 v3 v5;
+        return v6;
 }
 
 func private %main_root() {
@@ -83,21 +82,17 @@ func private %wildcard_not_last(v0.i8) -> i8 {
         jump block1;
 
     block1:
-        v3.i1 = eq v0 0.i8;
-        br v3 block3 block5;
+        br_table v0 block4 (0.i8 block3);
 
     block2:
-        v4.i8 = phi (10.i8 block3) (99.i8 block4);
-        return v4;
+        v3.i8 = phi (10.i8 block3) (99.i8 block4);
+        return v3;
 
     block3:
         jump block2;
 
     block4:
         jump block2;
-
-    block5:
-        jump block4;
 }
 
 

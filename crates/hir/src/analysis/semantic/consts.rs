@@ -1,7 +1,7 @@
 use common::layout::{EnumMemoryLayout, MemoryLayout, PlacedFields, enum_tag_bits};
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use crate::analysis::{
@@ -17,7 +17,7 @@ use crate::analysis::{
         },
         fold::{TyFoldable, TyFolder},
         subst::substitute_complete,
-        ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId, TyVarSort, prim_int_bits},
+        ty_def::{InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort, prim_int_bits},
         ty_error::first_invalid_ty_cause,
     },
 };
@@ -32,8 +32,17 @@ pub struct SemConstId<'db> {
 
 impl<'db> SemConstId<'db> {
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.pretty_print_with_opts(db, crate::analysis::ty::ty_def::TyPrintOptions::default())
+    }
+
+    pub(crate) fn pretty_print_with_opts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        opts: crate::analysis::ty::ty_def::TyPrintOptions<'db>,
+    ) -> String {
         match self.value(db) {
             SemConstValue::Unit => "()".to_string(),
+            SemConstValue::Type(ty) => ty.represented.pretty_print_with_opts(db, opts),
             SemConstValue::Scalar { value, .. } => match value {
                 SemConstScalar::Bool(value) => value.to_string(),
                 SemConstScalar::Int { value } => value.to_string(),
@@ -45,11 +54,15 @@ impl<'db> SemConstId<'db> {
                     format!("0x{hex}")
                 }
             },
-            SemConstValue::Description(term) => term.pretty_print_concrete(db),
+            SemConstValue::Description(term) => term.pretty_print_with_mode_and_opts(
+                db,
+                crate::analysis::ty::const_ty::TypePrintMode::Concrete,
+                opts,
+            ),
             SemConstValue::Tuple { elems, .. } => {
                 let elems = elems
                     .iter()
-                    .map(|elem| elem.pretty_print(db))
+                    .map(|elem| elem.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>();
                 if elems.len() == 1 {
                     format!("({},)", elems[0])
@@ -60,15 +73,15 @@ impl<'db> SemConstId<'db> {
             SemConstValue::Struct { ty, fields } => {
                 let fields = fields
                     .iter()
-                    .map(|field| field.pretty_print(db))
+                    .map(|field| field.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{}({fields})", ty.pretty_print(db))
+                format!("{}({fields})", ty.pretty_print_with_opts(db, opts))
             }
             SemConstValue::Array { elems, .. } => {
                 let elems = elems
                     .iter()
-                    .map(|elem| elem.pretty_print(db))
+                    .map(|elem| elem.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("[{elems}]")
@@ -85,15 +98,63 @@ impl<'db> SemConstId<'db> {
                     .map_or_else(|| "<unknown>".to_string(), |name| name.data(db).to_string());
                 let fields = fields
                     .iter()
-                    .map(|field| field.pretty_print(db))
+                    .map(|field| field.pretty_print_with_opts(db, opts))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let ty_str = ty.pretty_print_with_opts(db, opts);
                 if fields.is_empty() {
-                    format!("{}::{variant_name}", ty.pretty_print(db))
+                    format!("{ty_str}::{variant_name}")
                 } else {
-                    format!("{}::{variant_name}({fields})", ty.pretty_print(db))
+                    format!("{ty_str}::{variant_name}({fields})")
                 }
             }
+            SemConstValue::Meta { ty, .. } => {
+                format!("<meta:{}>", ty.pretty_print_with_opts(db, opts))
+            }
+        }
+    }
+}
+
+/// The reflected type and the kind visible to the consumer are distinct.
+/// Reflection operations returning opaque `Type` retain the full payload
+/// for subsequent inspection and quotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct SemTypeValue<'db> {
+    pub represented: TyId<'db>,
+    opaque: bool,
+}
+
+impl<'db> SemTypeValue<'db> {
+    pub(crate) fn precise(represented: TyId<'db>) -> Self {
+        Self {
+            represented,
+            opaque: false,
+        }
+    }
+
+    pub(crate) fn reflected(db: &'db dyn HirAnalysisDb, represented: TyId<'db>) -> Self {
+        Self {
+            represented,
+            opaque: !represented.is_star_kind(db),
+        }
+    }
+
+    fn visible_kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        if self.opaque {
+            Kind::Star
+        } else {
+            self.represented.kind(db).clone()
+        }
+    }
+
+    pub(crate) fn value_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        TyId::type_of_kind(db, self.visible_kind(db))
+    }
+
+    pub(crate) fn map(self, f: impl FnOnce(TyId<'db>) -> TyId<'db>) -> Self {
+        Self {
+            represented: f(self.represented),
+            ..self
         }
     }
 }
@@ -101,6 +162,13 @@ impl<'db> SemConstId<'db> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SemConstValue<'db> {
     Unit,
+    /// A compile-time-only type value (`Type`).
+    Type(SemTypeValue<'db>),
+    /// A compile-time-only reflection handle, identifier, or code fragment.
+    Meta {
+        ty: TyId<'db>,
+        value: crate::core::meta::MetaValue<'db>,
+    },
     Scalar {
         ty: TyId<'db>,
         value: SemConstScalar,
@@ -135,8 +203,10 @@ pub enum SemConstScalar {
 pub fn sem_const_ty<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> TyId<'db> {
     match value.value(db) {
         SemConstValue::Unit => TyId::unit(db),
+        SemConstValue::Type(ty) => ty.value_ty(db),
         SemConstValue::Description(term) => term.ty(db),
         SemConstValue::Scalar { ty, .. }
+        | SemConstValue::Meta { ty, .. }
         | SemConstValue::Tuple { ty, .. }
         | SemConstValue::Struct { ty, .. }
         | SemConstValue::Array { ty, .. }
@@ -152,6 +222,22 @@ pub(crate) fn retype_sem_const_description<'db>(
     let value = match value.value(db).clone() {
         SemConstValue::Unit if ty == TyId::unit(db) => SemConstValue::Unit,
         SemConstValue::Unit => return None,
+        SemConstValue::Type(inner)
+            if ty
+                .is_type_val(db)
+                .is_some_and(|expected| inner.visible_kind(db).does_match(&expected)) =>
+        {
+            SemConstValue::Type(inner)
+        }
+        SemConstValue::Type(_) => return None,
+        SemConstValue::Meta { value, .. } => {
+            if let crate::core::meta::MetaValue::Code(ref code) = value
+                && crate::core::meta::code_kind_from_ty(db, ty) != Some(code.kind())
+            {
+                return None;
+            }
+            SemConstValue::Meta { ty, value }
+        }
         SemConstValue::Scalar { value, .. } => SemConstValue::Scalar { ty, value },
         SemConstValue::Description(term) => {
             let term = term.swap_ty(db, ty);
@@ -193,16 +279,24 @@ pub(crate) fn fixed_string_capacity_bytes<'db>(
 
 /// Compares types by their const identities, so a deferred extent and the
 /// value it evaluates to name the same type.
-fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    struct ConstIdentity;
+pub(crate) fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+    #[derive(Default)]
+    struct ConstIdentity<'db> {
+        memo: FxHashMap<TyId<'db>, TyId<'db>>,
+    }
 
-    impl<'db> TyFolder<'db> for ConstIdentity {
+    impl<'db> TyFolder<'db> for ConstIdentity<'db> {
         fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-            normalize_const_tys_for_comparison(db, ty.super_fold_with(db, self))
+            if let Some(&normalized) = self.memo.get(&ty) {
+                return normalized;
+            }
+            let normalized = normalize_const_tys_for_comparison(db, ty.super_fold_with(db, self));
+            self.memo.insert(ty, normalized);
+            normalized
         }
     }
 
-    ty.fold_with(db, &mut ConstIdentity)
+    ty.fold_with(db, &mut ConstIdentity::default())
 }
 
 fn verify_sem_const_children<'db>(
@@ -257,6 +351,30 @@ fn verify_sem_const_shape_impl<'db>(
 ) -> Result<(), &'static str> {
     match value.value(db) {
         SemConstValue::Unit => Ok(()),
+        SemConstValue::Type(SemTypeValue {
+            represented: inner, ..
+        }) => {
+            if inner.has_invalid(db) {
+                Err("compile-time type value contains an invalid type")
+            } else if let Some(message) = inner
+                .runtime_shape(
+                    db,
+                    crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+                )
+                .type_value_error()
+            {
+                Err(message)
+            } else {
+                Ok(())
+            }
+        }
+        SemConstValue::Meta { value, .. } => {
+            if value.has_unclosed_scopes() {
+                Err("scoped binding escaped its closing callback")
+            } else {
+                Ok(())
+            }
+        }
         SemConstValue::Description(term) if allow_dependent && !term.ty(db).has_invalid(db) => {
             match term.data(db) {
                 ConstTyData::Value(..) | ConstTyData::Invalid(..) => {
@@ -419,6 +537,22 @@ pub fn sem_const_eq<'db>(
     }
     match (lhs.value(db), rhs.value(db)) {
         (SemConstValue::Unit, SemConstValue::Unit) => true,
+        (SemConstValue::Type(lhs_ty), SemConstValue::Type(rhs_ty)) => {
+            const_identity_ty(db, lhs_ty.represented) == const_identity_ty(db, rhs_ty.represented)
+        }
+        (
+            SemConstValue::Meta {
+                ty: lhs_ty,
+                value: lhs_val,
+            },
+            SemConstValue::Meta {
+                ty: rhs_ty,
+                value: rhs_val,
+            },
+        ) => {
+            const_identity_ty(db, *lhs_ty) == const_identity_ty(db, *rhs_ty)
+                && lhs_val.semantic_eq(db, rhs_val)
+        }
         (
             SemConstValue::Scalar {
                 ty: lhs_ty,
@@ -620,6 +754,12 @@ pub(crate) fn retype_verified_sem_const<'db>(
     value: SemConstId<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<SemConstId<'db>> {
+    if matches!(
+        value.value(db),
+        SemConstValue::Type(_) | SemConstValue::Meta { .. }
+    ) {
+        return (sem_const_ty(db, value) == expected_ty).then_some(value);
+    }
     let value = reify_runtime_const_impl(db, None, value, expected_ty)?;
     (sem_const_ty(db, value) == expected_ty).then_some(value)
 }
@@ -638,6 +778,7 @@ fn reify_runtime_const_impl<'db>(
     });
     let reified = match value.value(db) {
         SemConstValue::Unit => unit_const(db),
+        SemConstValue::Type(_) | SemConstValue::Meta { .. } => return None,
         SemConstValue::Scalar { ty, value } => {
             let ty = if ty.pretty_print(db) == "{integer}" || ty.is_integral_var(db) {
                 expected_ty
@@ -778,6 +919,10 @@ fn reify_runtime_const_impl<'db>(
 
 pub fn unit_const<'db>(db: &'db dyn HirAnalysisDb) -> SemConstId<'db> {
     SemConstId::new(db, SemConstValue::Unit)
+}
+
+pub fn type_const<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> SemConstId<'db> {
+    SemConstId::new(db, SemConstValue::Type(SemTypeValue::precise(ty)))
 }
 
 pub fn bool_const<'db>(db: &'db dyn HirAnalysisDb, value: bool) -> SemConstId<'db> {
@@ -969,27 +1114,51 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             .transpose()
     }
 
-    /// `fields` placed like a struct's, if every field has a layout.
+    #[derive(Default)]
+    struct LayoutState<'db> {
+        visiting: FxHashSet<TyId<'db>>,
+        completed: FxHashMap<(TyId<'db>, TyId<'db>), (MemoryLayout, bool)>,
+    }
+
+    /// `fields` placed like a struct's, if every field has a layout, together
+    /// with whether any field is uninhabited.
     fn place_fields<'db>(
         db: &'db dyn HirAnalysisDb,
         fields: impl IntoIterator<Item = ConcreteTypeView<'db>>,
-        visiting: &mut FxHashSet<TyId<'db>>,
-    ) -> Result<Option<PlacedFields>, RuntimeSizeError<'db>> {
-        fields
+        state: &mut LayoutState<'db>,
+    ) -> Result<Option<(PlacedFields, bool)>, RuntimeSizeError<'db>> {
+        let Some(entries) = fields
             .into_iter()
-            .map(|field| inner(db, field.canonical, field.source, visiting))
+            .map(|field| inner(db, field.canonical, field.source, state))
             .collect::<Result<Option<Vec<_>>, _>>()?
-            .map(|layouts| PlacedFields::new(layouts).ok_or(RuntimeSizeError::Overflow))
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let uninhabited = entries.iter().any(|&(_, uninhabited)| uninhabited);
+        let layouts = entries
+            .into_iter()
+            .map(|(layout, _)| layout)
+            .collect::<Vec<_>>();
+        let placed = PlacedFields::new(layouts).ok_or(RuntimeSizeError::Overflow)?;
+        Ok(Some((placed, uninhabited)))
     }
 
     fn struct_layout<'db>(
         db: &'db dyn HirAnalysisDb,
         fields: impl IntoIterator<Item = ConcreteTypeView<'db>>,
-        visiting: &mut FxHashSet<TyId<'db>>,
-    ) -> Result<Option<MemoryLayout>, RuntimeSizeError<'db>> {
-        place_fields(db, fields, visiting)?
-            .map(|fields| fields.struct_layout().ok_or(RuntimeSizeError::Overflow))
+        state: &mut LayoutState<'db>,
+    ) -> Result<Option<(MemoryLayout, bool)>, RuntimeSizeError<'db>> {
+        place_fields(db, fields, state)?
+            .map(|(fields, uninhabited)| {
+                if uninhabited {
+                    Ok((EMPTY, true))
+                } else {
+                    fields
+                        .struct_layout()
+                        .map(|layout| (layout, false))
+                        .ok_or(RuntimeSizeError::Overflow)
+                }
+            })
             .transpose()
     }
 
@@ -999,10 +1168,14 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
         source: TyId<'db>,
-        visiting: &mut FxHashSet<TyId<'db>>,
-    ) -> Result<Option<MemoryLayout>, RuntimeSizeError<'db>> {
-        if !visiting.insert(ty) {
+        state: &mut LayoutState<'db>,
+    ) -> Result<Option<(MemoryLayout, bool)>, RuntimeSizeError<'db>> {
+        if !state.visiting.insert(ty) {
             return Ok(None);
+        }
+        if let Some(&layout) = state.completed.get(&(ty, source)) {
+            state.visiting.remove(&ty);
+            return Ok(Some(layout));
         }
         let target = db.compilation_settings().target(db);
 
@@ -1014,10 +1187,8 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             ));
         } else if ty.has_var(db) {
             None
-        } else if let TyData::TyParam(param) = ty.data(db)
-            && (param.is_effect_provider() || param.is_trait_self())
-        {
-            Some(EMPTY)
+        } else if ty.is_never(db) {
+            Some((EMPTY, true))
         } else if ty.has_param(db) {
             None
         } else if ty.is_tuple(db) || ty.as_closure(db).is_some() {
@@ -1032,13 +1203,13 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
                     .into_iter()
                     .zip(source_fields)
                     .map(|(canonical, source)| ConcreteTypeView::new(canonical, source)),
-                visiting,
+                state,
             )?
         } else if matches!(
             ty.base_ty(db).data(db),
             TyData::TyBase(TyBase::Func(_) | TyBase::Contract(_))
         ) {
-            Some(EMPTY)
+            Some((EMPTY, false))
         } else if ty.is_array(db) {
             if !source.is_array(db) {
                 return Err(RuntimeSizeError::UnavailableConcrete);
@@ -1048,14 +1219,24 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             match (args.first().copied(), array_len(db, ty, source)?) {
                 (Some(elem), Some(len)) => {
                     let source_elem = source_args.first().copied().unwrap_or(elem);
-                    inner(db, elem, source_elem, visiting)?
-                        .map(|elem| {
-                            len.checked_mul(elem.size)
-                                .map(|size| MemoryLayout {
-                                    size,
-                                    align: elem.align,
-                                })
-                                .ok_or(RuntimeSizeError::Overflow)
+                    inner(db, elem, source_elem, state)?
+                        .map(|(elem, elem_uninhabited)| {
+                            let uninhabited = len > 0 && elem_uninhabited;
+                            if uninhabited {
+                                Ok((EMPTY, true))
+                            } else {
+                                len.checked_mul(elem.size)
+                                    .map(|size| {
+                                        (
+                                            MemoryLayout {
+                                                size,
+                                                align: elem.align,
+                                            },
+                                            false,
+                                        )
+                                    })
+                                    .ok_or(RuntimeSizeError::Overflow)
+                            }
                         })
                         .transpose()?
                 }
@@ -1063,37 +1244,50 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             }
         } else if let TyData::TyBase(TyBase::Prim(prim)) = ty.base_ty(db).data(db) {
             match prim {
-                PrimTy::Bool => Some(target.scalar_memory_layout(1)),
-                // A memory address or a reference is a `usize`; a state
-                // pointer is its slot word.
-                PrimTy::Ptr(AddressSpace::Memory)
-                | PrimTy::View
-                | PrimTy::BorrowMut
-                | PrimTy::BorrowRef => Some(target.pointer_memory_layout()),
-                PrimTy::String | PrimTy::Ptr(_) => Some(target.scalar_memory_layout(256)),
+                PrimTy::Bool => Some((target.scalar_memory_layout(1), false)),
+                PrimTy::View | PrimTy::BorrowMut | PrimTy::BorrowRef => {
+                    let (_, args) = ty.decompose_ty_app(db);
+                    let (_, source_args) = source.decompose_ty_app(db);
+                    match args.first().copied() {
+                        Some(inner_ty) => {
+                            let source_inner_ty = source_args.first().copied().unwrap_or(inner_ty);
+                            inner(db, inner_ty, source_inner_ty, state)?.map(|(_, uninhabited)| {
+                                if uninhabited {
+                                    (EMPTY, true)
+                                } else {
+                                    (target.pointer_memory_layout(), false)
+                                }
+                            })
+                        }
+                        None => Some((target.pointer_memory_layout(), false)),
+                    }
+                }
+                // A memory address is a `usize`; a state pointer is its slot word.
+                PrimTy::Ptr(AddressSpace::Memory) => Some((target.pointer_memory_layout(), false)),
+                PrimTy::String | PrimTy::Ptr(_) => Some((target.scalar_memory_layout(256), false)),
                 PrimTy::Array | PrimTy::Tuple(_) => None,
                 _ => prim_int_bits(*prim, target)
-                    .map(|bits| target.scalar_memory_layout(bits as u16)),
+                    .map(|bits| (target.scalar_memory_layout(bits as u16), false)),
             }
         } else if ty.is_struct(db) {
             let adt = ty.adt_def(db).expect("struct has an ADT definition");
-            struct_layout(
-                db,
-                adt_variant_field_views(db, adt, 0, ty, source)?,
-                visiting,
-            )?
+            struct_layout(db, adt_variant_field_views(db, adt, 0, ty, source)?, state)?
         } else if let Some(enum_) = ty.as_enum(db) {
             let adt = enum_.as_adt(db);
             let tag = target.scalar_memory_layout(enum_tag_bits(enum_.len_variants(db)));
             (0..adt.fields(db).len())
                 .map(|variant_idx| {
                     let fields = adt_variant_field_views(db, adt, variant_idx, ty, source)?;
-                    place_fields(db, fields, visiting)
+                    place_fields(db, fields, state)
                 })
                 .collect::<Result<Option<Vec<_>>, _>>()?
                 .map(|variants| {
-                    EnumMemoryLayout::new(tag, &variants)
-                        .map(|layout| layout.layout)
+                    if variants.iter().all(|(_, uninhabited)| *uninhabited) {
+                        return Ok((EMPTY, true));
+                    }
+                    let placed: Vec<_> = variants.into_iter().map(|(placed, _)| placed).collect();
+                    EnumMemoryLayout::new(tag, &placed)
+                        .map(|layout| (layout.layout, false))
                         .ok_or(RuntimeSizeError::Overflow)
                 })
                 .transpose()?
@@ -1102,18 +1296,22 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
         };
 
         // A part is never larger than its whole, so this bounds every part.
-        if result.is_some_and(|layout| layout.size > target.max_memory_size()) {
+        if result.is_some_and(|(layout, _)| layout.size > target.max_memory_size()) {
             return Err(RuntimeSizeError::Overflow);
         }
-        visiting.remove(&ty);
+        state.visiting.remove(&ty);
+        // A back edge propagates None through every enclosing layout.
+        if let Some(layout) = result {
+            state.completed.insert((ty, source), layout);
+        }
         Ok(result)
     }
 
-    let layout = inner(db, view.canonical, view.source, &mut FxHashSet::default())?;
+    let layout = inner(db, view.canonical, view.source, &mut LayoutState::default())?;
     if layout.is_none() && ty_is_fully_ground(db, view.canonical) {
         return Err(RuntimeSizeError::UnavailableConcrete);
     }
-    Ok(layout.map(|layout| layout.size))
+    Ok(layout.map(|(layout, _)| layout.size))
 }
 
 /// The first evaluation fault in the layout of `ty`: in the type itself, in

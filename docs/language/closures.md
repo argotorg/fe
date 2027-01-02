@@ -106,8 +106,10 @@ writing to one, taking `mut` access to it, or moving a non-`Copy` capture out
 of the body is an error. A closure cannot capture an access (a view
 parameter, a `ref` or `mut` binding) of a non-`Copy` value; pass the value as
 a parameter instead. A named parameter of a known product shape is captured
-the same way, as a tuple of its parts' values. Thread state through
-parameters and results: `fold(init, |acc, x| acc + x)`.
+the same way, as a tuple of its parts' values. A closure implements `Copy`
+when every value it captures implements `Copy`, and a function item always
+implements `Copy`. Thread state through parameters and results:
+`fold(init, |acc, x| acc + x)`.
 
 ## Effects
 

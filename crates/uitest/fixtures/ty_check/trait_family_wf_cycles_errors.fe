@@ -1,0 +1,59 @@
+// Ill-formed cycles through family goal and well-formedness queries converge
+// cleanly to diagnostics instead of panicking or silently accepting.
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+struct Box<T> {}
+
+// 1. Missing `Outer` impl in `check_trait_inst_wf` cycle (bounded convergence).
+trait MissingOuter<A> {}
+const fn count_missing_outer<X: MissingOuter<App<trait LoopMissingOuter, u8>>>() -> usize {
+    1
+}
+trait LoopMissingOuter<const N: usize = { count_missing_outer<u8>() }> {}
+type UseMissingOuter = App<trait LoopMissingOuter, u8>
+
+// 2. Missing `Outer` impl via associated const on `Self` (`applied_default = true`).
+trait Pick {
+    const VAL: usize
+}
+trait MissingOuterPick<A> {}
+const fn count_pick<X: MissingOuterPick<App<trait LoopPick, u8>>>() -> usize {
+    1
+}
+impl Pick for u8 {
+    const VAL: usize = count_pick<u8>()
+}
+trait LoopPick<const N: usize = { Self::VAL }>
+where
+    Self: Pick,
+{}
+
+// 3. Satisfied `Outer` impl, unsatisfied trait requirement on `Loop`.
+trait OkOuter<A> {}
+impl<A> OkOuter<A> for u8 {}
+trait Need<const N: usize> {}
+impl Need<2> for u8 {}
+const fn count_unsat_req<X: OkOuter<App<trait LoopUnsatReq, u8>>>() -> usize {
+    1
+}
+trait LoopUnsatReq<T = Self, const N: usize = { count_unsat_req<u8>() }>
+where
+    T: Need<N>,
+{}
+type UseUnsatReq = App<trait LoopUnsatReq, u8>
+
+// 4. Unsatisfied helper impl requirement in `check_trait_inst_wf_structural` cycle.
+trait HelpUnsat {}
+impl<X> HelpUnsat for X
+where
+    X: Need<{ count_help_unsat() }>,
+{}
+const fn count_help_unsat() -> usize {
+    let _y: App<trait LoopHelpUnsat, u8> = Req {}
+    1
+}
+trait LoopHelpUnsat<T = u8>
+where
+    T: HelpUnsat,
+{}
+type UseHelpUnsat = Box<App<trait LoopHelpUnsat, u8>>

@@ -1,0 +1,27 @@
+// `const N`'s declared type mentions `Tr`'s parameter `T`.
+// Forming a family of `Tr` is refused with 3-0098 from the declaration HIR.
+trait K {
+    const V: usize
+}
+
+struct Arr<const X: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const X: usize> HasA for Arr<X> {
+    type A = u8
+}
+
+trait Tr<T: K, const N: <Arr<T::V> as HasA>::A> {}
+
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+
+struct Fam<P: * -> Constraint> {}
+struct Use {
+    value: Fam<trait Tr<One, 300>>,
+}

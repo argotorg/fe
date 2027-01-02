@@ -1,0 +1,139 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/hkt_inference.fe
+---
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:28:22
+   │
+28 │     let _ = extract2(x)
+   │                      ^ expected `Wrap<_<_, _>>`, but `Wrap<[u8; 4]>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:29:26
+   │
+29 │     require(fill2_second(x))
+   │                          ^ expected `Wrap<_<_, _>>`, but `Wrap<[u8; 4]>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:33:22
+   │
+33 │     let _ = extract1(x)
+   │                      ^ expected `Wrap<_<_>>`, but `Wrap<String<4>>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:34:19
+   │
+34 │     require(fill1(x))
+   │                   ^ expected `Wrap<_<_>>`, but `Wrap<String<4>>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:38:22
+   │
+38 │     let _ = extract2(x)
+   │                      ^ expected `Wrap<_<_, _>>`, but `Wrap<Fixed<4, u8>>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:39:19
+   │
+39 │     require(fill2(x))
+   │                   ^ expected `Wrap<_<_, _>>`, but `Wrap<Fixed<4, u8>>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:43:22
+   │
+43 │     let _ = extract2(x)
+   │                      ^ expected `Wrap<_<_, _>>`, but `Wrap<Fixed<const N: usize, u8>>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:47:27
+   │
+47 │     let _w = Wrapper { v: s }
+   │                           ^ expected `_<_>`, but `String<4>` is given
+
+error[8-0000]: type mismatch
+   ┌─ hkt_inference.fe:51:12
+   │
+51 │     equate(x, y)
+   │            ^ expected `Wrap<_<_>>`, but `Wrap<String<4>>` is given
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:28:9
+   │
+28 │     let _ = extract2(x)
+   │         ^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Type` here
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:29:5
+   │
+29 │     require(fill2_second(x))
+   │     ^^^^^^^
+   │     │
+   │     cannot infer the type parameter `X` of `require`
+   │     consider giving it explicitly: `require<X>`
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:33:9
+   │
+33 │     let _ = extract1(x)
+   │         ^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Type` here
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:34:5
+   │
+34 │     require(fill1(x))
+   │     ^^^^^^^
+   │     │
+   │     cannot infer the type parameter `X` of `require`
+   │     consider giving it explicitly: `require<X>`
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:38:9
+   │
+38 │     let _ = extract2(x)
+   │         ^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Type` here
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:39:5
+   │
+39 │     require(fill2(x))
+   │     ^^^^^^^
+   │     │
+   │     cannot infer the type parameter `X` of `require`
+   │     consider giving it explicitly: `require<X>`
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:43:9
+   │
+43 │     let _ = extract2(x)
+   │         ^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Type` here
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:47:9
+   │
+47 │     let _w = Wrapper { v: s }
+   │         ^^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Wrapper<_, _>` here
+
+error[8-0031]: type annotation is needed
+   ┌─ hkt_inference.fe:51:5
+   │
+51 │     equate(x, y)
+   │     ^^^^^^
+   │     │
+   │     cannot infer the type parameter `P` of `equate`
+   │     consider giving it explicitly: `equate<P>`

@@ -28,6 +28,9 @@ impl ToDoc for ast::Stmt {
 impl ToDoc for ast::LetStmt {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
+        if has_comment_tokens(self.syntax()) {
+            return alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
         let keyword = if self.var_token().is_some() {
             "var"
         } else {

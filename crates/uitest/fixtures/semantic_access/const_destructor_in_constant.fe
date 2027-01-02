@@ -1,0 +1,15 @@
+// Compile-time code runs no `Drop` implementation, so a constant cannot
+// destroy a temporary that might need one: evaluating the constant reports
+// the body's error.
+use core::ops::Drop
+
+struct Token { id: u256 }
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+const fn make(_ id: u256) -> Token {
+    Token { id }
+}
+
+const ID: u256 = make(1).id

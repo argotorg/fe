@@ -1,0 +1,49 @@
+struct Fixed<const N: usize, T> {
+    v: T,
+}
+
+struct Buf<T, const N: usize> {
+    v: [T; N],
+}
+
+trait EmptyHkt where Self: * -> * {
+    const TAG: u8 = 7
+    type Out = u8
+    fn tag() -> u8
+}
+
+trait Hkt2 where Self: * -> * -> * {
+    fn tag() -> u8
+}
+
+impl EmptyHkt for Fixed<4> {
+    fn tag() -> u8 {
+        42
+    }
+}
+
+fn bad_string_call() -> u8 {
+    <String as EmptyHkt>::tag()
+}
+
+fn bad_string_const() -> u8 {
+    <String as EmptyHkt>::TAG
+}
+
+type BadStringAssoc = <String as EmptyHkt>::Out
+
+fn bad_fixed_call() -> u8 {
+    <Fixed as EmptyHkt>::tag()
+}
+
+fn bad_buf_u8_call() -> u8 {
+    <Buf<u8> as EmptyHkt>::tag()
+}
+
+fn bad_fixed_hkt2_call() -> u8 {
+    <Fixed as Hkt2>::tag()
+}
+
+fn valid_fixed4_call() -> u8 {
+    <Fixed<4> as EmptyHkt>::tag()
+}

@@ -3,7 +3,7 @@ use super::{
     attr::{self, parse_attr_list, parse_inner_attr_list},
     define_scope,
     expr::parse_expr,
-    expr_atom::BlockExprScope,
+    expr_atom::{BlockExprScope, parse_declaration_list_element},
     func::FuncDefScope,
     param::{
         FuncParamListScope, ItemBlock, TraitRefScope, TypeBoundListScope, parse_generic_params_opt,
@@ -17,7 +17,7 @@ use super::{
     use_tree::{UsePathScope, UseTreeScope},
 };
 use crate::{
-    ExpectedKind, SyntaxKind,
+    ExpectedKind, ParseError, SyntaxKind, TextRange,
     parser::{
         func::{FuncScope, UsesClauseScope},
         pat::parse_recv_arm_pat,
@@ -80,7 +80,12 @@ impl super::Parse for ItemListScope {
             }
 
             let start = parser.token_pos;
-            let ok = parser.parse_ok(ItemScope::default())?;
+            let ok = if self.inside_mod && parser.quote_scope_depth() > 0 && parser.at_quote_hole()
+            {
+                parser.parse_ok(super::expr_atom::QuoteHoleScope::new(true))?
+            } else {
+                parser.parse_ok(ItemScope::default())?
+            };
             if parser.current_kind().is_none() || (self.inside_mod && parser.bump_if(RBrace)) {
                 break;
             }
@@ -161,7 +166,7 @@ impl super::Parse for ItemScope {
 
         match parser.current_kind() {
             Some(ModKw) => parser.parse_cp(ModScope::default(), checkpoint),
-            Some(FnKw) => parser.parse_cp(FuncScope::default(), checkpoint),
+            Some(FnKw) => parser.parse_cp(FuncScope::new(quoted_fn_scope(parser)), checkpoint),
             Some(StructKw) => parser.parse_cp(super::struct_::StructScope::default(), checkpoint),
             Some(ContractKw) => parser.parse_cp(ContractScope::default(), checkpoint),
             Some(MsgKw) => parser.parse_cp(MsgScope::default(), checkpoint),
@@ -171,7 +176,7 @@ impl super::Parse for ItemScope {
             Some(UseKw) => parser.parse_cp(UseScope::default(), checkpoint),
             Some(ConstKw) => {
                 if is_fn_item_head(parser) {
-                    parser.parse_cp(FuncScope::default(), checkpoint)
+                    parser.parse_cp(FuncScope::new(quoted_fn_scope(parser)), checkpoint)
                 } else {
                     parser.parse_cp(ConstScope::default(), checkpoint)
                 }
@@ -183,6 +188,18 @@ impl super::Parse for ItemScope {
         }?;
 
         Ok(())
+    }
+}
+
+/// A standalone item template can become a module item or a trait member.
+fn quoted_fn_scope<S: TokenStream>(parser: &Parser<S>) -> FuncDefScope {
+    let mut parents = parser.parents.iter().rev().skip(1).map(|entry| entry.kind);
+    match parents.next() {
+        Some(SyntaxKind::QuoteItemList) => FuncDefScope::QuoteItem,
+        Some(SyntaxKind::BlockExpr) if parents.next() == Some(SyntaxKind::QuoteExpr) => {
+            FuncDefScope::Impl
+        }
+        _ => FuncDefScope::Normal,
     }
 }
 
@@ -329,8 +346,67 @@ impl super::Parse for ModScope {
             SyntaxKind::RBrace,
         ]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Mod))? {
+        parser.find_and_pop_name(SyntaxKind::Mod)?;
+        if starts_with_provider(parser) {
+            parser.parse(WithProviderScope::default())?;
+            parser.pop_recovery_stack();
+            parser.pop_recovery_stack();
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let trailing_kind = parser.current_kind();
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if trailing_kind == Some(SyntaxKind::Eq) {
+                parser.error("generated `mod` cannot have both `with (...)` and `= <expr>`");
+                parser.bump();
+                let _ = parse_expr(parser);
+            }
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let trailing_kind = parser.current_kind();
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if trailing_kind == Some(SyntaxKind::WhereKw) {
+                parser.error("generated `mod` cannot have a `where` clause");
+                parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            }
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let has_trailing_brace = parser.current_kind() == Some(SyntaxKind::LBrace);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if has_trailing_brace {
+                parser.error("generated `mod` cannot have a body `{ ... }`");
+                parser.parse(ItemListScope::new(true))?;
+            }
+            return Ok(());
+        }
+        if parser.current_kind() == Some(SyntaxKind::Eq) {
             parser.bump();
+            parser.pop_recovery_stack();
+            parser.pop_recovery_stack();
+            parse_expr(parser)?;
+            let trailing_kind = parser.current_kind_same_line();
+            let has_trailing_provider =
+                trailing_kind == Some(SyntaxKind::Ident) && starts_with_provider(parser);
+            if has_trailing_provider {
+                parser.error("generated `mod` cannot have both `= <expr>` and `with (...)`");
+                parser.parse(WithProviderScope::default())?;
+                return Ok(());
+            }
+            if trailing_kind == Some(SyntaxKind::WhereKw) {
+                parser.error("generated `mod` cannot have a `where` clause");
+                parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            }
+            if parser.current_kind_same_line() == Some(SyntaxKind::LBrace) {
+                parser.error("generated `mod` cannot have a body `{ ... }`");
+                parser.parse(ItemListScope::new(true))?;
+            }
+            return Ok(());
+        }
+        if parser.current_kind() == Some(SyntaxKind::WhereKw) {
+            parser.error("generated `mod` cannot have a `where` clause");
+            parse_where_clause_opt(parser, ItemBlock::Absent)?;
+            if starts_with_provider(parser) {
+                parser.parse(WithProviderScope::default())?;
+                parser.pop_recovery_stack();
+                parser.pop_recovery_stack();
+                return Ok(());
+            }
         }
         if parser.find_and_pop(SyntaxKind::LBrace, ExpectedKind::Body(SyntaxKind::Mod))? {
             parser.parse(ItemListScope::new(true))?;
@@ -352,8 +428,22 @@ impl super::Parse for ContractScope {
             SyntaxKind::LBrace,
         ]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Contract))? {
-            parser.bump();
+        parser.find_and_pop_name(SyntaxKind::Contract)?;
+
+        // Contracts have no generic parameters. Report a written list as such
+        // and parse it into an error node, so the body still parses instead of
+        // failing with "contract definition requires a body".
+        if parser.current_kind() == Some(SyntaxKind::Lt) {
+            parser.bump_trivias();
+            let start = parser.current_pos;
+            let checkpoint = parser.enter::<super::ErrorScope>(None);
+            let result = parse_generic_params_opt(parser);
+            parser.leave(checkpoint);
+            parser.add_error(ParseError::Msg(
+                "contracts cannot have generic parameters".into(),
+                TextRange::new(start, parser.end_of_prev_token),
+            ));
+            result?;
         }
 
         // Optional `uses` clause after the contract name
@@ -435,7 +525,9 @@ impl super::Parse for ContractFieldsScope {
                 _ => {}
             }
 
-            parser.parse(RecordFieldDefScope::new(false))?;
+            parse_declaration_list_element(parser, |parser| {
+                parser.parse(RecordFieldDefScope::new(false))
+            })?;
 
             // Optional comma between fields
             let _ = parser.bump_if(SyntaxKind::Comma);
@@ -497,14 +589,16 @@ impl super::Parse for ContractRecvScope {
     }
 }
 
-define_scope! { RecvArmListScope, RecvArmList }
+define_scope! { pub(super) RecvArmListScope, RecvArmList }
 impl super::Parse for RecvArmListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.bump_expected(SyntaxKind::LBrace);
         while parser.current_kind() != Some(SyntaxKind::RBrace) && parser.current_kind().is_some() {
-            parser.parse(RecvArmScope::default())?;
+            super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                parser.parse(RecvArmScope::default())
+            })?;
         }
         parser.bump_or_recover(SyntaxKind::RBrace, "expected `}` to close recv block")?;
         Ok(())
@@ -552,9 +646,7 @@ impl super::Parse for MsgScope {
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::LBrace]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Msg))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Msg)?;
         if parser.find_and_pop(SyntaxKind::LBrace, ExpectedKind::Body(SyntaxKind::Msg))? {
             parser.parse(MsgVariantListScope::default())?;
         }
@@ -562,7 +654,7 @@ impl super::Parse for MsgScope {
     }
 }
 
-define_scope! { MsgVariantListScope, MsgVariantList, (Comma, RBrace) }
+define_scope! { pub(super) MsgVariantListScope, MsgVariantList, (Comma, RBrace) }
 impl super::Parse for MsgVariantListScope {
     type Error = Recovery<ErrProof>;
 
@@ -572,7 +664,11 @@ impl super::Parse for MsgVariantListScope {
             true,
             SyntaxKind::MsgVariantList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(MsgVariantScope::default()),
+            |parser| {
+                super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                    parser.parse(MsgVariantScope::default())
+                })
+            },
         )
     }
 }
@@ -588,7 +684,9 @@ impl super::Parse for MsgVariantScope {
         parse_attr_list(parser)?;
 
         // Parse variant name
-        parser.bump_or_recover(SyntaxKind::Ident, "expected identifier for message variant")?;
+        if !parser.parse_name_hole()? {
+            parser.bump_or_recover(SyntaxKind::Ident, "expected identifier for message variant")?;
+        }
 
         // Parse optional parameters
         if parser.current_kind() == Some(SyntaxKind::LBrace) {
@@ -614,7 +712,11 @@ impl super::Parse for MsgVariantParamsScope {
             true,
             SyntaxKind::MsgVariantParams,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(RecordFieldDefScope::new(false)),
+            |parser| {
+                parse_declaration_list_element(parser, |parser| {
+                    parser.parse(RecordFieldDefScope::new(false))
+                })
+            },
         )
     }
 }
@@ -633,12 +735,10 @@ impl super::Parse for EnumScope {
             SyntaxKind::LBrace,
         ]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Enum))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Enum)?;
 
         parser.pop_recovery_stack();
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         parser.pop_recovery_stack();
         parse_where_clause_opt(parser, ItemBlock::Required)?;
@@ -650,7 +750,7 @@ impl super::Parse for EnumScope {
     }
 }
 
-define_scope! { VariantDefListScope, VariantDefList, (Comma, RBrace) }
+define_scope! { pub(super) VariantDefListScope, VariantDefList, (Comma, RBrace) }
 impl super::Parse for VariantDefListScope {
     type Error = Recovery<ErrProof>;
 
@@ -660,7 +760,11 @@ impl super::Parse for VariantDefListScope {
             true,
             SyntaxKind::VariantDefList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(VariantDefScope::default()),
+            |parser| {
+                parse_declaration_list_element(parser, |parser| {
+                    parser.parse(VariantDefScope::default())
+                })
+            },
         )
     }
 }
@@ -670,7 +774,9 @@ impl super::Parse for VariantDefScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parse_attr_list(parser)?;
-        parser.bump_or_recover(SyntaxKind::Ident, "expected ident for the variant name")?;
+        if !parser.parse_name_hole()? {
+            parser.bump_or_recover(SyntaxKind::Ident, "expected ident for the variant name")?;
+        }
 
         if parser.current_kind() == Some(SyntaxKind::LParen) {
             parser.parse(TupleTypeScope::default())?;
@@ -694,12 +800,10 @@ impl super::Parse for TraitScope {
             SyntaxKind::WhereKw,
             SyntaxKind::LBrace,
         ]);
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Trait))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Trait)?;
 
         parser.expect_and_pop_recovery_stack()?;
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         parser.expect_and_pop_recovery_stack()?;
         if parser.current_kind() == Some(SyntaxKind::Colon) {
@@ -741,7 +845,7 @@ impl super::Parse for TraitItemListScope {
     }
 }
 
-define_scope! { TraitTypeItemScope, TraitTypeItem }
+define_scope! { pub(super) TraitTypeItemScope, TraitTypeItem }
 impl super::Parse for TraitTypeItemScope {
     type Error = Recovery<ErrProof>;
 
@@ -750,12 +854,7 @@ impl super::Parse for TraitTypeItemScope {
         parser.bump_expected(SyntaxKind::TypeKw);
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Eq]);
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::TraitTypeItem),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::TraitTypeItem)?;
 
         if parser.current_kind() == Some(SyntaxKind::Colon) {
             parser.parse(TypeBoundListScope::new(false))?;
@@ -770,7 +869,7 @@ impl super::Parse for TraitTypeItemScope {
     }
 }
 
-define_scope! { TraitUsesItemScope, TraitUsesItem }
+define_scope! { pub(super) TraitUsesItemScope, TraitUsesItem }
 impl super::Parse for TraitUsesItemScope {
     type Error = Recovery<ErrProof>;
 
@@ -778,12 +877,7 @@ impl super::Parse for TraitUsesItemScope {
         parser.set_newline_as_trivia(false);
         parser.bump_expected(SyntaxKind::UsesKw);
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Eq]);
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::TraitUsesItem),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::TraitUsesItem)?;
         if parser.bump_if(SyntaxKind::Eq) {
             super::func::parse_uses_row(parser)?;
         }
@@ -791,7 +885,7 @@ impl super::Parse for TraitUsesItemScope {
     }
 }
 
-define_scope! { TraitShapeItemScope, TraitShapeItem }
+define_scope! { pub(super) TraitShapeItemScope, TraitShapeItem }
 impl super::Parse for TraitShapeItemScope {
     type Error = Recovery<ErrProof>;
 
@@ -800,12 +894,7 @@ impl super::Parse for TraitShapeItemScope {
         // `shape`, a keyword only before the item's name.
         parser.bump_expected(SyntaxKind::Ident);
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Eq]);
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::TraitShapeItem),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::TraitShapeItem)?;
         if parser.bump_if(SyntaxKind::Eq) {
             parse_type(parser, None)?;
         }
@@ -823,12 +912,7 @@ impl super::Parse for TraitConstItemScope {
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Colon, SyntaxKind::Eq]);
 
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::TraitConstItem),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::TraitConstItem)?;
 
         if parser.find_and_pop(
             SyntaxKind::Colon,
@@ -853,7 +937,7 @@ impl super::Parse for ImplScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.bump_expected(SyntaxKind::ImplKw);
 
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         let is_impl_trait = parser.dry_run(|parser| {
             parser.parse(TraitRefScope::default()).is_ok()
@@ -883,8 +967,38 @@ impl super::Parse for ImplScope {
 
         parse_type(parser, None)?;
 
-        parser.expect_and_pop_recovery_stack()?;
-        parse_where_clause_opt(parser, ItemBlock::Required)?;
+        let mut has_provider = is_impl_trait && starts_with_provider(parser);
+        if has_provider {
+            parser.parse(WithProviderScope::default())?;
+            parser.pop_recovery_stack();
+        } else {
+            parser.expect_and_pop_recovery_stack()?;
+        }
+        parse_where_clause_opt(
+            parser,
+            if has_provider {
+                ItemBlock::Absent
+            } else {
+                ItemBlock::Required
+            },
+        )?;
+
+        if is_impl_trait && !has_provider && starts_with_provider(parser) {
+            parser.parse(WithProviderScope::default())?;
+            has_provider = true;
+        }
+
+        if has_provider {
+            // Bodyless derive request: trailing `{ ... }` is a parse error.
+            let newline_as_trivia = parser.set_newline_as_trivia(false);
+            let has_trailing_brace = parser.current_kind() == Some(SyntaxKind::LBrace);
+            parser.set_newline_as_trivia(newline_as_trivia);
+            if has_trailing_brace {
+                parser.error("derived `impl` cannot have a body `{ ... }`");
+                parser.parse(ImplTraitItemListScope::default())?;
+            }
+            return Ok(());
+        }
 
         if parser.find_and_pop(
             SyntaxKind::LBrace,
@@ -895,6 +1009,37 @@ impl super::Parse for ImplScope {
             } else {
                 parser.parse(ImplItemListScope::default())?;
             }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn starts_with_provider<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    let newline_as_trivia = parser.set_newline_as_trivia(true);
+    let is_with_lparen = parser.current_token().is_some_and(|t| t.text() == "with")
+        && matches!(
+            parser.peek_n_non_trivia(2).as_slice(),
+            [SyntaxKind::Ident, SyntaxKind::LParen]
+        );
+    parser.set_newline_as_trivia(newline_as_trivia);
+    is_with_lparen
+}
+
+define_scope! { WithProviderScope, WithProvider, (RParen) }
+impl super::Parse for WithProviderScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.bump_expected(SyntaxKind::Ident);
+        parser.bump_expected(SyntaxKind::LParen);
+        let newline_as_trivia = parser.set_newline_as_trivia(true);
+        let res = parse_type(parser, None);
+        parser.set_newline_as_trivia(newline_as_trivia);
+        res?;
+        if parser.current_kind() == Some(SyntaxKind::RParen) {
+            parser.bump();
+        } else {
+            parser.error("expected `)` after provider path");
         }
         Ok(())
     }
@@ -918,7 +1063,7 @@ impl super::Parse for ImplItemListScope {
     }
 }
 
-define_scope! { UseScope, Use }
+define_scope! { pub(super) UseScope, Use }
 impl super::Parse for UseScope {
     type Error = Recovery<ErrProof>;
 
@@ -939,9 +1084,7 @@ impl super::Parse for ConstScope {
         parser.set_newline_as_trivia(false);
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Colon, SyntaxKind::Eq]);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Const))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Const)?;
         if parser.find_and_pop(
             SyntaxKind::Colon,
             ExpectedKind::TypeSpecifier(SyntaxKind::Const),
@@ -951,6 +1094,9 @@ impl super::Parse for ConstScope {
         }
 
         parser.set_newline_as_trivia(true);
+        if parser.current_kind() == Some(SyntaxKind::UsesKw) {
+            parser.parse(super::func::UsesClauseScope::default())?;
+        }
         if parser.find_and_pop(SyntaxKind::Eq, ExpectedKind::Unspecified)? {
             parser.bump();
             parse_expr(parser)?;
@@ -1024,12 +1170,10 @@ impl super::Parse for TypeAliasScope {
         parser.bump_expected(SyntaxKind::TypeKw);
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Lt, SyntaxKind::Eq]);
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::TypeAlias))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::TypeAlias)?;
 
         parser.pop_recovery_stack();
-        parse_generic_params_opt(parser, true)?;
+        parse_generic_params_opt(parser)?;
 
         if parser.find_and_pop(SyntaxKind::Eq, ExpectedKind::Unspecified)? {
             parser.bump();
@@ -1052,6 +1196,11 @@ fn parse_fn_item_block<S: TokenStream>(
         parser.set_newline_as_trivia(true);
         if matches!(parser.current_kind(), Some(SyntaxKind::RBrace) | None) {
             break;
+        }
+
+        if parser.at_quote_hole() {
+            parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
+            continue;
         }
 
         let mut checkpoint = attr::parse_attr_list(parser)?;
@@ -1094,6 +1243,11 @@ fn parse_trait_item_block<S: TokenStream>(
             break;
         }
 
+        if parser.at_quote_hole() {
+            parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
+            continue;
+        }
+
         let mut checkpoint = attr::parse_attr_list(parser)?;
 
         // Trait methods may be `unsafe`; their visibility is the trait's.
@@ -1132,11 +1286,7 @@ fn parse_trait_item_block<S: TokenStream>(
             Some(SyntaxKind::UsesKw) => {
                 parser.parse_cp(TraitUsesItemScope::default(), checkpoint)?;
             }
-            Some(SyntaxKind::Ident)
-                if parser.is_ident("shape")
-                    && parser.peek_n_non_trivia(2).as_slice()
-                        == [SyntaxKind::Ident, SyntaxKind::Ident] =>
-            {
+            Some(SyntaxKind::Ident) if super::expr_atom::at_quoted_shape(parser) => {
                 parser.parse_cp(TraitShapeItemScope::default(), checkpoint)?;
             }
             _ => {

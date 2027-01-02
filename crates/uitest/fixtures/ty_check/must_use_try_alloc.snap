@@ -1,0 +1,44 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/must_use_try_alloc.fe
+---
+error[8-0082]: unused return value of function `try_reserve`
+  ┌─ must_use_try_alloc.fe:5:5
+  │
+5 │     vec.try_reserve(4)
+  │     ^^^^^^^^^^^^^^^^^^ use this value or explicitly discard it with `let _ = ...`
+  │
+  = this function is marked `#[must_use]`
+
+error[8-0082]: unused return value of function `try_resize`
+  ┌─ must_use_try_alloc.fe:6:5
+  │
+6 │     vec.try_resize(2)
+  │     ^^^^^^^^^^^^^^^^^ use this value or explicitly discard it with `let _ = ...`
+  │
+  = this function is marked `#[must_use]`
+
+error[8-0082]: unused return value of function `try_reserve`
+  ┌─ must_use_try_alloc.fe:9:5
+  │
+9 │     buf.try_reserve(16)
+  │     ^^^^^^^^^^^^^^^^^^^ use this value or explicitly discard it with `let _ = ...`
+  │
+  = this function is marked `#[must_use]`
+
+error[8-0082]: unused return value of function `try_resize`
+   ┌─ must_use_try_alloc.fe:10:5
+   │
+10 │     buf.try_resize(8)
+   │     ^^^^^^^^^^^^^^^^^ use this value or explicitly discard it with `let _ = ...`
+   │
+   = this function is marked `#[must_use]`
+
+error[8-0082]: unused return value of function `try_reserve`
+   ┌─ must_use_try_alloc.fe:13:5
+   │
+13 │     map.try_reserve(4)
+   │     ^^^^^^^^^^^^^^^^^^ use this value or explicitly discard it with `let _ = ...`
+   │
+   = this function is marked `#[must_use]`

@@ -1,0 +1,47 @@
+// A trait with a const parameter, whose requirement reads `Self`'s own
+// constant, is written as a bound in each place a bound may be written. Each
+// use used to abort the compiler with a `WrongBasis` panic while the trait's
+// parameters were still being settled.
+trait K {
+    const V: usize
+}
+
+struct A<const N: usize> {}
+
+trait B {}
+
+impl<const N: usize> B for A<N> {}
+
+trait T<const N: usize>: K where A<{ Self::V }>: B {
+    type Item
+}
+
+trait TWithParam<const N: usize>: K where A<{ Self::V + N }>: B {}
+
+trait Sub: T<1> {}
+
+struct One {}
+
+impl K for One {
+    const V: usize = 1
+}
+
+impl T<1> for One {
+    type Item = u8
+}
+
+struct OnStruct<X: T<1>> {}
+
+struct OnWhere<X> where X: T<1> {}
+
+enum OnEnum<X: T<1>> {
+    Only,
+}
+
+type OnAlias<X: T<1>> = X
+
+type Out = <One as T<1>>::Item
+
+struct OnSupertrait<X: Sub> {}
+
+struct OnParamTrait<X: TWithParam<1>> {}

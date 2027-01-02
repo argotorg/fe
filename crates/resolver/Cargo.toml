@@ -1,6 +1,6 @@
 [package]
 name = "fe-resolver"
-version = "26.6.0"
+version = "26.7.0"
 authors = ["The Fe Developers <snakecharmers@ethereum.org>"]
 edition.workspace = true
 license = "Apache-2.0"
@@ -38,7 +38,13 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

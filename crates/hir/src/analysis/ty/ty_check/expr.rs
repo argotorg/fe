@@ -8,26 +8,28 @@ use crate::core::{
     hir_def::{
         ArithBinOp, BinOp, BindingMarker, CallArg as HirCallArg, CallableDef, CompBinOp, Cond,
         CondId, Expr, ExprId, FieldIndex, Func, FuncParam, FuncParamListId, FuncParamMode, IdentId,
-        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, Stmt, StmtId,
-        TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
+        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, PathKind, Stmt,
+        StmtId, TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
     },
     semantic::{EffectRequirement, EffectRequirementKey as SemanticEffectRequirementKey},
 };
 use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
-    BodyOwner, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef, EffectArg,
-    EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable, ValuePathRef,
+    BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
+    EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
-        ParamSite, PendingEffects, PendingEffectsTarget, PendingNegation, Prober, ProvidedEffect,
-        TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
+        ParamSite, PendingEffects, PendingEffectsTarget, PendingMethodCandidate, PendingNegation,
+        Prober, ProvidedEffect, TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
+        string_literal_default_ty,
     },
     has_invisible_newtype_field, merged_borrow_provider,
     path::ResolvedPathInBody,
     stmt::ForLoopCall,
-    transparent_newtype_field_ty, ty_may_be_code_region_token,
+    transparent_newtype_field_ty,
 };
 use crate::analysis::place::{Place, PlaceBase};
 use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes};
@@ -35,13 +37,13 @@ use crate::analysis::ty::{
     AddressSpace,
     assoc_const::{AssocConstUse, InherentConstUse},
     canonical::{Canonicalized, Solution},
-    const_ty::{LoweringContext, instantiate_inherent_const_decl_ty},
+    const_ty::{ConstructorUse, LoweringContext, instantiate_inherent_const_decl_ty},
     corelib::{
         resolve_core_range_types, resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
     },
     diagnostics::{
-        BodyDiag, FuncBodyDiag, MarkerPosition, MustUseSubject, MutabilityFix, ReadOnlyProvider,
-        TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
+        BodyDiag, EffectDiagKey, FuncBodyDiag, MarkerPosition, MustUseSubject, MutabilityFix,
+        ReadOnlyProvider, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
     },
     effects::{
         EffectKeyKind, EffectPatternKey, EffectQuery, EffectRequirementDecl, EffectWitness,
@@ -60,42 +62,51 @@ use crate::analysis::ty::{
             instantiate_trait_pattern_in_with_bindings,
         },
         normalize_effect_identity_trait, place_effect_provider_param_index_map,
-        rows::{RowExpansion, RowKey, RowPath, expand_rows},
+        rows::{
+            RowExpansion, RowKey, RowPath, expand_rows, row_needs_qualification,
+            row_qualify_assoc_tys,
+        },
         stored_value_contains_implicit_layout_params, stored_value_contains_out_of_scope_params,
     },
     fold::{TyFoldable as _, TyFolder},
+    generic_defaults::visit_trait_default_types,
     instantiate_trait_self,
     normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
     shape::{
-        Shape, SumKind, is_param_product, lower_opaque_param, lower_param_product, may_name_shape,
-        param_product_diags, sum_kind,
+        Shape, SumKind, check_param_product, is_param_product, lower_opaque_param,
+        lower_param_product, may_name_shape, sum_kind,
     },
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
+        explicit_trait_path_arg_count, is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
     },
     ty_def::{
-        BorrowKind, ClosureDef, ClosureTy, PrimTy, TyBase, TyData, TyVarSort,
-        int_literal_fits_prim, prim_int_bits,
+        BorrowKind, ClosureDef, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
+        TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
-    ty_error::{diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags},
+    ty_error::{
+        WrittenPath, diag_from_invalid_cause, emit_invalid_ty_error, first_invalid_ty_cause,
+        generic_arg_list_diags, written_path_diags,
+    },
     unify::UnificationTable,
 };
 use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
         EarlyNameQueryId, ExpectedPathKind, NameDomain, NameResBucket, NameResolutionError,
-        PathRes, QueryDirective,
+        PathRes, PathResError, PathResErrorKind, QueryDirective,
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
-            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError,
-            select_callable_value_method, select_method_candidate, select_trait_method_candidates,
+            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
+            TraitMethodCand, select_callable_value_method, select_filtered_method,
+            select_method_candidate, select_trait_method_candidates,
         },
         resolve_name_res_with_minter, resolve_query,
     },
@@ -113,7 +124,7 @@ use crate::analysis::{
     },
 };
 use crate::core::semantic::storage_slot_span;
-use crate::hir_def::{BlockKind, FieldParent, ItemKind, scope_graph::ScopeId};
+use crate::hir_def::{BlockKind, FieldParent, ItemKind, Trait, scope_graph::ScopeId};
 use common::{compilation::Target, indexmap::IndexMap};
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +155,65 @@ struct EffectEvidence<'db> {
     commit: EffectCommitPlan<'db>,
 }
 
+/// An open string literal: its root variable, its length and its default type.
+pub(super) struct OpenLiteral<'db> {
+    pub(super) var: TyId<'db>,
+    pub(super) min_len: usize,
+    pub(super) default: TyId<'db>,
+}
+
+/// A deferred call on an open string literal: what it waits on, for the label
+/// that tells where to annotate.
+pub(super) struct DeferredLiteralCall<'db> {
+    call: ExprId,
+    args: Vec<ExprId>,
+    result: TyId<'db>,
+    /// Where the literal is written, if known.
+    literal: Option<DynLazySpan<'db>>,
+}
+
+/// One of the two types an open string literal can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiteralSide {
+    /// An inline `String` of an open length.
+    Inline,
+    Dyn,
+}
+
+/// How a method looks up on one of the two types of a literal.
+enum StringSide<'db> {
+    Missing,
+    Inherent,
+    /// The traits it comes from.
+    Traits(Vec<Trait<'db>>),
+    /// Found, but selection reports something other than a method: an
+    /// ambiguity among inherent methods.
+    Unusable,
+}
+
+/// A trait that has the method, and the string types that implement it.
+pub(super) struct LiteralTrait<'db> {
+    def: Trait<'db>,
+    inline: bool,
+    dyn_: bool,
+}
+
+/// The types an open string literal can take as the receiver of a method:
+/// see `string_receiver_choice`.
+pub(super) enum StringReceiver<'db> {
+    /// The receiver is not an open string literal.
+    NotLiteral,
+    /// Neither type has the method; the type is the literal's default.
+    Neither(TyId<'db>),
+    /// Only this type has it, as an inherent method.
+    InherentOnly(LiteralSide),
+    /// Every type that has it has it from a trait.
+    Traits(Vec<LiteralTrait<'db>>),
+    /// Both types have it, at least one as an inherent method: the call needs
+    /// the literal's type.
+    Shared,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssignLhsStatus {
     Assignable,
@@ -154,7 +224,7 @@ enum AssignLhsStatus {
 #[derive(Debug, Clone, Default)]
 pub(super) struct EffectCommitPlan<'db> {
     key_match: Option<KeyMatchCommit<'db>>,
-    trait_solutions: SmallVec<[(TraitInstId<'db>, Solution<TraitGoalSolution<'db>>); 2]>,
+    trait_solutions: SmallVec<[(TraitInstId<'db>, Solution<'db, TraitGoalSolution<'db>>); 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +277,30 @@ fn keyed_effect_evidence<'db>(matched: MatchedKeyedEntry<'db>) -> EffectEvidence
 }
 
 impl<'db> TyChecker<'db> {
+    pub(super) fn check_inherent_const(
+        &mut self,
+        impl_: crate::hir_def::Impl<'db>,
+        recv_ty: TyId<'db>,
+        name: IdentId<'db>,
+        span: DynLazySpan<'db>,
+    ) -> Option<TyId<'db>> {
+        let (ty, bounds) =
+            instantiate_inherent_const_decl_ty(self.db, &mut self.table, impl_, recv_ty, name)?;
+        match bounds {
+            Err(reason) => self.env.defer_for(reason),
+            Ok(bounds) => {
+                for &goal in bounds.list(self.db) {
+                    self.env.register_trait_obligation(TraitObligation {
+                        goal,
+                        origin: TraitObligationOrigin::GenericConfirmation,
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+        Some(ty)
+    }
+
     fn code_region_intrinsic_kind(
         &self,
         callable_def: CallableDef<'db>,
@@ -334,23 +428,25 @@ impl<'db> TyChecker<'db> {
     }
 
     /// The core function `unwrap` of the `Option` or `Result` `sum_ty` panics
-    /// with on its empty variant: `panic`, or `panic_with_value` of the error.
+    /// with on its empty variant: `panic`, or `panic_unwrap_err` of the error.
     fn sum_shape_panic(&mut self, sum_ty: TyId<'db>, span: DynLazySpan<'db>) -> Callable<'db> {
         let kind = sum_kind(self.db, self.env.scope(), sum_ty)
             .expect("a sum shape is an `Option` or a `Result`");
+        // `panic_unwrap_err` is `pub(ingot)`, and resolves from any scope
+        // here: resolving a library path doesn't check visibility.
         let path = match kind {
             SumKind::Option => "core::panic",
-            SumKind::Result => "core::panic_with_value",
+            SumKind::Result => "core::panic_unwrap_err",
         };
         let func = resolve_lib_func_path(self.db, self.env.scope(), path)
-            .expect("core declares `panic` and `panic_with_value`");
+            .expect("core declares `panic` and `panic_unwrap_err`");
         let func_ty = self.instantiate_to_term(TyId::func(self.db, CallableDef::Func(func)));
         let callable = Callable::new(self.db, func_ty, span, None)
             .unwrap_or_else(|_| panic!("`{path}` is callable"));
         if kind == SumKind::Result {
             self.table
                 .unify(callable.generic_args()[0], sum_ty.generic_args(self.db)[0])
-                .expect("`panic_with_value` takes any error");
+                .expect("`panic_unwrap_err` takes any error");
         }
         callable
     }
@@ -374,10 +470,7 @@ impl<'db> TyChecker<'db> {
                     self.push_diag(BodyDiag::TypeSizeOverflow { primary, ty });
                     return false;
                 }
-                // A type with parameters is laid out at each instance.
-                ConstIntrinsicKind::StorageSlots
-                    if !ty.has_param(self.db) && !ty.has_var(self.db) =>
-                {
+                ConstIntrinsicKind::StorageSlots => {
                     if let Err(error) = storage_slot_span(self.db, ty) {
                         self.push_diag(BodyDiag::NoStorageLayout {
                             primary,
@@ -455,10 +548,16 @@ impl<'db> TyChecker<'db> {
 
         let expected = normalize_ty(self.db, expected, self.env.scope(), self.env.assumptions());
 
+        self.env.set_never_coercion(expr, false);
         self.env.enter_expr(expr);
         let mut actual = match expr_data {
             Expr::Lit(LitKind::String(string_id)) => {
-                ExprProp::new(self.string_literal_ty(*string_id, expected), true)
+                let ty = self.string_literal_ty(*string_id, expected);
+                if ty.is_ty_var(self.db) {
+                    self.string_literal_spans
+                        .push((ty, expr.span(self.body()).into()));
+                }
+                ExprProp::new(ty, true)
             }
             Expr::Lit(LitKind::Int(integer)) if integer.data(self.db).bits() > 256 => {
                 // No primitive integer type can represent more than one EVM word.
@@ -490,8 +589,8 @@ impl<'db> TyChecker<'db> {
                 ));
                 ExprProp::invalid(self.db)
             }
-            Expr::MethodCall(..) => self.check_method_call(expr, expr_data),
-            Expr::Path(..) => self.check_path(expr, expr_data),
+            Expr::MethodCall(..) => self.check_method_call(expr, expr_data, expected),
+            Expr::Path(..) => self.check_path(expr, expr_data, expected),
             Expr::RecordInit(..) => self.check_record_init(expr, expr_data, expected),
             Expr::Field(..) => self.check_field(expr, expr_data),
             Expr::Tuple(..) => self.check_tuple(expr, expr_data, expected),
@@ -502,7 +601,10 @@ impl<'db> TyChecker<'db> {
             Expr::Assign(..) => self.check_assign(expr, expr_data),
             Expr::AugAssign(..) => self.check_aug_assign(expr, expr_data),
             Expr::With(bindings, body) => {
-                self.check_with(bindings, *body, expected, result_discarded)
+                self.check_with(expr, bindings, *body, expected, result_discarded)
+            }
+            Expr::ItemQuote { candidates, holes } => {
+                self.check_item_quote(candidates, holes, expected)
             }
         };
         self.env.leave_expr();
@@ -729,10 +831,9 @@ impl<'db> TyChecker<'db> {
         };
         let params = params.data(self.db);
         let span: DynLazySpan<'db> = expr.span(self.body()).into();
-        if matches!(
-            self.env.owner(),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
-        ) {
+        if matches!(self.env.owner(), BodyOwner::AnonConstBody { .. })
+            && !crate::analysis::ty::const_check::body_supports_const_closures(self.db, self.body())
+        {
             self.push_diag(BodyDiag::ClosureInConstContext {
                 primary: span.clone(),
             });
@@ -812,7 +913,7 @@ impl<'db> TyChecker<'db> {
             param_shapes.push(shape);
         }
         let ret = match ret_ty {
-            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty(), true),
+            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty()),
             None => expectation
                 .and_then(|expectation| expectation.ret)
                 .unwrap_or_else(|| self.fresh_ty()),
@@ -911,13 +1012,8 @@ impl<'db> TyChecker<'db> {
                 SemanticEffectRequirementKey::Type(self.table.fold_ty(self.db, key.carrier))
             }
             EffectPatternKey::Trait(key) => SemanticEffectRequirementKey::Trait(
-                TraitKeySchema {
-                    def: key.def,
-                    args_no_self: key.args_no_self.clone(),
-                    assoc_bindings: key.assoc_bindings.clone(),
-                }
-                .into_trait_inst(self.db)
-                .fold_with(self.db, &mut self.table),
+                key.to_trait_inst(self.db)
+                    .fold_with(self.db, &mut self.table),
             ),
         };
         let has_var = match &key {
@@ -997,7 +1093,7 @@ impl<'db> TyChecker<'db> {
     ) -> Shape<'db> {
         let db = self.db;
         let annotation = param.ty.to_opt();
-        let (mode, payload) = match annotation.map(|ty| ty.data(db)) {
+        let (mode, payload, payload_span) = match annotation.map(|ty| ty.data(db)) {
             Some(TypeKind::Mode(mode, payload)) => (
                 Some(match mode {
                     TypeMode::Own => FuncParamMode::Own,
@@ -1018,8 +1114,9 @@ impl<'db> TyChecker<'db> {
                     }
                 }),
                 payload.to_opt(),
+                span.clone().into_mode_type().inner(),
             ),
-            _ => (None, annotation),
+            _ => (None, annotation, span.clone()),
         };
         let param_mode = mode
             .or_else(|| expected.and_then(Shape::param_mode))
@@ -1035,7 +1132,8 @@ impl<'db> TyChecker<'db> {
             }
             Some(ty) if is_param_product(db, ty) => {
                 let (scope, assumptions) = (self.env.scope(), self.env.assumptions());
-                let diags = param_product_diags(db, ty, scope, span, assumptions);
+                let diags =
+                    check_param_product(db, ty, scope, span, assumptions, &LoweringContext::new());
                 if !diags.is_empty() {
                     diags.into_iter().for_each(|diag| self.push_diag(diag));
                     return Shape::Owned(TyId::invalid(db, InvalidCause::Other));
@@ -1059,7 +1157,7 @@ impl<'db> TyChecker<'db> {
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, span.clone(), true);
+                let lowered = self.lower_ty(ty, payload_span);
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
@@ -1090,10 +1188,21 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
+        // The result of a method on an open literal has no type to apply an
+        // operator to yet.
+        if matches!(op, UnOp::Plus | UnOp::Minus | UnOp::Not | UnOp::BitNot)
+            && self.refuse_waiting_literal(prop.ty, lhs.span(self.body()).into())
+        {
+            return ExprProp::invalid(self.db);
+        }
+
         if *op == UnOp::Deref {
-            // Calldata is immutable input.
+            // Calldata and code are read-only spaces.
             if let Some((pointee, space)) = prop.ty.as_ptr(self.db) {
-                return ExprProp::new(pointee, space != AddressSpace::Calldata);
+                return ExprProp::new(
+                    pointee,
+                    !matches!(space, AddressSpace::Calldata | AddressSpace::Code),
+                );
             }
 
             let expected = TyId::ptr_to(self.db, self.fresh_ty());
@@ -1169,10 +1278,21 @@ impl<'db> TyChecker<'db> {
             };
         }
 
+        if prop.ty.contains_type_eval(self.db) {
+            prop.ty = self.normalize_ty(prop.ty);
+            if prop.ty.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, prop.ty, lhs.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
+
         let base_ty = prop.ty.base_ty(self.db);
         if base_ty.is_ty_var(self.db) {
-            let diag = BodyDiag::TypeMustBeKnown(lhs.span(self.body()).into());
-            self.push_diag(diag);
+            self.report_type_must_be_known(prop.ty, lhs.span(self.body()).into());
             return ExprProp::invalid(self.db);
         }
 
@@ -1289,6 +1409,7 @@ impl<'db> TyChecker<'db> {
     fn check_try(&mut self, expr: ExprId, inner: ExprId) -> ExprProp<'db> {
         let prop = self.check_expr_unknown(inner);
         let ty = prop.ty.fold_with(self.db, &mut self.table);
+        let ty = self.normalize_ty(ty);
         if ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -1300,7 +1421,8 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
-        let ret = self.expected.fold_with(self.db, &mut self.table);
+        let ret_expected = self.expected.fold_with(self.db, &mut self.table);
+        let ret = self.normalize_ty(ret_expected);
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option
                 || self
@@ -1312,7 +1434,7 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(BodyDiag::TryReturnMismatch {
                     primary: expr.span(self.body()).into(),
                     operand: ty,
-                    ret,
+                    ret: ret_expected,
                 });
             }
             return ExprProp::invalid(self.db);
@@ -1342,7 +1464,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let span = expr.span(self.body()).into_cast_expr().ty();
-        let target_ty = self.lower_ty(hir_target_ty, span, true);
+        let target_ty = self.lower_ty(hir_target_ty, span);
         if target_ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -1363,86 +1485,134 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        let from = normalize_ty(
-            self.db,
-            inner_prop.ty,
-            self.env.scope(),
-            self.env.assumptions(),
-        );
-        let to = normalize_ty(self.db, target_ty, self.env.scope(), self.env.assumptions());
+        let from = self.normalize_ty(inner_prop.ty);
+        let to = self.normalize_ty(target_ty);
+
+        if self.refuse_waiting_literal(from, inner_expr.span(self.body()).into()) {
+            return ExprProp::invalid(self.db);
+        }
 
         if from == to {
             return ExprProp::new(to, true);
         }
 
-        if let Partial::Present(Expr::Lit(LitKind::Int(int_id))) =
-            inner_expr.data(self.db, self.body())
-        {
+        let from_leaf = self.peel_transparent_newtypes(from);
+        let to_leaf = self.peel_transparent_newtypes(to);
+        let literal = match inner_expr.data(self.db, self.body()) {
+            Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
+            Partial::Present(Expr::Un(inner, UnOp::Minus)) => {
+                match inner.data(self.db, self.body()) {
+                    Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, true)),
+                    _ => None,
+                }
+            }
+            Partial::Present(Expr::Un(inner, UnOp::Plus)) => {
+                match inner.data(self.db, self.body()) {
+                    Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let literal = if let Some((int_id, negative)) = literal {
+            if negative {
+                self.env.take_pending_negation(inner_expr);
+            }
             let value = int_id.data(self.db);
-            let leaf = self.peel_transparent_newtypes(to);
-            if to.is_string(self.db) && self.int_literal_fits_in_ty(value, TyId::u256(self.db)) {
+            if !negative
+                && to.is_string(self.db)
+                && self.int_literal_fits_in_ty(value, TyId::u256(self.db))
+            {
                 let _ = self.table.unify(from, TyId::u256(self.db));
                 return ExprProp::new(to, true);
             }
 
-            if self.int_literal_fits_in_ty(value, to) {
-                // Unify the literal's type variable with the target leaf type
-                // so it doesn't remain unresolved.
-                let _ = self.table.unify(from, leaf);
+            // Unify the literal's type variable with the target leaf type, or
+            // with a word for a target no literal converts to, so it doesn't
+            // remain unresolved and report a spurious "type annotation needed".
+            // A negated literal takes the signed word, which holds it.
+            let leaf_or_word = if to_leaf.is_integral(self.db) {
+                to_leaf
+            } else if negative {
+                TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::I256)))
+            } else {
+                TyId::u256(self.db)
+            };
+            let _ = self.table.unify(from, leaf_or_word);
+            let fits = if negative {
+                self.negated_int_literal_fits_in_ty(value, to)
+            } else {
+                self.int_literal_fits_in_ty(value, to)
+            };
+            if fits {
                 return ExprProp::new(to, true);
             }
-
-            // Unify to prevent a spurious "type annotation needed" error.
-            let _ = self.table.unify(from, leaf);
-            let diag = BodyDiag::InvalidCast {
-                primary: expr.span(self.body()).into(),
-                from,
-                to,
-                hint: Some(format!(
-                    "integer literal `{}` is not representable in `{}`",
-                    value,
-                    leaf.pretty_print(self.db),
-                )),
-            };
-            self.push_diag(diag);
-            return ExprProp::invalid(self.db);
-        }
-
-        // Fail if the source type is unknown.
-        if from.base_ty(self.db).is_ty_var(self.db) {
-            let diag = BodyDiag::TypeMustBeKnown(inner_expr.span(self.body()).into());
-            self.push_diag(diag);
-            return ExprProp::invalid(self.db);
-        }
-
-        if self.is_lossless_cast(from, to)
-            || self.is_provably_lossless_cast_expr(inner_expr, from, to)
-        {
-            return ExprProp::new(to, true);
-        }
-
-        // Check if the cast failed due to invisible struct fields.
-        let hint = if has_invisible_newtype_field(self.db, self.env.scope(), from)
-            || has_invisible_newtype_field(self.db, self.env.scope(), to)
-        {
-            Some("cast is not allowed because the struct field is not `pub`".to_string())
-        } else if from.as_ptr(self.db).is_some() && to.as_ptr(self.db).is_some() {
-            Some("a pointer cannot change its address space".to_string())
-        } else if from.as_ptr(self.db).is_some() || to.as_ptr(self.db).is_some() {
-            Some(
-                "a memory pointer converts only to and from its `usize` address, and a state \
-                 pointer to and from its `u256` slot or offset"
-                    .to_string(),
-            )
+            Some((value, negative))
         } else {
             None
+        };
+
+        if literal.is_none() {
+            // Fail if the source type is unknown.
+            if from.base_ty(self.db).is_ty_var(self.db) {
+                self.report_type_must_be_known(from, inner_expr.span(self.body()).into());
+                return ExprProp::invalid(self.db);
+            }
+
+            if self.is_lossless_cast(from, to)
+                || self.is_provably_lossless_cast_expr(inner_expr, from, to)
+            {
+                return ExprProp::new(to, true);
+            }
+        }
+
+        // Only a conversion between integers can fail for being lossy; any
+        // other failing cast is one `as` has no rule for.
+        let db = self.db;
+        let lossy = from_leaf.is_integral(db) && to_leaf.is_integral(db);
+        let note = if let Some((value, negative)) = literal
+            && to_leaf.is_integral(db)
+        {
+            format!(
+                "integer literal `{}{value}` is not representable in `{}`",
+                if negative { "-" } else { "" },
+                to_leaf.pretty_print(db),
+            )
+        } else if has_invisible_newtype_field(db, self.env.scope(), from)
+            || has_invisible_newtype_field(db, self.env.scope(), to)
+        {
+            "cast is not allowed because the struct field is not `pub`".to_string()
+        } else if lossy {
+            "try using `.downcast()` for checked narrowing/sign changes, or \
+             `.downcast_truncate()` / `.downcast_saturate()` / `.downcast_unchecked()`"
+                .to_string()
+        } else if from_leaf.as_ptr(db).is_some() && to_leaf.as_ptr(db).is_some() {
+            "a pointer cannot change its address space".to_string()
+        } else if from_leaf.as_ptr(db).is_some() || to_leaf.as_ptr(db).is_some() {
+            "a memory pointer converts only to and from its `usize` address, and a state \
+             pointer to and from its `u256` slot or offset"
+                .to_string()
+        } else if from_leaf.is_string(db) || to_leaf.is_string(db) {
+            "a `String` converts only to and from `u256`".to_string()
+        } else if from_leaf.is_unit_variant_only_enum(db) && to_leaf.is_integral(db) {
+            format!(
+                "`as` does not convert `{}`: a fieldless enum has no integer conversion; use a \
+                 `match` to map its variants to values",
+                from_leaf.pretty_print(db),
+            )
+        } else if !(from_leaf.is_integral(db) || from_leaf.is_bool(db)) {
+            format!("`as` does not convert `{}`", from_leaf.pretty_print(db))
+        } else {
+            // An integer or `bool` source converts to any integer.
+            format!("`as` does not convert to `{}`", to_leaf.pretty_print(db))
         };
 
         let diag = BodyDiag::InvalidCast {
             primary: expr.span(self.body()).into(),
             from,
             to,
-            hint,
+            lossy,
+            note,
         };
         self.push_diag(diag);
         ExprProp::invalid(self.db)
@@ -1561,7 +1731,11 @@ impl<'db> TyChecker<'db> {
                 let Some(name) = field.name(self.db) else {
                     continue;
                 };
-                self.push_diag(PathResDiag::Invisible(span, name, scope.name_span(self.db)));
+                self.push_diag(PathResDiag::Invisible(
+                    span,
+                    Some(name),
+                    scope.name_span(self.db),
+                ));
                 return false;
             }
         }
@@ -1695,6 +1869,19 @@ impl<'db> TyChecker<'db> {
             }
         }
 
+        let mut lhs = lhs;
+        if lhs.ty.contains_type_eval(self.db) {
+            lhs.ty = self.normalize_ty(lhs.ty);
+            if lhs.ty.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, lhs.ty, lhs_expr.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
+
         // The operators on integers, including ones whose type is not yet
         // known, and on bools are built in.
         if let Some(builtin) = self.builtin_binary_op(lhs.ty, op) {
@@ -1709,14 +1896,21 @@ impl<'db> TyChecker<'db> {
             return ExprProp::new(ty, true);
         }
 
+        if self.refuse_waiting_literal(lhs.ty, lhs_expr.span(self.body()).into()) {
+            // The right operand is checked against no type, so that a literal
+            // there does not report a type annotation as well.
+            let no_ty = TyId::invalid(self.db, InvalidCause::Other);
+            self.check_expr(rhs_expr, no_ty);
+            return ExprProp::invalid(self.db);
+        }
+
         // Fail if lhs ty is unknown. An open string literal's operator is
         // looked up on the types the literal may take.
         if let TyData::TyVar(var) = lhs.ty.base_ty(self.db).data(self.db)
             && !matches!(var.sort, TyVarSort::String { .. })
         {
             self.check_expr_unknown(rhs_expr);
-            let diag = BodyDiag::TypeMustBeKnown(lhs_expr.span(self.body()).into());
-            self.push_diag(diag);
+            self.report_type_must_be_known(lhs.ty, lhs_expr.span(self.body()).into());
             return ExprProp::invalid(self.db);
         }
 
@@ -1778,7 +1972,8 @@ impl<'db> TyChecker<'db> {
         let scrutinee_prop = self.check_expr(scrutinee, scrutinee_ty);
         self.take_initializer_marker(scrutinee, &[pat], MarkerPosition::Scrutinee);
         let scrutinee_prop = self.open_matched_place(scrutinee, scrutinee_prop, [pat]);
-        self.check_pat(pat, scrutinee_prop.ty);
+        let pat_ty = self.scrutinee_pat_ty(scrutinee, scrutinee_prop.ty, &[pat]);
+        self.check_refutable_pat(pat, pat_ty);
         self.bind_pattern_source(pat, scrutinee, &scrutinee_prop, false);
 
         ExprProp::new(TyId::bool(self.db), true)
@@ -1920,8 +2115,130 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    fn check_item_quote(
+        &mut self,
+        candidates: &[crate::core::meta::CodeKind],
+        holes: &[(ExprId, crate::core::meta::QuoteHoleExpect)],
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
+        use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty, code_ty_for_kind};
+
+        let expected_resolved = self.table.instantiate_to_term(expected);
+        let default_kind = candidates.first().copied().unwrap_or(CodeKind::Item);
+        let chosen_kind = code_kind_from_ty(self.db, expected_resolved)
+            .filter(|kind| candidates.contains(kind))
+            .unwrap_or(default_kind);
+
+        let ident_ty = |tc: &Self| {
+            crate::analysis::ty::corelib::resolve_lib_type_path(
+                tc.db,
+                tc.env.scope(),
+                "core::meta::Ident",
+            )
+            .unwrap_or_else(|| TyId::invalid(tc.db, InvalidCause::Other))
+        };
+        let body = self.body();
+        for &(hole_expr, hole_expect) in holes {
+            let hole_expect = match hole_expect {
+                QuoteHoleExpect::BlockTopLevel => match chosen_kind {
+                    CodeKind::Item => QuoteHoleExpect::Item,
+                    CodeKind::Pat => QuoteHoleExpect::Pat,
+                    _ => QuoteHoleExpect::StmtOrExpr,
+                },
+                other => other,
+            };
+            match hole_expect {
+                QuoteHoleExpect::Spread(expected_spread_kind) => {
+                    let expected_spread_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), expected_spread_kind)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_spread_ty);
+                }
+                QuoteHoleExpect::Item => {
+                    let expected_item_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Item)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_item_ty);
+                }
+                QuoteHoleExpect::Arm => {
+                    let expected_arm_ty =
+                        code_ty_for_kind(self.db, self.env.scope(), CodeKind::Arm)
+                            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                    self.check_expr(hole_expr, expected_arm_ty);
+                }
+                QuoteHoleExpect::Ident => {
+                    self.check_expr(hole_expr, ident_ty(self));
+                }
+                QuoteHoleExpect::BlockTopLevel => {
+                    unreachable!("BlockTopLevel is resolved before matching")
+                }
+                QuoteHoleExpect::Expr
+                | QuoteHoleExpect::StmtOrExpr
+                | QuoteHoleExpect::Type
+                | QuoteHoleExpect::TypeHead
+                | QuoteHoleExpect::Pat
+                | QuoteHoleExpect::FieldAccess => {
+                    let hole_expected = self.fresh_ty();
+                    let prev_type_hole = if matches!(
+                        hole_expect,
+                        QuoteHoleExpect::Type | QuoteHoleExpect::TypeHead
+                    ) {
+                        self.direct_type_quote_hole
+                            .replace((hole_expr, hole_expect))
+                    } else {
+                        self.direct_type_quote_hole.take()
+                    };
+                    let hole_prop = self.check_expr(hole_expr, hole_expected);
+                    self.direct_type_quote_hole = prev_type_hole;
+                    let hole_ty = self.table.instantiate_to_term(hole_prop.ty);
+                    // An unconstrained name splice still infers Ident. A head
+                    // with its own constructor kind keeps that type instead.
+                    if hole_expect == QuoteHoleExpect::TypeHead
+                        && let TyData::TyVar(var) = hole_ty.data(self.db)
+                        && matches!(var.sort, TyVarSort::General)
+                    {
+                        self.unify_ty((hole_expr, hole_prop), hole_ty, ident_ty(self));
+                        continue;
+                    }
+                    if !hole_ty.has_invalid(self.db)
+                        && !is_valid_single_splice_ty(self.db, hole_ty, hole_expect)
+                    {
+                        let expected_ty = match hole_expect {
+                            QuoteHoleExpect::TypeHead => Some(TyId::type_ty(self.db)),
+                            QuoteHoleExpect::Type => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Ty)
+                            }
+                            QuoteHoleExpect::Pat => {
+                                code_ty_for_kind(self.db, self.env.scope(), CodeKind::Pat)
+                            }
+                            QuoteHoleExpect::FieldAccess => {
+                                crate::analysis::ty::corelib::resolve_lib_type_path(
+                                    self.db,
+                                    self.env.scope(),
+                                    "core::reflect::Field",
+                                )
+                            }
+                            _ => code_ty_for_kind(self.db, self.env.scope(), CodeKind::Expr),
+                        }
+                        .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+                        self.push_diag(BodyDiag::TypeMismatch {
+                            span: hole_expr.span(body).into(),
+                            expected: expected_ty,
+                            given: hole_ty,
+                        });
+                    }
+                }
+            }
+        }
+
+        let ty = code_ty_for_kind(self.db, self.env.scope(), chosen_kind)
+            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+        ExprProp::new(ty, false)
+    }
+
     fn check_with(
         &mut self,
+        expr: ExprId,
         bindings: &[WithBinding<'db>],
         body_expr: ExprId,
         expected: TyId<'db>,
@@ -1931,7 +2248,8 @@ impl<'db> TyChecker<'db> {
         // The keys this `with` provides, each with its binding's span.
         let mut keyed: Vec<(StoredEffectKey<'db>, DynLazySpan<'db>)> = Vec::new();
 
-        for binding in bindings {
+        let params = expr.span(self.body()).into_with_expr().params();
+        for (idx, binding) in bindings.iter().enumerate() {
             let value_prop = self.check_expr_unknown(binding.value);
             // A provider confers authority over its place for the body; it
             // opens no access.
@@ -1953,7 +2271,49 @@ impl<'db> TyChecker<'db> {
             match binding.key_path {
                 Some(key_path) => {
                     if let Some(key_path) = key_path.to_opt() {
+                        let diags = written_path_diags(
+                            self.db,
+                            key_path,
+                            params.clone().param(idx).path(),
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            WrittenPath::EffectKey,
+                        );
+                        self.diags.extend(diags.into_iter().map(FuncBodyDiag::Ty));
                         let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
+                        let is_root_only_key = match crate::analysis::name_resolution::resolve_path(
+                            self.db,
+                            key_path,
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            false,
+                        ) {
+                            Ok(PathRes::Trait(trait_inst)) => {
+                                crate::analysis::ty::is_root_only_trait(
+                                    self.db,
+                                    trait_inst.def(self.db),
+                                )
+                            }
+                            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
+                                crate::analysis::ty::is_restricted_root_provider_ty(self.db, ty)
+                            }
+                            Err(PathResError {
+                                kind: PathResErrorKind::PendingDependency(module),
+                                ..
+                            }) => {
+                                self.defer_path(key_path, module);
+                                continue;
+                            }
+                            _ => false,
+                        };
+                        if is_root_only_key {
+                            self.push_diag(BodyDiag::WithRootOnlyEffect {
+                                primary: params.clone().param(idx).path().into(),
+                                key: Some(key_path),
+                                given: folded_provider_ty,
+                            });
+                            continue;
+                        }
                         match self.validate_keyed_with(
                             key_path,
                             ProvidedEffect {
@@ -2002,7 +2362,21 @@ impl<'db> TyChecker<'db> {
                     }
                 }
                 None => {
-                    self.env.effect_env_mut().insert_unkeyed(provided);
+                    let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
+                    if crate::analysis::ty::denies_unkeyed_provider(
+                        self.db,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        folded_provider_ty,
+                    ) {
+                        self.push_diag(BodyDiag::WithRootOnlyEffect {
+                            primary: binding.value.span(self.body()).into(),
+                            key: None,
+                            given: folded_provider_ty,
+                        });
+                    } else {
+                        self.env.effect_env_mut().insert_unkeyed(provided);
+                    }
                 }
             }
         }
@@ -2056,25 +2430,27 @@ impl<'db> TyChecker<'db> {
 
         if let Some(kind) = self.code_region_intrinsic_kind(callable.callable_def())
             && args.len() == 1
-            && let Some(result) = self.check_code_region_intrinsic(
+        {
+            return self.check_code_region_intrinsic(
                 expr,
                 &mut callable,
                 args,
                 kind,
                 None,
                 Some(*callee),
-            )
-        {
-            return result;
+            );
         }
 
-        callable.check_args(self, args, call_span.clone().args(), None, false);
+        callable.check_args(self, expr, args, call_span.clone().args(), None, false);
 
         // The callee's bounds infer what its rows need, such as the
         // arguments of a function item passed for an `F: Fn(..)`.
         callable.process_constraints(self, expr, call_span.callee().into());
         self.check_callable_effects(expr, &mut callable);
-        self.finish_call(expr, callable)
+        // A trait-path call `Trait::method(literal, ..)` is typed as the method
+        // form is.
+        let literal = callable.trait_inst().map(|inst| inst.self_ty(self.db));
+        self.finish_literal_call(expr, callable, literal)
     }
 
     /// Checks a call `f(..)` of a callable value as the call `f.call(..)` of
@@ -2089,7 +2465,18 @@ impl<'db> TyChecker<'db> {
     ) -> ExprProp<'db> {
         let call_span = expr.span(self.body()).into_call_expr();
         let callee_span: DynLazySpan<'db> = callee.span(self.body()).into();
-        let callee_ty = callee_prop.ty;
+        let callee_ty = if callee_prop.ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(callee_prop.ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) = emit_invalid_ty_error(self.db, normalized, callee_span) {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+            normalized
+        } else {
+            callee_prop.ty
+        };
         let canonical = Canonicalized::new(self.db, callee_ty);
         let candidate = match select_callable_value_method(
             self.db,
@@ -2106,11 +2493,16 @@ impl<'db> TyChecker<'db> {
                     &canonical,
                     ambiguous,
                     args,
+                    false,
                     callee_span,
                 );
             }
             Err(MethodSelectionError::ReceiverTypeMustBeKnown) => {
                 self.push_diag(BodyDiag::TypeMustBeKnown(callee_span));
+                return ExprProp::invalid(self.db);
+            }
+            Err(MethodSelectionError::PendingDependency(reason)) => {
+                self.env.defer_for(reason);
                 return ExprProp::invalid(self.db);
             }
             Err(_) => {
@@ -2153,6 +2545,7 @@ impl<'db> TyChecker<'db> {
         self.env.record_value_call(expr);
         callable.check_args(
             self,
+            expr,
             args,
             call_span.clone().args(),
             Some((callee, callee_prop)),
@@ -2221,10 +2614,430 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    /// The candidates of a call whose method is one of several trait methods.
+    fn pending_method_candidates(
+        &mut self,
+        ambiguous: AmbiguousTraitMethods<'db>,
+        canonical: &Canonicalized<'db, TyId<'db>>,
+        method_name: IdentId<'db>,
+    ) -> Vec<PendingMethodCandidate<'db>> {
+        ambiguous
+            .candidates
+            .into_iter()
+            .map(|candidate| {
+                let (inst, refinements) =
+                    canonical.defer_solution(&mut self.table, candidate.cand.inst);
+                let inst = self.specialize_same_trait_method_inst(method_name, inst);
+                PendingMethodCandidate {
+                    refinements,
+                    inst,
+                    method: candidate.cand.method,
+                    needs_confirmation: candidate.needs_confirmation,
+                    pending: candidate.pending,
+                    literal_self: false,
+                }
+            })
+            .collect()
+    }
+
+    /// How a method looks up on one of the two types an open string literal
+    /// can take: see `string_receiver_choice`.
+    fn string_side(&mut self, ty: Option<TyId<'db>>, method_name: IdentId<'db>) -> StringSide<'db> {
+        let db = self.db;
+        let snapshot = self.snapshot_state();
+        let ty = ty.unwrap_or_else(|| self.fresh_inline_string_ty());
+        let canonical = Canonicalized::new(db, ty);
+        let selected = select_method_candidate(
+            db,
+            &canonical,
+            method_name,
+            self.env.scope(),
+            self.env.assumptions(),
+            None,
+        );
+        // A trait the type reaches only through a bound it does not satisfy,
+        // as every `ByteSource` type reaches `ByteInput::len`, is not one the
+        // type has.
+        let unproven: Vec<(&TraitMethodCand<'db>, bool)> = match &selected {
+            Ok(MethodCandidate::TraitMethod(cand)) => vec![(cand, false)],
+            Ok(MethodCandidate::NeedsConfirmation(cand)) => vec![(cand, true)],
+            Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => ambiguous
+                .candidates
+                .iter()
+                .map(|candidate| (&candidate.cand, candidate.needs_confirmation))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let solve_cx =
+            TraitSolveCx::new(db, self.env.scope()).with_assumptions(self.env.assumptions());
+        let mut unsat = Vec::new();
+        for (cand, needs_confirmation) in unproven {
+            if needs_confirmation {
+                let inst = canonical.preview_solution(&mut self.table, cand.inst);
+                if matches!(
+                    is_goal_satisfiable(db, solve_cx, inst),
+                    GoalSatisfiability::UnSat(_)
+                ) {
+                    unsat.push(cand.method);
+                }
+            }
+        }
+        self.rollback_state(snapshot);
+        let trait_of = |cand: &TraitMethodCand<'db>| cand.method.containing_trait(db);
+        match selected {
+            Ok(MethodCandidate::InherentMethod(_)) => StringSide::Inherent,
+            Ok(MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand)) => {
+                if unsat.contains(&cand.method) {
+                    return StringSide::Missing;
+                }
+                trait_of(&cand).map_or(StringSide::Unusable, |def| StringSide::Traits(vec![def]))
+            }
+            Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
+                let mut traits = Vec::new();
+                let mut unusable = false;
+                for candidate in &ambiguous.candidates {
+                    if unsat.contains(&candidate.cand.method) {
+                        continue;
+                    }
+                    match trait_of(&candidate.cand) {
+                        Some(def) if !traits.contains(&def) => traits.push(def),
+                        Some(_) => {}
+                        None => unusable = true,
+                    }
+                }
+                match (traits.is_empty(), unusable) {
+                    (false, _) => StringSide::Traits(traits),
+                    (true, true) => StringSide::Unusable,
+                    (true, false) => StringSide::Missing,
+                }
+            }
+            // A method the call site cannot see is missing on that side: it is not
+            // one the call could run.
+            Err(
+                MethodSelectionError::NotFound
+                | MethodSelectionError::InvisibleInherentMethod(_)
+                | MethodSelectionError::InvisibleTraitMethod(_),
+            ) => StringSide::Missing,
+            Err(MethodSelectionError::PendingDependency(reason)) => {
+                self.env.defer_for(reason);
+                StringSide::Unusable
+            }
+            Err(_) => StringSide::Unusable,
+        }
+    }
+
+    /// An inline `String` of an open length.
+    fn fresh_inline_string_ty(&mut self) -> TyId<'db> {
+        let string = TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::String)));
+        self.table.instantiate_to_term(string)
+    }
+
+    /// The root variable of `ty`, if it is an open string literal, and the type
+    /// it takes when nothing else decides it.
+    pub(super) fn open_literal_sort(&mut self, ty: TyId<'db>) -> Option<OpenLiteral<'db>> {
+        let var = ty.fold_with(self.db, &mut self.table);
+        let TyData::TyVar(data) = var.data(self.db) else {
+            return None;
+        };
+        let TyVarSort::String { min_len, fallback } = data.sort else {
+            return None;
+        };
+        let default = string_literal_default_ty(self.db, self.env.scope(), min_len, fallback);
+        Some(OpenLiteral {
+            var,
+            min_len,
+            default,
+        })
+    }
+
+    pub(super) fn dyn_string_ty(&self) -> Option<TyId<'db>> {
+        resolve_lib_type_path(self.db, self.env.scope(), "core::abi::DynString")
+    }
+
+    /// The type of `side`: an inline `String` of an open length, or a
+    /// `DynString`.
+    pub(super) fn literal_side_ty(&mut self, side: LiteralSide) -> TyId<'db> {
+        match side {
+            LiteralSide::Inline => self.fresh_inline_string_ty(),
+            LiteralSide::Dyn => self
+                .dyn_string_ty()
+                .expect("a literal receiver is classified only with `DynString` in scope"),
+        }
+    }
+
+    /// Which of the two string types a method looked up on `ty` can be found
+    /// on, if `ty` is an open string literal: the inline `String` (only for a
+    /// literal that is inline by default) and `DynString`. Selection on the
+    /// inline type uses an open length and only classifies: it never builds
+    /// the callee.
+    pub(super) fn string_receiver_choice(
+        &mut self,
+        ty: TyId<'db>,
+        method_name: IdentId<'db>,
+    ) -> StringReceiver<'db> {
+        // The sort of the root variable, not the one the type was made with: a
+        // literal unified with a longer one takes its length.
+        let Some(OpenLiteral {
+            min_len, default, ..
+        }) = self.open_literal_sort(ty)
+        else {
+            return StringReceiver::NotLiteral;
+        };
+        let Some(dyn_ty) = self.dyn_string_ty() else {
+            return StringReceiver::NotLiteral;
+        };
+        // A literal of more than 31 bytes cannot be an inline `String`; one that
+        // begins with a zero byte can, if the context asks for it.
+        let inline_side = if min_len > MAX_INLINE_STRING_BYTES {
+            StringSide::Missing
+        } else {
+            self.string_side(None, method_name)
+        };
+        let dyn_side = self.string_side(Some(dyn_ty), method_name);
+        match (inline_side, dyn_side) {
+            (StringSide::Missing, StringSide::Missing) => StringReceiver::Neither(default),
+            (StringSide::Missing, StringSide::Inherent | StringSide::Unusable) => {
+                StringReceiver::InherentOnly(LiteralSide::Dyn)
+            }
+            (StringSide::Inherent | StringSide::Unusable, StringSide::Missing) => {
+                StringReceiver::InherentOnly(LiteralSide::Inline)
+            }
+            (StringSide::Missing, StringSide::Traits(traits)) => StringReceiver::Traits(
+                traits
+                    .into_iter()
+                    .map(|def| LiteralTrait {
+                        def,
+                        inline: false,
+                        dyn_: true,
+                    })
+                    .collect(),
+            ),
+            (StringSide::Traits(traits), StringSide::Missing) => StringReceiver::Traits(
+                traits
+                    .into_iter()
+                    .map(|def| LiteralTrait {
+                        def,
+                        inline: true,
+                        dyn_: false,
+                    })
+                    .collect(),
+            ),
+            (StringSide::Traits(inline), StringSide::Traits(dyn_)) => {
+                let mut all = inline.clone();
+                for def in &dyn_ {
+                    if !all.contains(def) {
+                        all.push(*def);
+                    }
+                }
+                StringReceiver::Traits(
+                    all.into_iter()
+                        .map(|def| LiteralTrait {
+                            def,
+                            inline: inline.contains(&def),
+                            dyn_: dyn_.contains(&def),
+                        })
+                        .collect(),
+                )
+            }
+            // Both have it, and at least one as an inherent method. Core has no
+            // method both types have inherently; a user trait can give one type
+            // a method the other has inherently.
+            _ => StringReceiver::Shared,
+        }
+    }
+
+    /// `inst` with `new_self` for its `Self`.
+    fn trait_inst_with_self(
+        &mut self,
+        inst: TraitInstId<'db>,
+        new_self: TyId<'db>,
+    ) -> TraitInstId<'db> {
+        struct ReplaceSelf<'db> {
+            from: TyId<'db>,
+            to: TyId<'db>,
+        }
+
+        impl<'db> TyFolder<'db> for ReplaceSelf<'db> {
+            fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+                if ty == self.from {
+                    return self.to;
+                }
+                ty.super_fold_with(db, self)
+            }
+        }
+
+        let db = self.db;
+        let mut folder = ReplaceSelf {
+            from: inst.self_ty(db),
+            to: new_self,
+        };
+        let args = inst
+            .args(db)
+            .iter()
+            .map(|&ty| ty.fold_with(db, &mut folder))
+            .collect::<Vec<_>>();
+        let assoc_type_bindings: IndexMap<_, _> = inst
+            .assoc_type_bindings(db)
+            .iter()
+            .map(|(name, ty)| (*name, ty.fold_with(db, &mut folder)))
+            .collect();
+        TraitInstId::new(db, inst.def(db), args, assoc_type_bindings, inst.mode(db))
+    }
+
+    /// The instance of `def` that `Trait::method(receiver, ..)` has: `receiver`
+    /// for `Self` and an open type for each other parameter.
+    fn trait_inst_for_receiver(
+        &mut self,
+        def: Trait<'db>,
+        receiver_ty: TyId<'db>,
+    ) -> TraitInstId<'db> {
+        let args = self
+            .table
+            .instantiate_with_fresh_vars(def.params(self.db).to_vec());
+        let inst = TraitInstId::new_simple(self.db, def, args);
+        self.trait_inst_with_self(inst, receiver_ty)
+    }
+
+    /// The type of a call on an open literal when it is the same whichever
+    /// string type the literal takes, and known without inference variables:
+    /// `"ab".s()` with `type Out = u8` in both implementations. `None` if it
+    /// depends on the literal's type, which then decides it.
+    fn literal_result_known_either_way(
+        &mut self,
+        callable: &Callable<'db>,
+        receiver_ty: TyId<'db>,
+    ) -> Option<TyId<'db>> {
+        let db = self.db;
+        let ret = self.normalize_ty(callable.ret_ty(db));
+        let literal = self.open_literal_sort(receiver_ty)?.var;
+        let literal_keys = inference_keys(db, &literal);
+        if !super::depends_on_type_inference(db, ret)
+            || !inference_keys(db, &ret)
+                .iter()
+                .any(|key| literal_keys.contains(key))
+        {
+            return None;
+        }
+        let mut results = Vec::with_capacity(2);
+        for side in [LiteralSide::Inline, LiteralSide::Dyn] {
+            let snapshot = self.snapshot_state();
+            let side_ty = self.literal_side_ty(side);
+            let result = self
+                .table
+                .unify(literal, side_ty)
+                .ok()
+                .map(|()| self.normalize_ty(callable.ret_ty(db)));
+            self.rollback_state(snapshot);
+            results.push(result.filter(|ty| !ty.has_var(db))?);
+        }
+        (results[0] == results[1]).then_some(results[0])
+    }
+
+    /// The type a pattern is checked against, given the type `ty` of its scrutinee
+    /// `scrutinee`: invalid, after a report, if `ty` waits on an open string
+    /// literal and a pattern in `pats` destructures it.
+    pub(super) fn scrutinee_pat_ty(
+        &mut self,
+        scrutinee: ExprId,
+        ty: TyId<'db>,
+        pats: &[PatId],
+    ) -> TyId<'db> {
+        if pats.iter().any(|&pat| self.pat_destructures(pat))
+            && self.refuse_waiting_literal(ty, scrutinee.span(self.body()).into())
+        {
+            return TyId::invalid(self.db, InvalidCause::Other);
+        }
+        ty
+    }
+
+    /// Whether `pat` takes its scrutinee apart: a literal, a tuple, a variant or
+    /// a record, as opposed to a binding or `_`.
+    fn pat_destructures(&self, pat: PatId) -> bool {
+        match pat.data(self.db, self.body()) {
+            Partial::Present(
+                Pat::Lit(..) | Pat::Tuple(..) | Pat::PathTuple(..) | Pat::Record(..),
+            ) => true,
+            Partial::Present(Pat::Or(lhs, rhs)) => {
+                self.pat_destructures(*lhs) || self.pat_destructures(*rhs)
+            }
+            _ => false,
+        }
+    }
+
+    /// The open string literal that the projection type `ty` waits on: `ty`
+    /// is a trait's associated type of it, which nothing can be said of until
+    /// the literal's type is decided.
+    fn waiting_literal(&mut self, ty: TyId<'db>) -> Option<TyId<'db>> {
+        let db = self.db;
+        let ty = self.normalize_ty(ty);
+        let TyData::AssocTy(assoc) = ty.data(db) else {
+            return None;
+        };
+        self.open_literal_sort(assoc.trait_.self_ty(db))
+            .map(|literal| literal.var)
+    }
+
+    /// Reports at `at` that the type of the string literal `ty` waits on is
+    /// needed, if it does. Returns whether it did.
+    pub(super) fn refuse_waiting_literal(&mut self, ty: TyId<'db>, at: DynLazySpan<'db>) -> bool {
+        let Some(literal) = self.waiting_literal(ty) else {
+            return false;
+        };
+        self.refuse_string_literal_type(literal, at);
+        true
+    }
+
+    /// Reports at `at` that the type of the open literal `literal` is needed.
+    fn refuse_string_literal_type(&mut self, literal: TyId<'db>, at: DynLazySpan<'db>) {
+        let literal = self
+            .open_literal_sort(literal)
+            .and_then(|literal| self.string_literal_span(literal.var));
+        self.push_diag(BodyDiag::StringLiteralTypeNeeded {
+            primary: at,
+            literal,
+        });
+    }
+
+    /// Where the literal whose root variable is `var` is written.
+    fn string_literal_span(&mut self, var: TyId<'db>) -> Option<DynLazySpan<'db>> {
+        (0..self.string_literal_spans.len()).find_map(|i| {
+            let (ty, span) = self.string_literal_spans[i].clone();
+            (ty.fold_with(self.db, &mut self.table) == var).then_some(span)
+        })
+    }
+
+    /// Reports at `at` that the type `ty` must be known; if `ty` is the result of
+    /// a deferred call on an open literal, as that literal's type is needed.
+    fn report_type_must_be_known(&mut self, ty: TyId<'db>, at: DynLazySpan<'db>) {
+        let ty = ty.fold_with(self.db, &mut self.table);
+        let call = (0..self.deferred_literal_calls.len()).find(|&i| {
+            let result = self.deferred_literal_calls[i].result;
+            result.fold_with(self.db, &mut self.table) == ty
+        });
+        let diag = match call {
+            Some(i) => BodyDiag::StringLiteralTypeNeeded {
+                primary: at,
+                literal: self.deferred_literal_calls[i].literal.clone(),
+            },
+            None => BodyDiag::TypeMustBeKnown(at),
+        };
+        self.push_diag(diag);
+    }
+
+    /// Where the literal a deferred call waits on is written, for the call
+    /// `expr` or one of its arguments.
+    pub(super) fn deferred_literal_label(&self, expr: ExprId) -> Option<DynLazySpan<'db>> {
+        self.deferred_literal_calls
+            .iter()
+            .find(|call| call.call == expr || call.args.contains(&expr))
+            .and_then(|call| call.literal.clone())
+    }
+
     /// Defers a call whose method is one of several trait methods, which
     /// argument and result types choose once the body is checked, unless the
     /// arguments already leave one. `span` is the method's name, or a value
     /// call's callee.
+    #[allow(clippy::too_many_arguments)]
     fn defer_method_call(
         &mut self,
         expr: ExprId,
@@ -2232,6 +3045,7 @@ impl<'db> TyChecker<'db> {
         canonical: &Canonicalized<'db, TyId<'db>>,
         ambiguous: AmbiguousTraitMethods<'db>,
         args: &[HirCallArg<'db>],
+        args_typed: bool,
         span: DynLazySpan<'db>,
     ) -> ExprProp<'db> {
         let method_name = ambiguous.candidates[0]
@@ -2240,25 +3054,53 @@ impl<'db> TyChecker<'db> {
             .name(self.db)
             .to_opt()
             .expect("trait methods have names");
+        let candidates = self.pending_method_candidates(ambiguous, canonical, method_name);
+        self.defer_pending_method(
+            expr,
+            receiver_ty,
+            method_name,
+            candidates,
+            args,
+            args_typed,
+            span,
+            false,
+        )
+        .expect("a call without a candidate is deferred")
+    }
+
+    /// Defers a call to the best of `candidates`: see `defer_method_call`.
+    /// With `refuse_unfit`, a call that no candidate fits at all is not
+    /// deferred, and the caller checks it another way, with the arguments
+    /// typed.
+    #[allow(clippy::too_many_arguments)]
+    fn defer_pending_method(
+        &mut self,
+        expr: ExprId,
+        receiver_ty: TyId<'db>,
+        method_name: IdentId<'db>,
+        candidates: Vec<PendingMethodCandidate<'db>>,
+        args: &[HirCallArg<'db>],
+        args_typed: bool,
+        span: DynLazySpan<'db>,
+        refuse_unfit: bool,
+    ) -> Option<ExprProp<'db>> {
         let typed = ExprProp::new(self.fresh_ty(), true);
         self.env.type_expr(expr, typed.clone());
+        if let Some(literal) = self.open_literal_sort(receiver_ty) {
+            let literal = self.string_literal_span(literal.var);
+            self.deferred_literal_calls.push(DeferredLiteralCall {
+                call: expr,
+                args: args.iter().map(|arg| arg.expr).collect(),
+                result: typed.ty,
+                literal,
+            });
+        }
         // The arguments are typed now so that they constrain the choice.
         for arg in args {
-            self.check_expr_unknown(arg.expr);
+            if !args_typed || self.env.typed_expr(arg.expr).is_none() {
+                self.check_expr_unknown(arg.expr);
+            }
         }
-        let candidates = ambiguous
-            .candidates
-            .into_iter()
-            .map(|candidate| {
-                let inst = canonical.extract_solution(&mut self.table, candidate.cand.inst);
-                let inst = self.specialize_same_trait_method_inst(method_name, inst);
-                super::env::PendingMethodCandidate {
-                    inst,
-                    method: candidate.cand.method,
-                    needs_confirmation: candidate.needs_confirmation,
-                }
-            })
-            .collect();
         let pending = super::env::PendingMethod {
             expr,
             recv_ty: receiver_ty,
@@ -2278,7 +3120,10 @@ impl<'db> TyChecker<'db> {
                 self.viable_pending_candidates(&pending, recv_ty, typed.ty, parts, false);
             if !undecided && let [candidate] = viable[..] {
                 self.resolve_pending_method(&pending, candidate, recv_ty, typed.ty, parts);
-                return typed;
+                return Some(typed);
+            }
+            if refuse_unfit && !undecided && viable.is_empty() {
+                return None;
             }
             // For the same reason, a type all fitting candidates return is
             // the call's: `!s.eq("serve")` is a `bool` whichever impl the
@@ -2298,7 +3143,7 @@ impl<'db> TyChecker<'db> {
             }
         }
         self.env.register_pending_method(pending);
-        typed
+        Some(typed)
     }
 
     /// A callee's return type with the call's generic arguments filled in can
@@ -2327,6 +3172,40 @@ impl<'db> TyChecker<'db> {
         {
             self.push_diag(BodyDiag::CallReturnTypeConstFault {
                 call,
+                fault: Box::new(fault),
+            });
+        }
+    }
+
+    pub(super) fn report_instantiated_param_const_fault(
+        &mut self,
+        param_ty: TyId<'db>,
+        ret_ty: TyId<'db>,
+        arg_span: DynLazySpan<'db>,
+    ) {
+        if let Some(cause) = first_invalid_ty_cause(self.db, param_ty)
+            && cause.const_eval_fault().is_some()
+            && first_invalid_ty_cause(self.db, ret_ty).as_ref() != Some(&cause)
+            && let Some(fault) = diag_from_invalid_cause(arg_span.clone(), &cause)
+        {
+            self.push_diag(BodyDiag::CallParamTypeConstFault {
+                call: arg_span,
+                fault: Box::new(fault),
+            });
+        }
+    }
+
+    /// A field's type with the initializer's generic arguments filled in can
+    /// hold a const that fails to evaluate only now, such as `[u256; N - 1]`
+    /// at `N = 0`. The failure leaves an invalid type, which matches any
+    /// value. Report it instead.
+    fn report_field_const_fault(&mut self, field_ty: TyId<'db>, field: DynLazySpan<'db>) {
+        if let Some(cause) = first_invalid_ty_cause(self.db, field_ty)
+            && cause.const_eval_fault().is_some()
+            && let Some(fault) = diag_from_invalid_cause(field.clone(), &cause)
+        {
+            self.push_diag(BodyDiag::FieldTypeConstFault {
+                field,
                 fault: Box::new(fault),
             });
         }
@@ -2371,35 +3250,29 @@ impl<'db> TyChecker<'db> {
         kind: CodeRegionIntrinsicKind,
         receiver: Option<(ExprId, ExprProp<'db>)>,
         direct_callee: Option<ExprId>,
-    ) -> Option<ExprProp<'db>> {
+    ) -> ExprProp<'db> {
         let arg_expr = args[0].expr;
         callable.check_args(
             self,
+            expr,
             args,
             expr.span(self.body()).into_call_expr().args(),
             receiver,
             false,
         );
-        let arg_ty = self.env.typed_expr(arg_expr).map_or_else(
-            || TyId::invalid(self.db, InvalidCause::Other),
-            |prop| self.normalize_ty(prop.ty),
-        );
-        if !ty_may_be_code_region_token(self.db, arg_ty) {
-            return None;
-        }
         if let Some(callee) = direct_callee {
             self.env
                 .type_expr(callee, ExprProp::new(callable.ty(self.db), true));
         }
         self.env
             .register_code_region_intrinsic(expr, callable.clone(), arg_expr, kind);
-        Some(ExprProp::new(TyId::u256(self.db), true))
+        ExprProp::new(TyId::u256(self.db), true)
     }
 
     pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
-        if self.rows_awaiting_inference(callable).is_empty() {
-            self.resolve_call_effects(expr, callable);
-        } else {
+        if !self.rows_awaiting_inference(callable).is_empty()
+            || !self.resolve_call_effects(expr, callable, false)
+        {
             let site = self.env.call_site();
             self.env.register_pending_effects(PendingEffects {
                 target: PendingEffectsTarget::Call(expr),
@@ -2408,12 +3281,25 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn resolve_call_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
+    fn resolve_call_effects(
+        &mut self,
+        expr: ExprId,
+        callable: &mut Callable<'db>,
+        force: bool,
+    ) -> bool {
         let call_span: DynLazySpan<'db> = expr.span(self.body()).into();
-        let args = self.resolve_callable_effects(call_span, callable, Some(expr));
+        let Some(args) = self.resolve_callable_effects(
+            call_span,
+            callable,
+            PendingEffectsTarget::Call(expr),
+            force,
+        ) else {
+            return false;
+        };
         for arg in args {
             self.env.push_call_effect_arg(expr, arg);
         }
+        true
     }
 
     /// The rows of `callable`'s callee that stay abstract only because
@@ -2426,6 +3312,19 @@ impl<'db> TyChecker<'db> {
         if !func.has_effects(self.db) {
             return Vec::new();
         }
+        let unbound_provider_vars: Vec<_> = place_effect_provider_param_index_map(self.db, func)
+            .iter()
+            .flatten()
+            .filter_map(|&idx| {
+                let ty = callable
+                    .generic_args()
+                    .get(idx)
+                    .copied()?
+                    .fold_with(self.db, &mut self.table);
+                matches!(ty.data(self.db), TyData::TyVar(_)).then_some(ty)
+            })
+            .collect();
+        let provider_keys = inference_keys(self.db, &unbound_provider_vars);
         let rows = self.callee_rows(callable, func);
         rows.abstract_rows
             .iter()
@@ -2435,7 +3334,11 @@ impl<'db> TyChecker<'db> {
                     .iter()
                     .filter_map(|component| component.requirement.key.key_row()),
             )
-            .filter(|row| row.inst.args(self.db).iter().any(|ty| ty.has_var(self.db)))
+            .filter(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !provider_keys.contains(key))
+            })
             .collect()
     }
 
@@ -2474,53 +3377,78 @@ impl<'db> TyChecker<'db> {
             self.table.unify(arg, settled).ok();
         }
         self.env.enter_call_site(&pending.site);
+        let mut resolved = true;
         match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 for mut callable in callables {
-                    self.resolve_call_effects(expr, &mut callable);
-                    self.env
-                        .set_call_effect_providers(expr, callable.effect_providers());
+                    if self.resolve_call_effects(expr, &mut callable, force) {
+                        self.env
+                            .set_call_effect_providers(expr, callable.effect_providers());
+                    } else {
+                        resolved = false;
+                        break;
+                    }
                 }
             }
             PendingEffectsTarget::Loop(stmt) => {
                 if let Some(plan) = self.env.for_loop_plan(stmt) {
                     let span: DynLazySpan<'db> = plan.base.span(self.body()).into();
-                    for (step, mut callable) in callables.into_iter().enumerate() {
-                        let effect_args =
-                            self.resolve_callable_effects(span.clone(), &mut callable, None);
-                        self.env.set_for_loop_call(
-                            stmt,
-                            step,
-                            ForLoopCall {
-                                callable,
-                                effect_args,
-                            },
-                        );
+                    let mut loop_calls = Vec::with_capacity(callables.len());
+                    for mut callable in callables {
+                        let Some(effect_args) = self.resolve_callable_effects(
+                            span.clone(),
+                            &mut callable,
+                            PendingEffectsTarget::Loop(stmt),
+                            force,
+                        ) else {
+                            resolved = false;
+                            break;
+                        };
+                        loop_calls.push(ForLoopCall {
+                            callable,
+                            effect_args,
+                        });
+                    }
+                    if resolved {
+                        for (step, loop_call) in loop_calls.into_iter().enumerate() {
+                            self.env.set_for_loop_call(stmt, step, loop_call);
+                        }
                     }
                 }
             }
         }
         self.env.leave_call_site();
+        if !resolved {
+            self.env.register_pending_effects(pending);
+            return false;
+        }
         true
     }
 
     /// Resolves the effects `callable` requires where it is called. A missing
     /// effect of a `mut?` call at `ref`, `call`, is reported once the call's
-    /// mode is final.
+    /// mode is final. Returns `None` when a trait-keyed effect provider
+    /// unifies to a type with remaining inference variables needed by row
+    /// expansion and `force` is false.
     pub(super) fn resolve_callable_effects(
         &mut self,
         call_span: DynLazySpan<'db>,
         callable: &mut Callable<'db>,
-        call: Option<ExprId>,
-    ) -> Vec<super::ResolvedEffectArg<'db>> {
+        target: PendingEffectsTarget,
+        force: bool,
+    ) -> Option<Vec<super::ResolvedEffectArg<'db>>> {
         let CallableDef::Func(func) = callable.callable_def else {
-            return Vec::new();
+            return Some(Vec::new());
         };
 
         if !func.has_effects(self.db) {
-            return Vec::new();
+            return Some(Vec::new());
         }
 
+        let call = match target {
+            PendingEffectsTarget::Call(expr) => Some(expr),
+            PendingEffectsTarget::Loop(_) => None,
+        };
         let mut resolved_args: Vec<super::ResolvedEffectArg<'db>> = Vec::new();
         let mut specialized_providers: FxHashMap<u32, EffectProviderSpecialization<'db>> =
             FxHashMap::default();
@@ -2530,208 +3458,293 @@ impl<'db> TyChecker<'db> {
         let callee_site = EffectParamSite::Func(func, callable.mode());
         let callee_effect_env = crate::core::semantic::EffectEnvView::new(callee_site);
 
-        // Each component of a callee row the call expands is resolved like the
-        // callee's own effects, and named by its path.
-        let rows = self.callee_rows(callable, func);
-        let reqs: Vec<(Option<&RowPath>, _)> =
-            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode())
-                .into_iter()
-                .map(|req| (None, req))
-                .chain(rows.components.iter().filter_map(|component| {
-                    let req = EffectRequirementDecl::from_effect_requirement(
-                        self.db,
-                        &component.requirement,
-                    )?;
-                    Some((Some(&component.path), req))
-                }))
-                .collect();
+        let declared_reqs =
+            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode());
         let in_drop = self.env.in_drop();
-        for &(path, ref req) in &reqs {
-            let key_ty = req.key_ty;
-            let mode = if req.required_mut {
-                ModeMarker::Mut
-            } else {
-                ModeMarker::None
-            };
-            let missing = || BodyDiag::MissingEffect {
-                primary: call_span.clone(),
-                func,
-                key: key_ty,
-                mode,
-                in_drop,
-            };
-            // A `mut?` call at `ref` may be raised, so its missing effect is
-            // reported once its mode is final.
-            let defer = call
-                .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
-                .map(|call| (call, req.binding_idx));
-            let Some(query) = build_effect_query_for_call(self, callable, req) else {
-                continue;
-            };
-            let provider_arg_idx_for_param = path
-                .is_none()
-                .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
-                .flatten()
-                .copied()
-                .flatten();
-
-            let mut resolution = self.resolve_effect_query(query.clone());
-            if matches!(resolution, EffectResolution::Missing)
-                && self.provide_closure_effect(req, &query)
-            {
-                resolution = self.resolve_effect_query(query.clone());
-            }
-            match resolution {
-                EffectResolution::Chosen(evidence) => {
-                    let EffectEvidence {
-                        provider,
-                        target_ty: instantiated_key_ty,
-                        commit,
-                    } = *evidence;
-                    let committed = self.apply_effect_commit_plan(commit);
-                    debug_assert!(committed, "chosen effect evidence commit failed");
-                    if !committed {
-                        self.push_missing_effect(defer, missing());
-                        continue;
+        let diag_start = self.diags.len();
+        use crate::analysis::ty::diagnostics::MissingEffectSite;
+        let db = self.db;
+        let site = match self.env.owner() {
+            BodyOwner::Const(_) => MissingEffectSite::Const,
+            BodyOwner::ModGenerate { .. } => MissingEffectSite::ModGenerate,
+            BodyOwner::AnonConstBody { .. } => MissingEffectSite::AnonConst,
+            _ if in_drop => MissingEffectSite::Drop,
+            _ => MissingEffectSite::Function,
+        };
+        let missing_start = self.missing_effects.len();
+        let mut failed_provider_vars: Vec<TyId<'db>> = Vec::new();
+        let mut requested = 0;
+        let mut resolve_one =
+            |this: &mut Self,
+             callable: &mut Callable<'db>,
+             path: Option<&RowPath>,
+             req: &EffectRequirementDecl<'db>,
+             failed_provider_vars: &mut Vec<TyId<'db>>| {
+                let key_ty = req.key_ty;
+                let mode = if req.required_mut {
+                    ModeMarker::Mut
+                } else {
+                    ModeMarker::None
+                };
+                // A `mut?` call at `ref` may be raised, so its missing effect is
+                // reported once its mode is final.
+                let defer = call
+                    .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
+                    .map(|call| (call, req.binding_idx));
+                let provider_arg_idx_for_param = path
+                    .is_none()
+                    .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
+                    .flatten()
+                    .copied()
+                    .flatten();
+                let provider_var = provider_arg_idx_for_param
+                    .and_then(|idx| callable.generic_args().get(idx).copied());
+                let Some(query) = build_effect_query_for_call(this, callable, req, path.is_some())
+                else {
+                    if let Some(provider_var) = provider_var {
+                        failed_provider_vars.push(provider_var);
                     }
-
-                    if req.required_mut
-                        && !self.require_mut_provider(call_span.clone(), func, key_ty, provider)
-                    {
-                        continue;
-                    }
-                    // A raise to `mut` requires the provider as this does.
-                    if let Some(call) = call
-                        && callable.mode() == Some(BorrowKind::Ref)
-                        && path.is_none()
-                    {
-                        self.effect_providers
-                            .insert((call, req.binding_idx), provider);
-                    }
-                    let arg = match provider.origin {
-                        EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
-                        EffectOrigin::Param(binding) => EffectArg::Binding(binding),
-                    };
-                    // A type key's provider is the place it names, or a
-                    // temporary; a trait key's is the provider as it is.
-                    let place = instantiated_key_ty.and_then(|_| self.provider_place(provider));
-                    let provider_target_ty =
-                        instantiated_key_ty.map(|ty| self.table.fold_ty(self.db, ty));
-                    // A trait key's provider is of the callee's provider
-                    // parameter for the effect.
-                    if instantiated_key_ty.is_none()
-                        && let Some(provider_arg_idx) = provider_arg_idx_for_param
-                        && let Some(provider_var) =
-                            callable.generic_args().get(provider_arg_idx).copied()
-                    {
-                        let given = self.table.fold_ty(self.db, provider.ty);
-                        let existing_provider = self.table.fold_ty(self.db, provider_var);
-                        let snapshot = self.table.snapshot();
-                        if self.table.unify(provider_var, given).is_err() {
-                            self.table.rollback_to(snapshot);
-                            self.push_diag(BodyDiag::EffectProviderMismatch {
-                                primary: call_span.clone(),
-                                func,
-                                key: key_ty,
-                                expected: existing_provider,
-                                given,
-                                provided_span: Some(provider.origin.span(self.db, self.body())),
-                            });
-                        }
-                    }
-                    let provider_space = match (&place, arg) {
-                        (Some(place), _) => self.concrete_borrow_provider_for_place(place),
-                        (None, EffectArg::With(value)) => {
-                            self.env.typed_expr(value).and_then(|prop| {
-                                prop.borrow_provider.or_else(|| {
-                                    self.concrete_borrow_provider_for_capability_ty(prop.ty)
-                                })
-                            })
-                        }
-                        (None, EffectArg::Binding(binding)) => {
-                            self.concrete_borrow_provider_for_binding(binding)
-                        }
-                    }
-                    .or_else(|| self.concrete_borrow_provider_for_capability_ty(provider.ty))
-                    // A temporary lies in memory.
-                    .or_else(|| {
-                        (place.is_none() && instantiated_key_ty.is_some())
-                            .then_some(AddressSpace::Memory)
+                    return;
+                };
+                let diag_key = EffectDiagKey::from_pattern(
+                    db,
+                    key_ty,
+                    &query.key,
+                    this.env.scope(),
+                    this.env.assumptions(),
+                );
+                let compile_time_only =
+                    diag_key.is_compile_time_only(db, func).unwrap_or_else(|| {
+                        EffectDiagKey::pattern_is_compile_time_only(db, func, &query.key)
                     });
-                    // A declared effect's provider has a slot in every view
-                    // of the callee. A component's is given one by each
-                    // instance of the call.
-                    let target = if let Some(path) = path {
-                        EffectArgTarget::Component {
-                            path: path.clone(),
-                            provider: self.effect_arg_provider(
-                                provider,
-                                place.as_ref(),
-                                provider_target_ty,
-                                provider_space,
-                            ),
+                let missing = || BodyDiag::MissingEffect {
+                    primary: call_span.clone(),
+                    func,
+                    key: Box::new(diag_key),
+                    mode,
+                    site,
+                    compile_time_only,
+                };
+                requested += 1;
+
+                let mut resolution = this.resolve_effect_query(query.clone());
+                if matches!(resolution, EffectResolution::Missing)
+                    && this.provide_closure_effect(req, &query)
+                {
+                    resolution = this.resolve_effect_query(query.clone());
+                }
+                match resolution {
+                    EffectResolution::Chosen(evidence) => {
+                        let EffectEvidence {
+                            provider,
+                            target_ty: instantiated_key_ty,
+                            commit,
+                        } = *evidence;
+                        let committed = this.apply_effect_commit_plan(commit);
+                        debug_assert!(committed, "chosen effect evidence commit failed");
+                        if !committed {
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            this.push_missing_effect(defer, missing());
+                            return;
                         }
-                    } else {
-                        if let Some(binding) =
-                            callee_effect_env.resolved_binding(self.db, req.binding_idx as usize)
+
+                        if req.required_mut
+                            && !this.require_mut_provider(
+                                call_span.clone(),
+                                func,
+                                diag_key,
+                                provider,
+                            )
                         {
-                            let provider_idx = binding.provider.provider_idx;
-                            let specialization = self
-                                .effect_arg_provider(
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            return;
+                        }
+                        // A raise to `mut` requires the provider as this does.
+                        if let Some(call) = call
+                            && callable.mode() == Some(BorrowKind::Ref)
+                            && path.is_none()
+                        {
+                            this.effect_providers
+                                .insert((call, req.binding_idx), (provider, diag_key));
+                        }
+                        let arg = match provider.origin {
+                            EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
+                            EffectOrigin::Param(binding) => EffectArg::Binding(binding),
+                        };
+                        // A type key's provider is the place it names, or a
+                        // temporary; a trait key's is the provider as it is.
+                        let place = instantiated_key_ty.and_then(|_| this.provider_place(provider));
+                        let provider_target_ty =
+                            instantiated_key_ty.map(|ty| this.table.fold_ty(this.db, ty));
+                        // A trait key's provider is of the callee's provider
+                        // parameter for the effect.
+                        if instantiated_key_ty.is_none()
+                            && let Some(provider_var) = provider_var
+                        {
+                            let given = this.table.fold_ty(this.db, provider.ty);
+                            let existing_provider = this.table.fold_ty(this.db, provider_var);
+                            let snapshot = this.table.snapshot();
+                            if this.table.unify(provider_var, given).is_err() {
+                                this.table.rollback_to(snapshot);
+                                failed_provider_vars.push(provider_var);
+                                this.push_diag(BodyDiag::EffectProviderMismatch {
+                                    primary: call_span.clone(),
+                                    func,
+                                    key: Box::new(diag_key),
+                                    expected: existing_provider,
+                                    given,
+                                    provided_span: Some(provider.origin.span(this.db, this.body())),
+                                });
+                            }
+                        }
+                        let provider_space = match (&place, arg) {
+                            (Some(place), _) => this.concrete_borrow_provider_for_place(place),
+                            (None, EffectArg::With(value)) => {
+                                this.env.typed_expr(value).and_then(|prop| {
+                                    prop.borrow_provider.or_else(|| {
+                                        this.concrete_borrow_provider_for_capability_ty(prop.ty)
+                                    })
+                                })
+                            }
+                            (None, EffectArg::Binding(binding)) => {
+                                this.concrete_borrow_provider_for_binding(binding)
+                            }
+                        }
+                        .or_else(|| this.concrete_borrow_provider_for_capability_ty(provider.ty))
+                        // A temporary lies in memory.
+                        .or_else(|| {
+                            (place.is_none() && instantiated_key_ty.is_some())
+                                .then_some(AddressSpace::Memory)
+                        });
+                        // A declared effect's provider has a slot in every view
+                        // of the callee. A component's is given one by each
+                        // instance of the call.
+                        let target = if let Some(path) = path {
+                            EffectArgTarget::Component {
+                                path: path.clone(),
+                                provider: this.effect_arg_provider(
                                     provider,
                                     place.as_ref(),
                                     provider_target_ty,
                                     provider_space,
-                                )
-                                .in_slot(provider_idx, binding.provider.source);
-                            if let Some(previous) =
-                                specialized_providers.insert(provider_idx, specialization.clone())
-                            {
-                                assert_eq!(
-                                    previous, specialization,
-                                    "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
-                                );
+                                ),
                             }
-                        }
-                        EffectArgTarget::Declared(req.binding_idx)
-                    };
-                    resolved_args.push(super::ResolvedEffectArg {
-                        target,
-                        key: key_ty,
-                        arg,
-                        required_mut: req.required_mut,
-                        key_kind: if instantiated_key_ty.is_some() {
-                            EffectKeyKind::Type
                         } else {
-                            EffectKeyKind::Trait
-                        },
-                        instantiated_key_ty,
-                        provider_target_ty,
-                        provider: provider_space,
-                    });
-                }
-                EffectResolution::BlockedByBarrier => {}
-                EffectResolution::Missing => {
-                    let diag = match self.env.late_closure() {
-                        Some(closure) => BodyDiag::LateClosureEffect {
+                            if let Some(binding) = callee_effect_env
+                                .resolved_binding(this.db, req.binding_idx as usize)
+                            {
+                                let provider_idx = binding.provider.provider_idx;
+                                let specialization = this
+                                    .effect_arg_provider(
+                                        provider,
+                                        place.as_ref(),
+                                        provider_target_ty,
+                                        provider_space,
+                                    )
+                                    .in_slot(provider_idx, binding.provider.source);
+                                if let Some(previous) = specialized_providers
+                                    .insert(provider_idx, specialization.clone())
+                                {
+                                    assert_eq!(
+                                        previous, specialization,
+                                        "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
+                                    );
+                                }
+                            }
+                            EffectArgTarget::Declared(req.binding_idx)
+                        };
+                        resolved_args.push(super::ResolvedEffectArg {
+                            target,
+                            key: key_ty,
+                            arg,
+                            required_mut: req.required_mut,
+                            key_kind: if instantiated_key_ty.is_some() {
+                                EffectKeyKind::Type
+                            } else {
+                                EffectKeyKind::Trait
+                            },
+                            instantiated_key_ty,
+                            provider_target_ty,
+                            provider: provider_space,
+                        });
+                    }
+                    EffectResolution::BlockedByBarrier => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                    }
+                    EffectResolution::Missing => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        let diag = match this.env.late_closure() {
+                            Some(closure) => BodyDiag::LateClosureEffect {
+                                primary: call_span.clone(),
+                                func,
+                                key: Box::new(diag_key),
+                                is_mut: req.required_mut,
+                                closure: closure.expr.span(this.body()).into(),
+                                literal: call.and_then(|call| this.deferred_literal_label(call)),
+                            },
+                            None => missing(),
+                        };
+                        this.push_missing_effect(defer, diag);
+                    }
+                    EffectResolution::Ambiguous => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        this.push_diag(BodyDiag::AmbiguousEffect {
                             primary: call_span.clone(),
                             func,
-                            key: key_ty,
-                            is_mut: req.required_mut,
-                            closure: closure.expr.span(self.body()).into(),
-                        },
-                        None => missing(),
-                    };
-                    self.push_missing_effect(defer, diag);
+                            key: Box::new(diag_key),
+                        });
+                    }
                 }
-                EffectResolution::Ambiguous => {
-                    self.push_diag(BodyDiag::AmbiguousEffect {
-                        primary: call_span.clone(),
-                        func,
-                        key: key_ty,
-                    });
-                }
-            }
+            };
+        // Resolve declared effects before expanding callee rows so trait-keyed
+        // effect providers (needed by `stage::E`) unify first.
+        for req in &declared_reqs {
+            resolve_one(self, callable, None, req, &mut failed_provider_vars);
+        }
+        let failed_provider_keys = inference_keys(self.db, &failed_provider_vars);
+        let rows = self.callee_rows(callable, func);
+        let rows_waiting = rows
+            .abstract_rows
+            .iter()
+            .map(|&(_, row)| row)
+            .chain(
+                rows.components
+                    .iter()
+                    .filter_map(|component| component.requirement.key.key_row()),
+            )
+            .any(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !failed_provider_keys.contains(key))
+            });
+        if !force && rows_waiting {
+            self.diags.truncate(diag_start);
+            self.missing_effects.truncate(missing_start);
+            return None;
+        }
+        for component in &rows.components {
+            let Some(req) =
+                EffectRequirementDecl::from_effect_requirement(self.db, &component.requirement)
+            else {
+                continue;
+            };
+            resolve_one(
+                self,
+                callable,
+                Some(&component.path),
+                &req,
+                &mut failed_provider_vars,
+            );
         }
         // A row that stays abstract is the caller's own row, forwarded.
         let effects = func.effect_requirements(self.db, callable.mode());
@@ -2744,6 +3757,7 @@ impl<'db> TyChecker<'db> {
                 Some((&component.requirement, component.path.clone(), row))
             }));
         for (requirement, path, row) in forwarded {
+            requested += 1;
             match self.own_row_binding(requirement, row) {
                 Some((binding, own)) => resolved_args.push(super::ResolvedEffectArg {
                     target: EffectArgTarget::Forwarded { callee: path, own },
@@ -2765,29 +3779,92 @@ impl<'db> TyChecker<'db> {
                         row.inst,
                     ),
                     GoalSatisfiability::UnSat(_)
-                ) => {}
-                None => self.push_diag(match self.env.late_closure() {
-                    Some(closure) => BodyDiag::LateClosureEffect {
-                        primary: call_span.clone(),
-                        func,
-                        key: requirement.binding_ty,
-                        is_mut: requirement.is_mut,
-                        closure: closure.expr.span(self.body()).into(),
-                    },
-                    None => BodyDiag::MissingRow {
-                        primary: call_span.clone(),
-                        func,
+                ) || inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| failed_provider_keys.contains(key)) => {}
+                None if self.env.late_closure().is_none() && self.ambiguous_row_candidate(row) => {}
+                None => {
+                    let qualified = row_needs_qualification(
+                        self.db,
                         row,
-                        in_drop: self.env.in_drop(),
-                    },
-                }),
+                        self.env.scope(),
+                        self.env.assumptions(),
+                    );
+                    let qualify_assoc_tys = row_qualify_assoc_tys(
+                        self.db,
+                        row,
+                        qualified,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                    );
+                    self.push_diag(match self.env.late_closure() {
+                        Some(closure) => BodyDiag::LateClosureEffect {
+                            primary: call_span.clone(),
+                            func,
+                            key: Box::new(EffectDiagKey::from_row(
+                                self.db,
+                                requirement.binding_ty,
+                                row,
+                                qualified,
+                                qualify_assoc_tys,
+                                self.env.scope(),
+                            )),
+                            is_mut: requirement.is_mut,
+                            closure: closure.expr.span(self.body()).into(),
+                            literal: call.and_then(|call| self.deferred_literal_label(call)),
+                        },
+                        None => BodyDiag::MissingRow {
+                            primary: call_span.clone(),
+                            func,
+                            row,
+                            qualified,
+                            qualify_assoc_tys,
+                            scope: self.env.scope(),
+                            site,
+                        },
+                    })
+                }
             }
+        }
+        // Each requested effect contributes one argument or an error.
+        // A rejected binding may already have reported the error. Keep
+        // checking the call, but never lower a partial provider list.
+        if resolved_args.len() < requested {
+            self.env.reject_effect_call(target);
         }
         let mut providers = specialized_providers.into_values().collect::<Vec<_>>();
         providers.sort_by_key(|provider| provider.provider.provider_idx);
         *callable.effect_providers_mut() = providers;
 
-        resolved_args
+        Some(resolved_args)
+    }
+
+    /// An ambiguous declaration retains its candidates in the diagnostic.
+    /// They explain a missing row but cannot supply a forwarding binding.
+    fn ambiguous_row_candidate(&self, row: RowKey<'db>) -> bool {
+        self.diags.iter().any(|diag| {
+            let FuncBodyDiag::Body(BodyDiag::AmbiguousEffectRow {
+                key, candidates, ..
+            }) = diag
+            else {
+                return false;
+            };
+            let TypeKind::Path(path) = key.data(self.db) else {
+                return false;
+            };
+            path.to_opt()
+                .and_then(|path| path.ident(self.db).to_opt())
+                .is_some_and(|name| row.name(self.db) == Some(name))
+                && candidates.iter().any(|&inst| {
+                    normalize_effect_identity_trait(
+                        self.db,
+                        inst,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        None,
+                    ) == row.inst
+                })
+        })
     }
 
     /// The callee's rows as this call instantiates them.
@@ -2993,10 +4070,13 @@ impl<'db> TyChecker<'db> {
         }
         let instantiated = instantiate_trait_pattern_in(self.db, &mut self.table, query);
         let trait_goal = instantiate_trait_self(self.db, instantiated, provider_ty);
-        let GoalSatisfiability::Satisfied(solution) =
-            self.trait_effect_goal_satisfiability(trait_goal)
-        else {
-            return None;
+        let solution = match self.trait_effect_goal_satisfiability(trait_goal) {
+            GoalSatisfiability::Satisfied(solution) => solution,
+            GoalSatisfiability::PendingDependency(reason) => {
+                self.env.defer_for(reason);
+                return None;
+            }
+            _ => return None,
         };
         Some(EffectEvidence {
             provider,
@@ -3016,7 +4096,7 @@ impl<'db> TyChecker<'db> {
         &mut self,
         span: DynLazySpan<'db>,
         func: Func<'db>,
-        key: HirTyId<'db>,
+        key: EffectDiagKey<'db>,
         provider: ProvidedEffect<'db>,
     ) -> bool {
         if let Some(LocalBinding::EffectParam {
@@ -3029,9 +4109,10 @@ impl<'db> TyChecker<'db> {
             self.push_diag(BodyDiag::LateClosureEffect {
                 primary: span,
                 func,
-                key,
+                key: Box::new(key),
                 is_mut: true,
                 closure: closure.expr.span(self.body()).into(),
+                literal: None,
             });
             return false;
         }
@@ -3039,7 +4120,7 @@ impl<'db> TyChecker<'db> {
             self.push_diag(BodyDiag::EffectMutabilityMismatch {
                 primary: span,
                 func,
-                key,
+                key: Box::new(key),
                 provided_span: Some(provider.origin.span(self.db, self.body())),
                 read_only: provider
                     .binding()
@@ -3189,7 +4270,7 @@ impl<'db> TyChecker<'db> {
     pub(super) fn commit_trait_goal_solution(
         &mut self,
         trait_goal: TraitInstId<'db>,
-        solution: Solution<TraitGoalSolution<'db>>,
+        solution: Solution<'db, TraitGoalSolution<'db>>,
     ) -> TraitGoalSolution<'db> {
         let canonical_goal = Canonicalized::new(self.db, trait_goal);
         let solved = canonical_goal.extract_solution(&mut self.table, solution);
@@ -3414,9 +4495,50 @@ impl<'db> TyChecker<'db> {
                     pattern.clone(),
                 );
                 let trait_goal = instantiate_trait_self(self.db, instantiated, provider.ty);
-                let GoalSatisfiability::Satisfied(solution) =
-                    self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
-                else {
+                // A fully specified key without associated types needs only a
+                // proof. An impl and a caller bound can prove the same key.
+                // The impl header itself can still contain declaration parameters.
+                let fixed_key = matches!(mode, WitnessBuildMode::ExplicitKeyedWith)
+                    && slot_bindings.is_empty()
+                    && pattern.assoc_bindings.is_empty()
+                    && pattern.def.assoc_types(self.db).next().is_none()
+                    && pattern.def.super_trait_bounds(self.db).next().is_none()
+                    && trait_goal.args(self.db).iter().all(|ty| {
+                        !ty.has_var(self.db)
+                            && !ty.has_invalid(self.db)
+                            && !ty.has_projection(self.db)
+                    });
+                let result =
+                    self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal);
+                let specialized = if let GoalSatisfiability::PendingDependency(reason) = result {
+                    self.env.defer_for(reason);
+                    return Err(Box::new(EffectPatternKey::Trait(pattern)));
+                } else if fixed_key && result.proves(self.db, trait_goal) {
+                    trait_goal
+                } else if !fixed_key && let GoalSatisfiability::Satisfied(solution) = result {
+                    let canonical_goal = Canonicalized::new(self.db, trait_goal);
+                    let solved = canonical_goal.extract_solution(&mut table, solution);
+                    let solved_inst = complete_impl_trait(self.db, solved.implementor)
+                        .trait_inst(self.db)
+                        .fold_with(self.db, &mut table);
+                    let instantiated = reify_unresolved_pattern_slots(
+                        self.db,
+                        instantiated.fold_with(self.db, &mut table),
+                        &slot_bindings,
+                    );
+                    if matches!(mode, WitnessBuildMode::SeededRequirement)
+                        && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
+                            || stored_value_contains_out_of_scope_params(
+                                self.db,
+                                scope,
+                                solved_inst,
+                            ))
+                    {
+                        instantiated
+                    } else {
+                        solved_inst
+                    }
+                } else {
                     if emit_diag {
                         self.push_diag(BodyDiag::WithEffectTraitUnsatisfied {
                             primary: span.clone(),
@@ -3426,24 +4548,6 @@ impl<'db> TyChecker<'db> {
                         });
                     }
                     return Err(Box::new(EffectPatternKey::Trait(pattern)));
-                };
-                let canonical_goal = Canonicalized::new(self.db, trait_goal);
-                let solved = canonical_goal.extract_solution(&mut table, solution);
-                let solved_inst = complete_impl_trait(self.db, solved.implementor)
-                    .trait_inst(self.db)
-                    .fold_with(self.db, &mut table);
-                let instantiated = reify_unresolved_pattern_slots(
-                    self.db,
-                    instantiated.fold_with(self.db, &mut table),
-                    &slot_bindings,
-                );
-                let specialized = if matches!(mode, WitnessBuildMode::SeededRequirement)
-                    && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
-                        || stored_value_contains_out_of_scope_params(self.db, scope, solved_inst))
-                {
-                    instantiated
-                } else {
-                    solved_inst
                 };
                 let Some(key) = finalize_stored_effect_key(
                     self.db,
@@ -3552,7 +4656,105 @@ impl<'db> TyChecker<'db> {
         )
     }
 
-    fn check_method_call(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    /// Type each argument once, before probing individual overrides. An
+    /// ordinary overload uses the argument's inferred type. A sole method
+    /// can instead supply a Type hint, and the override itself may be that
+    /// method when there is no known provider yet.
+    fn check_unhinted_method_args(
+        &mut self,
+        args: &[HirCallArg<'db>],
+        known: &Result<MethodCandidate<'db>, MethodSelectionError<'db>>,
+    ) {
+        let db = self.db;
+        for (i, arg) in args.iter().enumerate() {
+            let unhinted = match self.env.expr_data(arg.expr) {
+                Partial::Present(Expr::Closure { .. } | Expr::Lit(..)) => false,
+                // These checkers never take an expected type.
+                Partial::Present(
+                    Expr::Call(..)
+                    | Expr::Cast(..)
+                    | Expr::Field(..)
+                    | Expr::Un(..)
+                    | Expr::Bin(..)
+                    | Expr::Try(..),
+                ) => true,
+                _ => match known {
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_)) => true,
+                    Ok(MethodCandidate::TraitMethod(cand)) => {
+                        let params = cand.method.arg_tys(db);
+                        params.len() == args.len() + 1
+                            && matches!(
+                                params[i + 1].instantiate_identity().base_ty(db).data(db),
+                                TyData::TyBase(base) if !matches!(base, TyBase::TypeVal(_))
+                            )
+                    }
+                    _ => false,
+                },
+            };
+            if unhinted {
+                self.check_expr_unknown(arg.expr);
+            }
+        }
+    }
+
+    /// Read argument types without committing context-dependent expression
+    /// checking to a pending override. Unknown arguments cannot rule it out.
+    fn override_argument_ty(
+        &mut self,
+        callable: &Callable<'db>,
+        arg: ExprId,
+        param: TyId<'db>,
+    ) -> Option<TyId<'db>> {
+        let db = self.db;
+        if let Some(ty) = callable.compile_time_string_literal_arg_expected(self, arg, param) {
+            return Some(ty);
+        }
+        if let Some(given) = self.env.typed_expr(arg) {
+            return Some(self.normalize_ty(given.ty));
+        }
+        let path = match self.env.expr_data(arg) {
+            Partial::Present(Expr::Lit(lit)) => return Some(self.lit_ty_for_expected(lit, param)),
+            Partial::Present(Expr::Path(Partial::Present(path))) => *path,
+            _ => return None,
+        };
+        let resolved = if path.is_bare_ident(db) {
+            let span = arg.span(self.body()).into_path_expr();
+            resolve_ident_expr(
+                db,
+                &self.env,
+                path,
+                span.clone().path(),
+                span.into(),
+                ExpectedPathKind::Value,
+                &LoweringContext::new(),
+            )
+        } else {
+            ResolvedPathInBody::Reso(
+                crate::analysis::name_resolution::resolve_path(
+                    db,
+                    path,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                    true,
+                )
+                .ok()?,
+            )
+        };
+        match resolved {
+            ResolvedPathInBody::Binding(binding) => {
+                Some(self.normalize_ty(self.env.lookup_binding_ty(&binding)))
+            }
+            ResolvedPathInBody::Reso(PathRes::Const(_, ty)) => Some(self.normalize_ty(ty)),
+            _ => None,
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
         let Expr::MethodCall(receiver, method_name, generic_args, args) = expr_data else {
             unreachable!()
         };
@@ -3575,91 +4777,375 @@ impl<'db> TyChecker<'db> {
             return ExprProp::invalid(self.db);
         }
 
-        let receiver_tys = self.receiver_candidates(receiver_prop.ty);
-        let method_assumptions = self.env.assumptions();
-
-        let mut selected_receiver_ty = receiver_tys[0];
-        let mut canonical_r_ty = Canonicalized::new(self.db, selected_receiver_ty);
-        let mut candidate = select_method_candidate(
-            self.db,
-            &canonical_r_ty,
-            method_name,
-            self.env.scope(),
-            method_assumptions,
-            None,
-        );
-        if matches!(
-            candidate,
-            Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
-        ) {
-            for &receiver_ty in receiver_tys.iter().skip(1) {
-                let fallback_canonical = Canonicalized::new(self.db, receiver_ty);
-                let fallback = select_method_candidate(
+        // An open string literal is an inline `String` or a `DynString`, and a
+        // call on it means one thing whichever it is: a trait method is that
+        // trait's method on the literal, as `Trait::method(literal, ..)`; a
+        // method only one type has makes the literal that type; a method both
+        // have as inherent methods is typed by the signature they share. The
+        // context decides the type, else the default.
+        let mut selected_receiver_ty = receiver_prop.ty;
+        if selected_receiver_ty.contains_type_eval(self.db) {
+            selected_receiver_ty = self.normalize_ty(selected_receiver_ty);
+            if selected_receiver_ty.has_invalid(self.db) {
+                if let Some(diag) = emit_invalid_ty_error(
                     self.db,
-                    &fallback_canonical,
+                    selected_receiver_ty,
+                    receiver.span(self.body()).into(),
+                ) {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+        }
+        let mut literal_trait = None;
+        let mut args_typed = false;
+        let method_span: DynLazySpan<'db> = call_span.clone().method_name().into();
+        match self.string_receiver_choice(receiver_prop.ty, method_name) {
+            StringReceiver::NotLiteral => {}
+            StringReceiver::Neither(ty) => selected_receiver_ty = ty,
+            StringReceiver::InherentOnly(side) => {
+                let ty = self.literal_side_ty(side);
+                self.equate_ty(receiver_prop.ty, ty, receiver.span(self.body()).into());
+                selected_receiver_ty = ty;
+            }
+            StringReceiver::Shared => {
+                // One string type has the method inherently and the other gets it from
+                // a trait: which one runs depends on the literal's type, which the
+                // call cannot wait for.
+                self.refuse_string_literal_type(receiver_prop.ty, method_span);
+                return ExprProp::invalid(self.db);
+            }
+            StringReceiver::Traits(traits) if traits.len() == 1 => {
+                let chosen = &traits[0];
+                // A trait that only one string type implements fixes the
+                // literal to it.
+                let only_side = match (chosen.inline, chosen.dyn_) {
+                    (true, false) => Some(LiteralSide::Inline),
+                    (false, true) => Some(LiteralSide::Dyn),
+                    _ => None,
+                };
+                if let Some(side) = only_side {
+                    let ty = self.literal_side_ty(side);
+                    self.equate_ty(receiver_prop.ty, ty, receiver.span(self.body()).into());
+                }
+                literal_trait = Some((chosen.def, chosen.inline && chosen.dyn_));
+            }
+            StringReceiver::Traits(traits) => {
+                // Several traits give the method: which one is chosen when the
+                // whole body is known, as for a receiver of a known type, each
+                // with the literal as its `Self`.
+                let candidates = traits
+                    .iter()
+                    .filter_map(|literal_trait| {
+                        let method = *literal_trait.def.method_defs(self.db).get(&method_name)?;
+                        let inst =
+                            self.trait_inst_for_receiver(literal_trait.def, receiver_prop.ty);
+                        Some(PendingMethodCandidate {
+                            refinements: None,
+                            inst,
+                            method,
+                            needs_confirmation: true,
+                            pending: None,
+                            literal_self: true,
+                        })
+                    })
+                    .collect();
+                if let Some(deferred) = self.defer_pending_method(
+                    expr,
+                    receiver_prop.ty,
                     method_name,
-                    self.env.scope(),
+                    candidates,
+                    args,
+                    false,
+                    method_span.clone(),
+                    true,
+                ) {
+                    return deferred;
+                }
+                // No trait takes these arguments: the call is checked on the
+                // default type, which reports the mismatch.
+                args_typed = true;
+                let Some(sort) = self.open_literal_sort(receiver_prop.ty) else {
+                    return ExprProp::invalid(self.db);
+                };
+                self.equate_ty(
+                    receiver_prop.ty,
+                    sort.default,
+                    receiver.span(self.body()).into(),
+                );
+                selected_receiver_ty = sort.default;
+            }
+        }
+
+        let (func_ty, trait_inst, either_way) = if let Some((def, either_way)) = literal_trait {
+            let Some(&method) = def.method_defs(self.db).get(&method_name) else {
+                return ExprProp::invalid(self.db);
+            };
+            let inst = self.trait_inst_for_receiver(def, receiver_prop.ty);
+            self.env.register_trait_obligation(TraitObligation {
+                goal: inst,
+                origin: TraitObligationOrigin::GenericConfirmation,
+                span: method_span.clone(),
+            });
+            let func_ty = self.instantiate_trait_method_to_term(method, receiver_prop.ty, inst);
+            (func_ty, Some(inst), either_way)
+        } else {
+            let method_assumptions = self.env.assumptions();
+            let canonical_r_ty = Canonicalized::new(self.db, selected_receiver_ty);
+            let candidate = if let Some(origin) = self.body().expr_quote_origin(self.db, expr) {
+                let producer_scope = origin.producer.resolve(self.db);
+                let producer_cand = select_method_candidate(
+                    self.db,
+                    &canonical_r_ty,
+                    method_name,
+                    producer_scope,
                     method_assumptions,
                     None,
                 );
-
-                if fallback.is_ok() || !matches!(fallback, Err(MethodSelectionError::NotFound)) {
-                    selected_receiver_ty = receiver_ty;
-                    canonical_r_ty = fallback_canonical;
-                    candidate = fallback;
-                    break;
-                }
-            }
-        }
-        let candidate = match candidate {
-            Ok(candidate) => candidate,
-            Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
-                return self.defer_method_call(
-                    expr,
-                    selected_receiver_ty,
-                    &canonical_r_ty,
-                    ambiguous,
-                    args,
-                    call_span.method_name().into(),
-                );
-            }
-            Err(MethodSelectionError::NotFound)
-                if self.is_callable_field(selected_receiver_ty, method_name) =>
-            {
-                let receiver = match receiver.data(self.db, self.body()) {
-                    Partial::Present(Expr::Path(Partial::Present(path)))
-                        if path.is_bare_ident(self.db) =>
-                    {
-                        path.ident(self.db).to_opt()
+                match producer_cand {
+                    Err(MethodSelectionError::NotFound) => {
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            let cand_in_frame = |cand: &MethodCandidate<'db>| match cand {
+                                MethodCandidate::InherentMethod(probed) => match probed.def {
+                                    CallableDef::Func(f) => {
+                                        f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                    CallableDef::VariantCtor(v) => {
+                                        v.enum_.scope().data(self.db).quote_frame_id
+                                            == Some(frame_id)
+                                    }
+                                    CallableDef::StructCtor(s) => {
+                                        s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }
+                                },
+                                MethodCandidate::TraitMethod(t)
+                                | MethodCandidate::NeedsConfirmation(t) => t
+                                    .method
+                                    .containing_trait(self.db)
+                                    .is_some_and(|tr| {
+                                        tr.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                    }),
+                            };
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand) if cand_in_frame(&cand) => Ok(cand),
+                                Err(MethodSelectionError::AmbiguousTraitMethod(mut amb)) => {
+                                    amb.candidates.retain(|c| {
+                                        c.cand
+                                            .method
+                                            .containing_trait(self.db)
+                                            .is_some_and(|tr| {
+                                                tr.scope().data(self.db).quote_frame_id
+                                                    == Some(frame_id)
+                                            })
+                                    });
+                                    match amb.candidates.len() {
+                                        0 => producer_cand,
+                                        1 => {
+                                            let c = amb.candidates.pop().unwrap();
+                                            Ok(if c.needs_confirmation {
+                                                MethodCandidate::NeedsConfirmation(c.cand)
+                                            } else {
+                                                MethodCandidate::TraitMethod(c.cand)
+                                            })
+                                        }
+                                        _ => Err(MethodSelectionError::AmbiguousTraitMethod(amb)),
+                                    }
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
                     }
-                    _ => None,
-                };
-                self.push_diag(BodyDiag::CallableFieldCalledAsMethod {
-                    primary: call_span.method_name().into(),
-                    field: method_name,
-                    receiver_ty: selected_receiver_ty,
-                    receiver,
-                });
-                return ExprProp::invalid(self.db);
-            }
-            Err(err) => {
-                let diag = body_diag_from_method_selection_err(
+                    Err(MethodSelectionError::AmbiguousTraitMethod(_) | MethodSelectionError::InvisibleInherentMethod(_)) => {
+                        // A producer ambiguity or visibility error can only be resolved by an
+                        // inherent method declared in the same quotation fragment; a
+                        // same-frame trait method does not disambiguate producer traits.
+                        if let Some(gms) =
+                            crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                                self.db,
+                                self.env.scope(),
+                            )
+                        {
+                            let frame_id = origin.frame_id;
+                            match select_method_candidate(
+                                self.db,
+                                &canonical_r_ty,
+                                method_name,
+                                gms,
+                                method_assumptions,
+                                None,
+                            ) {
+                                Ok(cand @ MethodCandidate::InherentMethod(probed))
+                                    if match probed.def {
+                                        CallableDef::Func(f) => {
+                                            f.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                        CallableDef::VariantCtor(v) => {
+                                            v.enum_.scope().data(self.db).quote_frame_id
+                                                == Some(frame_id)
+                                        }
+                                        CallableDef::StructCtor(s) => {
+                                            s.scope().data(self.db).quote_frame_id == Some(frame_id)
+                                        }
+                                    } =>
+                                {
+                                    Ok(cand)
+                                }
+                                _ => producer_cand,
+                            }
+                        } else {
+                            producer_cand
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                select_filtered_method(
                     self.db,
-                    err,
-                    Spanned::new(selected_receiver_ty, receiver.span(self.body()).into()),
-                    Spanned::new(method_name, call_span.method_name().into()),
-                );
-                self.push_diag(diag);
-                return ExprProp::invalid(self.db);
-            }
-        };
+                    &canonical_r_ty,
+                    method_name,
+                    self.env.scope(),
+                    method_assumptions,
+                    TraitFilter::Any,
+                    |method, known| {
+                        let params = method.arg_tys(self.db);
+                        if params.len() != args.len() + 1 {
+                            return false;
+                        }
+                        if !args_typed {
+                            self.check_unhinted_method_args(args, known);
+                            args_typed = true;
+                        }
+                        let snapshot = self.snapshot_state();
+                        let fits = (|| {
+                            let db = self.db;
+                            // An impl parameter and a method parameter can
+                            // share a kind. Open both in the same probe.
+                            let def = CallableDef::Func(method);
+                            let fresh = self
+                                .table
+                                .instantiate_with_fresh_vars(def.params(db).to_vec());
+                            let func_ty = TyId::foldl(db, TyId::func(db, def), &fresh);
+                            let Ok(mut callable) =
+                                Callable::new(db, func_ty, method_span.clone(), None)
+                            else {
+                                return false;
+                            };
+                            if let Err(error) = super::unify_explicit_call_generic_args(
+                                &mut callable,
+                                self,
+                                *generic_args,
+                                super::CallGenericArgPhase::Probe,
+                                |tc, _, given, current| tc.probe_method_types(given, *current),
+                            ) {
+                                return matches!(error, super::CallGenericArgUnifyError::InvalidArgument(error) if matches!(error.cause, InvalidCause::PendingDependency(..)));
+                            }
+                            for (arg, param) in std::iter::once(*receiver)
+                                .chain(args.iter().map(|arg| arg.expr))
+                                .zip(params)
+                            {
+                                let param = self
+                                    .normalize_ty(param.instantiate(db, callable.generic_args()));
+                                if let Some(given) =
+                                    self.override_argument_ty(&callable, arg, param)
+                                    && !self.probe_method_types(given, param)
+                                {
+                                    return false;
+                                }
+                            }
+                            let ret = self.normalize_ty(callable.ret_ty(db));
+                            self.probe_method_types(expected, ret)
+                        })();
+                        self.rollback_state(snapshot);
+                        fits
+                    },
+                )
+            };
+            let candidate = match candidate {
+                Ok(candidate) => candidate,
+                Err(MethodSelectionError::PendingDependency(reason)) => {
+                    self.env.defer_for(reason);
+                    return ExprProp::invalid(self.db);
+                }
+                Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
+                    return self.defer_method_call(
+                        expr,
+                        selected_receiver_ty,
+                        &canonical_r_ty,
+                        ambiguous,
+                        args,
+                        args_typed,
+                        call_span.method_name().into(),
+                    );
+                }
+                Err(MethodSelectionError::NotFound)
+                    if self.is_callable_field(selected_receiver_ty, method_name) =>
+                {
+                    let receiver = match receiver.data(self.db, self.body()) {
+                        Partial::Present(Expr::Path(Partial::Present(path)))
+                            if path.is_bare_ident(self.db) =>
+                        {
+                            path.ident(self.db).to_opt()
+                        }
+                        _ => None,
+                    };
+                    self.push_diag(BodyDiag::CallableFieldCalledAsMethod {
+                        primary: call_span.method_name().into(),
+                        field: method_name,
+                        receiver_ty: selected_receiver_ty,
+                        receiver,
+                    });
+                    return ExprProp::invalid(self.db);
+                }
+                Err(err) => {
+                    // A result that depends on a literal's type is not a type
+                    // to look a method up on yet.
+                    if self.refuse_waiting_literal(
+                        selected_receiver_ty,
+                        receiver.span(self.body()).into(),
+                    ) {
+                        return ExprProp::invalid(self.db);
+                    }
+                    if err == MethodSelectionError::ReceiverTypeMustBeKnown {
+                        self.report_type_must_be_known(
+                            selected_receiver_ty,
+                            receiver.span(self.body()).into(),
+                        );
+                        return ExprProp::invalid(self.db);
+                    }
+                    let diag = body_diag_from_method_selection_err(
+                        self.db,
+                        err,
+                        Spanned::new(selected_receiver_ty, receiver.span(self.body()).into()),
+                        Spanned::new(method_name, call_span.method_name().into()),
+                    );
+                    self.push_diag(diag);
+                    return ExprProp::invalid(self.db);
+                }
+            };
 
-        let (func_ty, trait_inst) = self.selected_method_ty(
-            candidate,
-            &canonical_r_ty,
-            selected_receiver_ty,
-            call_span.clone().into(),
-        );
+            let (func_ty, trait_inst) = self.selected_method_ty(
+                candidate,
+                &canonical_r_ty,
+                selected_receiver_ty,
+                call_span.clone().into(),
+            );
+            (func_ty, trait_inst, false)
+        };
 
         let mut callable = match Callable::new(
             self.db,
@@ -3674,7 +5160,8 @@ impl<'db> TyChecker<'db> {
             }
         };
 
-        if !callable.unify_generic_args(self, *generic_args, call_span.clone().generic_args()) {
+        if !callable.unify_generic_args(self, expr, *generic_args, call_span.clone().generic_args())
+        {
             return ExprProp::invalid(self.db);
         }
 
@@ -3703,29 +5190,55 @@ impl<'db> TyChecker<'db> {
             .code_region_intrinsic_kind(callable.callable_def())
             .or_else(|| self.code_region_method_kind(selected_receiver_ty, method_name))
             && args.len() == 1
-            && let Some(result) = self.check_code_region_intrinsic(
+        {
+            return self.check_code_region_intrinsic(
                 expr,
                 &mut callable,
                 args,
                 kind,
                 Some((*receiver, receiver_prop.clone())),
                 None,
-            )
-        {
-            return result;
+            );
         }
 
+        let literal_ty = receiver_prop.ty;
         callable.check_args(
             self,
+            expr,
             args,
             call_span.clone().args(),
             Some((*receiver, receiver_prop)),
-            false,
+            args_typed,
         );
 
         callable.process_constraints(self, expr, call_span.method_name().into());
         self.check_callable_effects(expr, &mut callable);
-        self.finish_call(expr, callable)
+        self.finish_literal_call(expr, callable, either_way.then_some(literal_ty))
+    }
+
+    /// Registers a checked call, as `finish_call` does. A result that is the same
+    /// whichever type the open literal `literal` takes is known now; the
+    /// projection keeps it consistent with the type chosen.
+    fn finish_literal_call(
+        &mut self,
+        expr: ExprId,
+        callable: Callable<'db>,
+        literal: Option<TyId<'db>>,
+    ) -> ExprProp<'db> {
+        let known =
+            literal.and_then(|literal| self.literal_result_known_either_way(&callable, literal));
+        let mut prop = self.finish_call(expr, callable);
+        if let Some(known) = known
+            && !prop.ty.has_invalid(self.db)
+        {
+            self.env.register_type_equality(super::env::TypeEquality {
+                actual: prop.ty,
+                expected: known,
+                span: expr.span(self.body()).into(),
+            });
+            prop.ty = known;
+        }
+        prop
     }
 
     /// Registers a checked call and types its result. A projection's result
@@ -3787,7 +5300,253 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_path(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    fn try_check_dynamic_type_app(
+        &mut self,
+        expr: ExprId,
+        path: PathId<'db>,
+        path_span: crate::span::path::LazyPathSpan<'db>,
+        path_expr_span: crate::span::expr::LazyPathExprSpan<'db>,
+    ) -> Option<ExprProp<'db>> {
+        use super::{TypeConstructArg, TypeConstructLowering};
+        use crate::hir_def::GenericArg;
+
+        let generic_args = path.generic_args(self.db);
+        if generic_args.data(self.db).is_empty() {
+            return None;
+        }
+        let local_binding = |arg: &GenericArg<'db>| {
+            let ident = match arg {
+                GenericArg::Type(ty_arg) => ty_arg
+                    .ty
+                    .to_opt()
+                    .and_then(|ty| ty.as_path(self.db))
+                    .filter(|p| p.is_bare_ident(self.db))
+                    .and_then(|p| p.as_ident(self.db)),
+                GenericArg::Const(const_arg) => const_arg.value.to_opt().and_then(|body| {
+                    let expr_id = body.expr(self.db);
+                    match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
+                        Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            }?;
+            self.env.visible_binding(ident)
+        };
+        let bindings: Vec<_> = generic_args
+            .data(self.db)
+            .iter()
+            .map(local_binding)
+            .collect();
+        if bindings.iter().all(Option::is_none) {
+            return None;
+        }
+
+        let head_path = path.strip_generic_args(self.db);
+        let mut lowering_cx = self.operand_lowering_context().recording_resolutions();
+        lowering_cx.constructor_head = Some((head_path, ConstructorUse::DynamicApplication));
+        let head_res = self
+            .resolve_path(
+                head_path,
+                PathUse::ConstructorHead,
+                path_span.clone(),
+                path_expr_span.clone().into(),
+                BodyPathSite::Expr(self.body(), expr),
+                &lowering_cx,
+            )
+            .ok()?;
+        use super::TypeConstructor;
+        let (base, mut cur_kind, head_ty) = match &head_res {
+            PathRes::Ty(ty) => {
+                if ty.const_ty_ty(self.db).is_some() || ty.applicable_ty(self.db).is_none() {
+                    return None;
+                }
+                (TypeConstructor::Base(*ty), ty.kind(self.db).clone(), *ty)
+            }
+            PathRes::TyAlias(alias, ty, ..) => {
+                let kind =
+                    crate::analysis::ty::ty_def::kind_from_params(self.db, alias.params(self.db));
+                (TypeConstructor::Alias(alias.clone()), kind, *ty)
+            }
+            _ => return None,
+        };
+        let head_formed = lowering_cx.take_formed_types();
+        let head_alias_apps = lowering_cx.take_formed_alias_apps();
+        let (mut formed_types, mut formed_alias_apps) =
+            crate::analysis::ty::ty_lower::LoweredTypePaths {
+                ty: head_ty,
+                resolutions: lowering_cx.into_resolutions(),
+                formed_types: head_formed,
+                formed_alias_apps: head_alias_apps,
+            }
+            .into_template_obligations(self.db);
+        let mut args = Vec::with_capacity(generic_args.data(self.db).len());
+        for ((arg, arg_span), binding) in
+            crate::analysis::ty::ty_error::path_generic_args(self.db, path, path_span).zip(bindings)
+        {
+            let (param_kind, expected_const_ty, next_kind) = match &cur_kind {
+                crate::analysis::ty::ty_def::Kind::Abs(pair) => {
+                    (Some(pair.0.clone()), None, pair.1.clone())
+                }
+                crate::analysis::ty::ty_def::Kind::ConstAbs(pair) => {
+                    (None, Some(pair.0.ty()), pair.1.clone())
+                }
+                _ => return None,
+            };
+            if let Some(binding) = binding {
+                let binding_ty = self
+                    .env
+                    .lookup_binding_ty(&binding)
+                    .fold_with(self.db, &mut self.table);
+                if self.env.binding_is_capture(binding) {
+                    self.env.record_capture(binding, binding_ty);
+                }
+                let expected_arg_ty = if let Some(const_ty) = expected_const_ty {
+                    const_ty
+                } else if let Some(ref k) = param_kind {
+                    TyId::type_of_kind(self.db, k.clone())
+                } else {
+                    TyId::type_ty(self.db)
+                };
+                let _ = self.unify_ty(
+                    (expr, ExprProp::new(binding_ty, false)),
+                    binding_ty,
+                    expected_arg_ty,
+                );
+                cur_kind = next_kind;
+                args.push(TypeConstructArg::Local(binding));
+                continue;
+            }
+            let (lowered, arg_formed, arg_alias_apps) = match arg {
+                GenericArg::Type(ty_arg) => {
+                    let operand_cx = self.operand_lowering_context().recording_resolutions();
+                    let lowered = crate::analysis::ty::ty_lower::lower_type_arg(
+                        self.db,
+                        ty_arg.ty,
+                        self.env.scope(),
+                        self.env.assumptions(),
+                        &operand_cx,
+                    );
+                    self.env
+                        .const_dependencies
+                        .extend(operand_cx.take_const_dependencies());
+                    let arg_formed = operand_cx.take_formed_types();
+                    let arg_alias_apps = operand_cx.take_formed_alias_apps();
+                    let (arg_formed, arg_alias_apps) =
+                        crate::analysis::ty::ty_lower::LoweredTypePaths {
+                            ty: lowered,
+                            resolutions: operand_cx.into_resolutions(),
+                            formed_types: arg_formed,
+                            formed_alias_apps: arg_alias_apps,
+                        }
+                        .into_template_obligations(self.db);
+                    (lowered, arg_formed, arg_alias_apps)
+                }
+                GenericArg::Const(const_arg) => {
+                    let const_ty = const_arg.value.to_opt().map_or_else(
+                        || ConstTyId::invalid(self.db, InvalidCause::ParseError),
+                        |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
+                    );
+                    (TyId::const_ty(self.db, const_ty), Vec::new(), Vec::new())
+                }
+                _ => return None,
+            };
+            let lowered = lowered
+                .check_argument_const(self.db, expected_const_ty, true)
+                .unwrap_or_else(|failure| TyId::invalid(self.db, failure.into_cause()));
+            let cause = lowered.invalid_cause(self.db).or_else(|| {
+                let expected = param_kind?;
+                (!expected.does_match(lowered.kind(self.db))).then_some(
+                    InvalidCause::KindMismatch {
+                        expected: Some(expected),
+                        given: lowered,
+                    },
+                )
+            });
+            if let Some(cause) = cause {
+                let diag = diag_from_invalid_cause(arg_span.into(), &cause)?;
+                self.push_diag(diag);
+                return Some(ExprProp::invalid(self.db));
+            }
+            if expected_const_ty.is_none() {
+                let shape = lowered.runtime_shape(self.db, self.env.assumptions());
+                if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+                    self.push_diag(TyDiagCollection::from(
+                        crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                            shape,
+                            span: path_expr_span.clone().into(),
+                            ty: lowered,
+                            position: "a `Type` value",
+                        },
+                    ));
+                    return Some(ExprProp::invalid(self.db));
+                }
+            }
+            formed_types.extend(arg_formed);
+            formed_alias_apps.extend(arg_alias_apps);
+            cur_kind = next_kind;
+            args.push(TypeConstructArg::Static(lowered));
+        }
+
+        // Alias instantiation fills defaults or rejects missing parameters.
+        if let TypeConstructor::Alias(alias) = &base {
+            let target = alias.alias_to(self.db).instantiate_identity();
+            cur_kind = target.kind(self.db).clone();
+        } else if let TypeConstructor::Base(ty) = &base {
+            let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
+            if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
+                // Only count defaults here. CTFE substitutes the actual local values.
+                let params = adt.param_set(self.db).params(self.db);
+                let owner = adt.as_generic_param_owner(self.db);
+                let mut supplied = prefix_args.len() + args.len();
+                while supplied < params.len()
+                    && matches!(
+                        crate::analysis::ty::generic_defaults::generic_default(
+                            self.db, owner, supplied
+                        ),
+                        Ok(Some(_))
+                    )
+                {
+                    supplied += 1;
+                }
+                if supplied > prefix_args.len() + args.len() {
+                    cur_kind =
+                        crate::analysis::ty::ty_def::kind_from_params(self.db, &params[supplied..]);
+                }
+            }
+        }
+        let mut seen_formed = rustc_hash::FxHashSet::default();
+        formed_types.retain(|&ty| seen_formed.insert(ty));
+        let mut seen_alias_apps = rustc_hash::FxHashSet::default();
+        formed_alias_apps.retain(|app| seen_alias_apps.insert(app.clone()));
+        self.env.register_type_construct_lowering(
+            expr,
+            TypeConstructLowering::Apply {
+                base,
+                args,
+                formed_types,
+                formed_alias_apps,
+            },
+        );
+        let result_ty = TyId::type_of_kind(self.db, cur_kind);
+        Some(ExprProp::new(result_ty, true))
+    }
+
+    fn expected_type_value_kind(&mut self, expected: TyId<'db>) -> Option<Kind<'db>> {
+        expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .or_else(|| (self.reflected_type_input == Some(expected)).then_some(Kind::Star))
+    }
+
+    fn check_path(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
         let Expr::Path(path) = expr_data else {
             unreachable!()
         };
@@ -3810,20 +5569,82 @@ impl<'db> TyChecker<'db> {
         let idx = path.segment_index(self.db);
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
-        let lowering_cx = LoweringContext::new();
+        let mut lowering_cx = self.operand_lowering_context();
+        if !is_call_callee
+            && let Some(prop) = self.try_check_dynamic_type_app(
+                expr,
+                path,
+                path_span.clone(),
+                path_expr_span.clone(),
+            )
+        {
+            return prop;
+        }
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
-            callable.unify_generic_args(tc, generic_args, generic_args_span.clone())
+            callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
 
+        let direct_type_hole_expect = self
+            .direct_type_quote_hole
+            .and_then(|(hole_expr, expect)| (hole_expr == expr).then_some(expect));
+        let in_reflect_context =
+            direct_type_hole_expect.is_some() || self.reflected_type_input == Some(expected);
+        let expected_type_kind = if is_call_callee {
+            None
+        } else {
+            self.expected_type_value_kind(expected)
+                .or_else(|| direct_type_hole_expect.map(|_| Kind::Star))
+        };
+        if let Some(kind) = &expected_type_kind
+            && !generic_args.is_given(self.db)
+            && !path.is_self_ty(self.db)
+            && matches!(
+                path.kind(self.db),
+                PathKind::Ident { .. }
+                    | PathKind::BoundItem {
+                        exact_constructor: false,
+                        ..
+                    }
+            )
+        {
+            let usage =
+                if direct_type_hole_expect == Some(crate::core::meta::QuoteHoleExpect::TypeHead) {
+                    ConstructorUse::QuotedApplication
+                } else {
+                    ConstructorUse::TypeValue(kind.clone())
+                };
+            lowering_cx.constructor_head = Some((path, usage));
+        }
         let res = if path.is_bare_ident(self.db) {
             let ident_span: DynLazySpan<'db> = path_expr_span.clone().into();
-            resolve_ident_expr(self.db, &self.env, path, ident_span, &lowering_cx)
+            let expected_kind = if is_call_callee {
+                ExpectedPathKind::Function
+            } else {
+                ExpectedPathKind::Value
+            };
+            resolve_ident_expr(
+                self.db,
+                &self.env,
+                path,
+                path_span.clone(),
+                ident_span,
+                expected_kind,
+                &lowering_cx,
+            )
         } else {
+            let usage = if in_reflect_context
+                || matches!(expected_type_kind, Some(Kind::Abs(_) | Kind::ConstAbs(_)))
+            {
+                PathUse::TypeValue
+            } else {
+                PathUse::Value
+            };
             match self.resolve_path(
                 path,
-                true,
+                usage,
                 path_span.clone(),
                 path_expr_span.clone().into(),
+                BodyPathSite::Expr(self.body(), expr),
                 &lowering_cx,
             ) {
                 Ok(r) => ResolvedPathInBody::Reso(r),
@@ -3861,9 +5682,11 @@ impl<'db> TyChecker<'db> {
                     // A value of an opaque shape is only passed on, never
                     // copied into a closure.
                     if let Some(Shape::Opaque(shape)) = self.env.param_product(&binding) {
+                        let shape = *shape;
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::OpaqueShapeBound {
                             primary: path_expr_span.clone().into(),
-                            shape: *shape,
+                            shape,
                         });
                     }
                     // A known product's accesses are captured as any access
@@ -3876,6 +5699,7 @@ impl<'db> TyChecker<'db> {
                     if is_access && ty.has_var(self.db) {
                         self.env.record_access_capture(expr, binding, ty);
                     } else if is_access && !self.ty_is_copy(ty) {
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::AccessCapture {
                             primary: path_expr_span.into(),
                             name: binding.binding_name(&self.env),
@@ -3902,6 +5726,19 @@ impl<'db> TyChecker<'db> {
                         .cloned(),
                     ..ExprProp::new(ty, is_mut)
                 }
+            }
+            ResolvedPathInBody::PendingDependency(module) => {
+                self.defer_path(path, module);
+                ExprProp::new(
+                    TyId::invalid(
+                        self.db,
+                        InvalidCause::PendingDependency(
+                            crate::analysis::ty::trait_resolution::PendingReason::GeneratedModule,
+                            Some(module),
+                        ),
+                    ),
+                    true,
+                )
             }
             ResolvedPathInBody::NewBinding(ident) => {
                 let diag = match self.env.owner() {
@@ -3945,11 +5782,44 @@ impl<'db> TyChecker<'db> {
             ResolvedPathInBody::Invalid => ExprProp::invalid(self.db),
 
             ResolvedPathInBody::Reso(reso) => match reso {
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                    if let Some(reason) = crate::analysis::ty::visitor::pending_reason(self.db, ty)
+                    {
+                        self.env.defer_for(reason);
+                    }
                     if let Some(const_ty_ty) = ty.const_ty_ty(self.db) {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
                         ExprProp::new(self.table.instantiate_to_term(const_ty_ty), true)
+                    } else if let Some(expected_kind) = expected_type_kind {
+                        let shape = ty.runtime_shape(self.db, self.env.assumptions());
+                        if shape != crate::analysis::ty::adt_def::RuntimeShape::Representable {
+                            self.push_diag(TyDiagCollection::from(
+                                crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType { shape,
+                                    span: path_expr_span.clone().into(),
+                                    ty,
+                                    position: "a `Type` value",
+                                },
+                            ));
+                            return ExprProp::invalid(self.db);
+                        }
+                        let actual_ty = if ty.has_invalid(self.db) {
+                            TyId::type_of_kind(self.db, expected_kind)
+                        } else if direct_type_hole_expect.is_some() && expected_kind == Kind::Star {
+                            TyId::type_ty(self.db)
+                        } else {
+                            TyId::type_of_kind(self.db, ty.kind(self.db).clone())
+                        };
+                        let value = if in_reflect_context
+                            && actual_ty == TyId::type_ty(self.db)
+                            && !ty.is_star_kind(self.db)
+                        {
+                            ValuePathRef::ReflectedType(ty)
+                        } else {
+                            ValuePathRef::TypeValue(ty)
+                        };
+                        self.env.register_value_path_ref(expr, value);
+                        ExprProp::new(actual_ty, true)
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {
@@ -3961,6 +5831,17 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                         ExprProp::new(self.instantiate_to_term(ctor_ty), true)
+                    } else if ty.has_invalid(self.db) {
+                        // Guards already-invalid instantiations in value position so they
+                        // report their const-eval fault instead of a spurious `NotValue`.
+                        if first_invalid_ty_cause(self.db, ty)
+                            .is_some_and(|cause| cause.const_eval_fault().is_some())
+                            && let Some(diag) =
+                                emit_invalid_ty_error(self.db, ty, path_expr_span.clone().into())
+                        {
+                            self.push_diag(diag);
+                        }
+                        ExprProp::invalid(self.db)
                     } else {
                         let diag = if ty.is_struct(self.db) {
                             let record_like = RecordLike::from_ty(ty);
@@ -4039,6 +5920,14 @@ impl<'db> TyChecker<'db> {
                     ExprProp::new(ty, true)
                 }
                 PathRes::Method(receiver_ty, candidate) => {
+                    if let Some(name) = path.ident(self.db).to_opt() {
+                        crate::core::generation::record_method_fallback(
+                            self.db,
+                            self.body(),
+                            expr,
+                            name,
+                        );
+                    }
                     let canonical_r_ty = Canonicalized::new(self.db, receiver_ty);
                     let (method_ty, trait_inst) = match candidate {
                         MethodCandidate::InherentMethod(cand) => (
@@ -4120,54 +6009,27 @@ impl<'db> TyChecker<'db> {
                         trait_inst.self_ty(self.db).data(self.db),
                         TyData::TyParam(param) if param.is_trait_self()
                     ) {
-                        let old_self = trait_inst.self_ty(self.db);
-                        let new_self = self.table.new_var_from_param(old_self);
-
-                        struct ReplaceSelf<'db> {
-                            from: TyId<'db>,
-                            to: TyId<'db>,
-                        }
-
-                        impl<'db> TyFolder<'db> for ReplaceSelf<'db> {
-                            fn fold_ty(
-                                &mut self,
-                                db: &'db dyn HirAnalysisDb,
-                                ty: TyId<'db>,
-                            ) -> TyId<'db> {
-                                if ty == self.from {
-                                    return self.to;
-                                }
-                                ty.super_fold_with(db, self)
-                            }
-                        }
-
-                        let mut folder = ReplaceSelf {
-                            from: old_self,
-                            to: new_self,
-                        };
-
-                        let args = trait_inst
-                            .args(self.db)
-                            .iter()
-                            .map(|&ty| ty.fold_with(self.db, &mut folder))
-                            .collect::<Vec<_>>();
-
-                        let assoc_type_bindings: IndexMap<_, _> = trait_inst
-                            .assoc_type_bindings(self.db)
-                            .iter()
-                            .map(|(name, ty)| (*name, ty.fold_with(self.db, &mut folder)))
-                            .collect();
-
-                        TraitInstId::new(
-                            self.db,
-                            trait_inst.def(self.db),
-                            args,
-                            assoc_type_bindings,
-                            trait_inst.mode(self.db),
-                        )
+                        let new_self = self.table.new_var_from_param(trait_inst.self_ty(self.db));
+                        self.trait_inst_with_self(trait_inst, new_self)
                     } else {
                         trait_inst
                     };
+
+                    if let Some(trait_path) = path.parent(self.db)
+                        && matches!(trait_path.kind(self.db), PathKind::Ident { .. })
+                    {
+                        let mut formed = Vec::new();
+                        let explicit = explicit_trait_path_arg_count(self.db, trait_path);
+                        visit_trait_default_types(self.db, inst, explicit, |ty| {
+                            if ty.flags(self.db).intersects(
+                                TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+                            ) {
+                                formed.push(ty);
+                            }
+                        });
+                        let site = BodyPathSite::Expr(self.body(), expr);
+                        self.env.register_path_formed_types(site, formed);
+                    }
 
                     self.env.register_trait_obligation(TraitObligation {
                         goal: inst,
@@ -4210,14 +6072,23 @@ impl<'db> TyChecker<'db> {
                         inst.mode(self.db),
                     );
 
-                    if !super::trait_const_goal_has_foreign_params(self.db, inst, self.env.scope())
-                        && let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
+                    let resolution = (!super::trait_const_goal_has_foreign_params(
+                        self.db,
+                        inst,
+                        self.env.scope(),
+                    ))
+                    .then(|| {
+                        is_goal_satisfiable(
                             self.db,
                             TraitSolveCx::new(self.db, self.env.scope())
                                 .with_assumptions(self.env.assumptions()),
                             inst,
                         )
-                    {
+                    });
+                    if let Some(GoalSatisfiability::PendingDependency(reason)) = resolution {
+                        self.env.defer_for(reason);
+                    }
+                    if matches!(resolution, Some(GoalSatisfiability::UnSat(_))) {
                         self.push_diag(TyDiagCollection::from(
                             TraitConstraintDiag::TraitBoundNotSat {
                                 span: path_expr_span.clone().into(),
@@ -4259,12 +6130,11 @@ impl<'db> TyChecker<'db> {
                     }
                 }
                 PathRes::InherentConst(recv_ty, impl_, name) => {
-                    if let Some(ty) = instantiate_inherent_const_decl_ty(
-                        self.db,
-                        &mut self.table,
+                    if let Some(ty) = self.check_inherent_const(
                         impl_,
                         recv_ty,
                         name,
+                        path_expr_span.clone().into(),
                     ) {
                         self.env.register_const_ref(
                             expr,
@@ -4318,12 +6188,13 @@ impl<'db> TyChecker<'db> {
         };
 
         let path_span = span.clone().path();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let reso = match self.resolve_path(
             *path,
-            true,
+            PathUse::Value,
             path_span.clone(),
             span.clone().into(),
+            BodyPathSite::Expr(self.body(), expr),
             &lowering_cx,
         ) {
             Ok(reso) => reso,
@@ -4338,7 +6209,14 @@ impl<'db> TyChecker<'db> {
         };
 
         match reso {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+            PathRes::Ty(original) | PathRes::TyAlias(_, original, _) => {
+                let ty = self.normalize_nominal_receiver(original);
+                if ty.has_invalid(self.db) && original.contains_type_eval(self.db) {
+                    if let Some(diag) = emit_invalid_ty_error(self.db, ty, span.path().into()) {
+                        self.push_diag(diag);
+                    }
+                    return ExprProp::invalid(self.db);
+                }
                 // Use the expected type to constrain the record's generic args
                 // before checking fields.
                 let snapshot = self.snapshot_state();
@@ -4436,15 +6314,35 @@ impl<'db> TyChecker<'db> {
         };
         let span = expr.span(self.body()).into_record_init_expr().fields();
 
+        let declared_field_count = record_like.record_field_count(hir_db);
+        let mut seen_slots = declared_field_count.map(|count| vec![false; count]);
         let mut rec_checker = RecordInitChecker::new(self, record_like);
+        let mut rejected = declared_field_count != Some(fields.len());
 
         for (i, field) in fields.iter().enumerate() {
             let label = field.label_eagerly(rec_checker.tc.db, rec_checker.tc.body());
-            let field_span = span.clone().field(i).into();
+            let field_span: DynLazySpan<'db> = span.clone().field(i).into();
 
-            let expected = match rec_checker.feed_label(label, field_span) {
-                Ok(ty) => ty,
+            let expected = match rec_checker.feed_label(label, field_span.clone()) {
+                Ok(ty) => {
+                    let ty = rec_checker.tc.normalize_ty(ty);
+                    rec_checker.tc.report_field_const_fault(ty, field_span);
+                    if ty.has_invalid(hir_db) {
+                        rejected = true;
+                    }
+                    if let (Some(slots), Some(label)) = (seen_slots.as_mut(), label)
+                        && let Some(idx) = record_like.record_field_idx(hir_db, label)
+                        && let Some(slot) = slots.get_mut(idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                    } else {
+                        rejected = true;
+                    }
+                    ty
+                }
                 Err(diag) => {
+                    rejected = true;
                     rec_checker.tc.push_diag(diag);
                     TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
                 }
@@ -4454,7 +6352,14 @@ impl<'db> TyChecker<'db> {
         }
 
         if let Err(diag) = rec_checker.finalize(span.into(), false) {
+            rejected = true;
             self.push_diag(diag);
+        }
+        if seen_slots.is_none_or(|slots| slots.into_iter().any(|filled| !filled)) {
+            rejected = true;
+        }
+        if rejected {
+            self.env.reject_expr_for_lowering(expr);
         }
     }
 
@@ -4477,12 +6382,28 @@ impl<'db> TyChecker<'db> {
         }
 
         if lhs_place_ty.is_ty_var(self.db) {
-            let diag = BodyDiag::TypeMustBeKnown(lhs.span(self.body()).into());
-            self.push_diag(diag);
+            self.report_type_must_be_known(lhs_place_ty, lhs.span(self.body()).into());
             return ExprProp::invalid(self.db);
         }
 
-        if let Some(resolved_field) = resolve_place_field(self.db, lhs_place_ty, *field) {
+        if self.refuse_waiting_literal(lhs_place_ty, lhs.span(self.body()).into()) {
+            return ExprProp::invalid(self.db);
+        }
+
+        if let Some(resolved_field) =
+            resolve_place_field(self.db, self.env.scope(), lhs_place_ty, *field)
+        {
+            if let Some(crate::hir_def::body::QuoteExprInfo::FieldOwner(owner)) =
+                self.body().quote_info(self.db).expressions.get(&expr)
+            {
+                let owner = crate::analysis::ty::ty_lower::lower_hir_ty(
+                    self.db,
+                    *owner,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                );
+                self.equate_ty(resolved_field.base_ty, owner, expr.span(self.body()).into());
+            }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.
@@ -4515,7 +6436,7 @@ impl<'db> TyChecker<'db> {
                             // Check the visibility of the field.
                             let diag = PathResDiag::Invisible(
                                 expr.span(self.body()).into_field_expr().accessor().into(),
-                                label,
+                                Some(label),
                                 scope.name_span(self.db),
                             );
 
@@ -4551,13 +6472,35 @@ impl<'db> TyChecker<'db> {
 
     fn check_tuple(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
         let Expr::Tuple(elems) = expr_data else {
             unreachable!()
         };
+
+        let expected = match self.body().quote_info(self.db).expressions.get(&expr) {
+            Some(crate::hir_def::body::QuoteExprInfo::TupleConstructor(ty)) => {
+                crate::analysis::ty::ty_lower::lower_hir_ty(
+                    self.db,
+                    *ty,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                )
+            }
+            _ => expected,
+        };
+
+        if self.expected_type_value_kind(expected).is_some() {
+            let type_ty = TyId::type_ty(self.db);
+            for elem in elems {
+                self.check_expr(*elem, type_ty);
+            }
+            self.env
+                .register_type_construct_lowering(expr, super::TypeConstructLowering::Tuple);
+            return ExprProp::new(type_ty, true);
+        }
 
         let elem_tys = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_tuple(self.db) && args.len() == elems.len() => args.to_vec(),
@@ -4597,13 +6540,59 @@ impl<'db> TyChecker<'db> {
 
     fn check_array_rep(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
         let Expr::ArrayRep(elem, len) = expr_data else {
             unreachable!()
         };
+
+        if self.expected_type_value_kind(expected).is_some() {
+            let type_ty = TyId::type_ty(self.db);
+            self.check_expr(*elem, type_ty);
+            let usize_ty = TyId::usize(self.db);
+            let len_arg = if let Some(len_body) = len.to_opt() {
+                if let Some(ident) = {
+                    let expr_id = len_body.expr(self.db);
+                    match len_body
+                        .exprs(self.db)
+                        .get(expr_id)
+                        .and_then(|e| e.clone().to_opt())
+                    {
+                        Some(Expr::Path(Partial::Present(p))) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                } && let Some(binding) = self.env.visible_binding(ident)
+                {
+                    let binding_ty = self
+                        .env
+                        .lookup_binding_ty(&binding)
+                        .fold_with(self.db, &mut self.table);
+                    if self.env.binding_is_capture(binding) {
+                        self.env.record_capture(binding, binding_ty);
+                    }
+                    let _ = self.unify_ty(
+                        (expr, ExprProp::new(binding_ty, false)),
+                        binding_ty,
+                        usize_ty,
+                    );
+                    super::TypeConstructArg::Local(binding)
+                } else {
+                    let len_ty = ConstTyId::from_body(self.db, len_body, Some(usize_ty), None);
+                    super::TypeConstructArg::Static(TyId::const_ty(self.db, len_ty))
+                }
+            } else {
+                super::TypeConstructArg::Static(TyId::invalid(self.db, InvalidCause::ParseError))
+            };
+            self.env.register_type_construct_lowering(
+                expr,
+                super::TypeConstructLowering::Array { len: len_arg },
+            );
+            return ExprProp::new(type_ty, true);
+        }
 
         let mut expected_elem_ty = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_array(self.db) => args[0],
@@ -4613,6 +6602,7 @@ impl<'db> TyChecker<'db> {
         let prop = self.check_expr(*elem, expected_elem_ty);
         expected_elem_ty = prop.ty;
         if !expected_elem_ty.has_invalid(self.db) && !self.ty_is_copy(expected_elem_ty) {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::ArrayRepeatRequiresCopy {
                 primary: elem.span(self.body()).into(),
                 ty: expected_elem_ty,
@@ -4627,6 +6617,9 @@ impl<'db> TyChecker<'db> {
 
             let len_ty = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
             let len_ty = TyId::const_ty(self.db, len_ty);
+            if self.records_const_dependencies() {
+                self.env.const_dependencies.push(len_ty);
+            }
             let array_ty = TyId::app(self.db, array, len_ty);
 
             if let Some(diag) = array_ty.emit_diag(self.db, len_body.span().into()) {
@@ -4751,12 +6744,12 @@ impl<'db> TyChecker<'db> {
 
         let scrutinee_ty = self.fresh_ty();
         let scrutinee_prop = self.check_expr(*scrutinee, scrutinee_ty);
-        let scrutinee_pat_ty = scrutinee_prop.ty;
 
         let Partial::Present(arms) = arms else {
             return ExprProp::invalid(self.db);
         };
         let arm_pats: Vec<_> = arms.iter().map(|arm| arm.pat).collect();
+        let scrutinee_pat_ty = self.scrutinee_pat_ty(*scrutinee, scrutinee_prop.ty, &arm_pats);
         self.take_initializer_marker(*scrutinee, &arm_pats, MarkerPosition::Scrutinee);
         let scrutinee_prop = self.open_matched_place(*scrutinee, scrutinee_prop, arm_pats);
 
@@ -4768,7 +6761,7 @@ impl<'db> TyChecker<'db> {
         let mut arm_statuses = Vec::with_capacity(arms.len());
 
         for arm in arms.iter() {
-            let pat_result = self.check_pat(arm.pat, scrutinee_pat_ty);
+            let pat_result = self.check_refutable_pat(arm.pat, scrutinee_pat_ty);
             self.bind_pattern_source(arm.pat, *scrutinee, &scrutinee_prop, false);
             arm_statuses.push(pat_result.analysis);
 
@@ -4806,6 +6799,7 @@ impl<'db> TyChecker<'db> {
             }
         }
 
+        let mut exhaustive = false;
         if !scrutinee_pat_ty.has_invalid(self.db)
             && arm_statuses.iter().all(|status| status.is_ready())
         {
@@ -4835,7 +6829,9 @@ impl<'db> TyChecker<'db> {
             }
 
             match analysis.exhaustiveness {
-                crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Exhaustive => {}
+                crate::analysis::ty::pattern_analysis::MatchExhaustiveness::Exhaustive => {
+                    exhaustive = true;
+                }
                 crate::analysis::ty::pattern_analysis::MatchExhaustiveness::NonExhaustive(
                     missing_patterns,
                 ) => {
@@ -4858,7 +6854,7 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        if !arms.is_empty() && diverging_arms == arms.len() {
+        if (!arms.is_empty() || exhaustive) && diverging_arms == arms.len() {
             match_ty = TyId::never(self.db);
         }
 
@@ -4917,6 +6913,21 @@ impl<'db> TyChecker<'db> {
             return unit;
         }
 
+        let lhs_place_ty = if lhs_place_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(lhs_place_ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, normalized, lhs.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return unit;
+            }
+            normalized
+        } else {
+            lhs_place_ty
+        };
+
         // `x op= y` on an integer or `bool` writes the built-in operation's
         // result back.
         let bin_op = BinOp::Arith(*op);
@@ -4929,8 +6940,7 @@ impl<'db> TyChecker<'db> {
 
         let lhs_base_ty = lhs_place_ty.base_ty(self.db);
         if lhs_base_ty.is_ty_var(self.db) {
-            let diag = BodyDiag::TypeMustBeKnown(lhs.span(self.body()).into());
-            self.push_diag(diag);
+            self.report_type_must_be_known(lhs_place_ty, lhs.span(self.body()).into());
             return unit;
         }
 
@@ -4963,6 +6973,21 @@ impl<'db> TyChecker<'db> {
         op: &dyn TraitOps,
         rhs_expr: Option<ExprId>,
     ) -> ExprProp<'db> {
+        let lhs_ty = if lhs_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(lhs_ty);
+            if normalized.has_invalid(self.db) {
+                if let Some(diag) =
+                    emit_invalid_ty_error(self.db, normalized, expr.span(self.body()).into())
+                {
+                    self.push_diag(diag);
+                }
+                return ExprProp::invalid(self.db);
+            }
+            normalized
+        } else {
+            lhs_ty
+        };
+
         let Some(trait_def) =
             resolve_core_trait(self.db, self.env.scope(), &op.trait_path_segments())
         else {
@@ -4990,6 +7015,7 @@ impl<'db> TyChecker<'db> {
             };
             let mut candidates = Vec::new();
             let mut selection_err = None;
+            let mut pending = None;
             for &candidate_ty in &lhs_candidates {
                 let c_candidate_ty = Canonicalized::new(self.db, candidate_ty);
                 match select_trait_method_candidates(
@@ -5006,12 +7032,20 @@ impl<'db> TyChecker<'db> {
                             .into_iter()
                             .map(|method| (candidate_ty, c_candidate_ty.clone(), method)),
                     ),
+                    Err(MethodSelectionError::PendingDependency(reason)) => {
+                        reason.record(&mut pending);
+                    }
                     Err(err) => {
                         selection_err.get_or_insert(err);
                     }
                 }
             }
 
+            // A pending receiver alternative can still change which overload wins.
+            if let Some(reason) = pending {
+                self.env.defer_for(reason);
+                return ExprProp::invalid(self.db);
+            }
             match selection_err {
                 Some(MethodSelectionError::NotFound) | None if candidates.is_empty() => {
                     let diag = BodyDiag::ops_trait_not_implemented(
@@ -5043,12 +7077,15 @@ impl<'db> TyChecker<'db> {
             if rhs.ty.has_invalid(self.db) {
                 return ExprProp::invalid(self.db);
             }
+            if self.refuse_waiting_literal(rhs.ty, rhs_expr.span(self.body()).into()) {
+                return ExprProp::invalid(self.db);
+            }
 
             let mut viable = if lhs_candidates.len() == 1 && candidates.len() == 1 {
                 candidates
             } else {
                 let mut viable = Vec::new();
-                for candidate in candidates {
+                for mut candidate in candidates {
                     let (candidate_ty, c_candidate_ty, method) = &candidate;
                     let snapshot = self.snapshot_state();
                     let keeps_defaults = (|| {
@@ -5065,9 +7102,14 @@ impl<'db> TyChecker<'db> {
                         .ok()?;
                         let func_ty = self.table.instantiate_to_term(func_ty);
                         let expected_rhs = self.instantiated_ops_rhs_ty(func_ty, inst)?;
-                        self.table.unify(rhs.ty, expected_rhs).ok()?;
+                        self.probe_method_types(rhs.ty, expected_rhs)
+                            .then_some(())?;
                         Some(self.keeps_literal_defaults([lhs_ty, rhs.ty]))
                     })();
+                    if self.env.pending_dependency.is_some() {
+                        crate::analysis::ty::trait_resolution::PendingReason::Input
+                            .record(&mut candidate.2.pending);
+                    }
                     self.rollback_state(snapshot);
                     if let Some(keeps_defaults) = keeps_defaults {
                         viable.push((candidate, keeps_defaults));
@@ -5091,6 +7133,9 @@ impl<'db> TyChecker<'db> {
                 }
                 1 => {
                     let (selected_lhs_ty, c_lhs_ty, candidate) = viable.pop().unwrap();
+                    if let Some(reason) = candidate.pending {
+                        self.env.defer_for(reason);
+                    }
                     self.equate_ty(lhs_ty, selected_lhs_ty, expr.span(self.body()).into());
                     let inst = c_lhs_ty.extract_solution(&mut self.table, candidate.cand.inst);
                     if candidate.needs_confirmation {
@@ -5115,10 +7160,17 @@ impl<'db> TyChecker<'db> {
                     (func_ty, inst)
                 }
                 _ => {
+                    if let Some(reason) = viable
+                        .iter()
+                        .filter_map(|(_, _, candidate)| candidate.pending)
+                        .max()
+                    {
+                        self.env.defer_for(reason);
+                    }
                     let cands = viable
                         .into_iter()
                         .map(|(_, c_lhs_ty, candidate)| {
-                            c_lhs_ty.extract_solution(&mut self.table, candidate.cand.inst)
+                            c_lhs_ty.preview_solution(&mut self.table, candidate.cand.inst)
                         })
                         .collect();
                     self.push_diag(BodyDiag::AmbiguousTraitInst {
@@ -5130,40 +7182,19 @@ impl<'db> TyChecker<'db> {
                 }
             }
         } else {
-            let lhs_candidates = self.receiver_candidates(lhs_ty);
-            let mut selected_lhs_ty = lhs_candidates[0];
-            let mut c_lhs_ty = Canonicalized::new(self.db, selected_lhs_ty);
-            let mut method_candidate = select_method_candidate(
+            let c_lhs_ty = Canonicalized::new(self.db, lhs_ty);
+            let op_scope = self
+                .body()
+                .expr_quote_origin(self.db, expr)
+                .map_or(self.env.scope(), |origin| origin.producer.resolve(self.db));
+            let method_candidate = select_method_candidate(
                 self.db,
                 &c_lhs_ty,
                 op.trait_method(self.db),
-                self.env.scope(),
+                op_scope,
                 method_assumptions,
                 Some(trait_def),
             );
-            if matches!(
-                method_candidate,
-                Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
-            ) {
-                for &candidate_ty in lhs_candidates.iter().skip(1) {
-                    let c_candidate_ty = Canonicalized::new(self.db, candidate_ty);
-                    let fallback = select_method_candidate(
-                        self.db,
-                        &c_candidate_ty,
-                        op.trait_method(self.db),
-                        self.env.scope(),
-                        method_assumptions,
-                        Some(trait_def),
-                    );
-                    if fallback.is_ok() || !matches!(fallback, Err(MethodSelectionError::NotFound))
-                    {
-                        selected_lhs_ty = candidate_ty;
-                        c_lhs_ty = c_candidate_ty;
-                        method_candidate = fallback;
-                        break;
-                    }
-                }
-            }
 
             match method_candidate {
                 Ok(MethodCandidate::InherentMethod(_)) => unreachable!(),
@@ -5180,9 +7211,12 @@ impl<'db> TyChecker<'db> {
                         });
                     }
 
-                    let func_ty =
-                        self.instantiate_trait_method_to_term(cand.method, selected_lhs_ty, inst);
+                    let func_ty = self.instantiate_trait_method_to_term(cand.method, lhs_ty, inst);
                     (func_ty, inst)
+                }
+                Err(MethodSelectionError::PendingDependency(reason)) => {
+                    self.env.defer_for(reason);
+                    return ExprProp::invalid(self.db);
                 }
                 Err(MethodSelectionError::AmbiguousTraitMethod(_)) => {
                     unreachable!("unary core::ops ambiguity")
@@ -5272,12 +7306,16 @@ impl<'db> TyChecker<'db> {
             return AssignLhsStatus::NonAssignable;
         }
 
-        if let Some(pointer) = self.calldata_pointer_of_place(lhs) {
+        if let Some((pointer, space)) = self.readonly_pointer_of_place(lhs) {
+            let fix = match space {
+                AddressSpace::Code => MutabilityFix::Code,
+                _ => MutabilityFix::Calldata,
+            };
             let binding = self.find_base_binding(pointer).map(|binding| {
                 (
                     binding.binding_name(&self.env),
                     binding.def_span(&self.env),
-                    MutabilityFix::Calldata,
+                    fix,
                 )
             });
             self.push_diag(BodyDiag::ImmutableAssignment {
@@ -5481,26 +7519,25 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    /// The calldata pointer whose pointee holds the place `expr` names.
-    fn calldata_pointer_of_place(&mut self, expr: ExprId) -> Option<ExprId> {
+    /// The read-only pointer (calldata or code) whose pointee holds the place `expr` names.
+    fn readonly_pointer_of_place(&mut self, expr: ExprId) -> Option<(ExprId, AddressSpace)> {
         let (base, deref) = match self.env.expr_data(expr) {
             Partial::Present(Expr::Un(inner, UnOp::Deref)) => (*inner, true),
             Partial::Present(Expr::Field(base, ..)) => (*base, false),
             Partial::Present(Expr::Bin(base, _, BinOp::Index)) => {
-                return self.calldata_pointer_of_place(*base);
+                return self.readonly_pointer_of_place(*base);
             }
             _ => return None,
         };
         let base_ty = self.env.typed_expr(base)?.ty;
-        if matches!(
-            self.normalize_ty(base_ty).as_ptr(self.db),
-            Some((_, AddressSpace::Calldata))
-        ) {
-            Some(base)
+        if let Some((_, space @ (AddressSpace::Calldata | AddressSpace::Code))) =
+            self.normalize_ty(base_ty).as_ptr(self.db)
+        {
+            Some((base, space))
         } else if deref {
             None
         } else {
-            self.calldata_pointer_of_place(base)
+            self.readonly_pointer_of_place(base)
         }
     }
 }
@@ -5529,14 +7566,15 @@ where
     value.fold_with(db, &mut SlotReifier { slot_bindings })
 }
 
-fn body_diag_from_method_selection_err<'db>(
+pub(super) fn body_diag_from_method_selection_err<'db>(
     db: &'db dyn HirAnalysisDb,
     err: MethodSelectionError<'db>,
     receiver: Spanned<'db, TyId<'db>>,
     method: Spanned<'db, IdentId<'db>>,
 ) -> FuncBodyDiag<'db> {
     match err {
-        MethodSelectionError::ReceiverTypeMustBeKnown => {
+        MethodSelectionError::PendingDependency(_)
+        | MethodSelectionError::ReceiverTypeMustBeKnown => {
             BodyDiag::TypeMustBeKnown(receiver.span).into()
         }
         MethodSelectionError::AmbiguousInherentMethod(candidates) => {
@@ -5566,7 +7604,7 @@ fn body_diag_from_method_selection_err<'db>(
         }
 
         MethodSelectionError::InvisibleInherentMethod(func) => {
-            PathResDiag::Invisible(method.span, method.data, func.name_span().into()).into()
+            PathResDiag::Invisible(method.span, Some(method.data), func.name_span().into()).into()
         }
 
         MethodSelectionError::InvisibleTraitMethod(traits) => BodyDiag::InvisibleAmbiguousTrait {
@@ -5581,7 +7619,9 @@ fn resolve_ident_expr<'db>(
     db: &'db dyn HirAnalysisDb,
     env: &TyCheckEnv<'db>,
     path: PathId<'db>,
+    path_span: super::LazyPathSpan<'db>,
     ident_span: DynLazySpan<'db>,
+    expected_kind: ExpectedPathKind,
     lowering_cx: &LoweringContext<'db>,
 ) -> ResolvedPathInBody<'db> {
     let ident = path.ident(db).unwrap();
@@ -5626,35 +7666,113 @@ fn resolve_ident_expr<'db>(
         ResolvedPathInBody::Reso(reso)
     };
 
+    let ref_frame = path.local_quote_origin(db).map(|o| o.frame_id);
     let mut current_idx = env.current_block_idx();
 
     loop {
         let block = env.get_block(current_idx);
-        if let Some(binding) = block.lookup_var(ident) {
+        if let Some(binding) = block.lookup_var_for_frame(ident, ref_frame) {
             return ResolvedPathInBody::Binding(binding);
         }
 
-        let scope = block.scope;
-        let directive = QueryDirective::for_scope(db, scope).disallow_lex();
-        let query = EarlyNameQueryId::new(db, ident, scope, directive);
-        let bucket = resolve_query(db, query);
+        if block.owns_scope {
+            let scope = block.scope;
+            let directive = QueryDirective::for_scope(db, scope).disallow_lex();
+            let query = EarlyNameQueryId::new(db, ident, scope, directive);
+            let bucket = if ref_frame.is_some() {
+                resolve_query(db, query)
+            } else {
+                match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE) {
+                    Ok(bucket) => bucket,
+                    Err(module) => return ResolvedPathInBody::PendingDependency(module),
+                }
+            };
 
-        let resolved = resolve_bucket(bucket, scope);
-        if matches!(resolved, ResolvedPathInBody::Invalid) {
-            if current_idx == 0 {
-                break;
+            let filtered = ref_frame.map(|frame| {
+                crate::analysis::name_resolution::path_resolver::block_names_in_frame(
+                    db, bucket, frame,
+                )
+            });
+            let bucket = filtered.as_ref().unwrap_or(bucket);
+            let resolved = resolve_bucket(bucket, scope);
+            if !matches!(resolved, ResolvedPathInBody::Invalid) {
+                return resolved;
             }
-            current_idx -= 1;
-        } else {
-            return resolved;
         }
+        if current_idx == 0 {
+            break;
+        }
+        current_idx -= 1;
     }
 
-    let body_scope = env.body().scope();
-    let directive = QueryDirective::for_scope(db, body_scope);
-    let query = EarlyNameQueryId::new(db, ident, body_scope, directive);
-    let bucket = resolve_query(db, query);
-    match resolve_bucket(bucket, env.scope()) {
+    let (lookup_scope, disallow_lex) = if !path.is_self_ty(db)
+        && let Some(origin) = path.local_quote_origin(db)
+    {
+        if let Some(param_scope) =
+            crate::analysis::name_resolution::path_resolver::enclosing_quote_frame_generic_param_scope(
+                db,
+                env.body().scope(),
+                ident,
+                origin.frame_id,
+                true,
+            )
+        {
+            (param_scope, true)
+        } else {
+            if let Some(gms) =
+                crate::analysis::name_resolution::path_resolver::enclosing_generated_item_mod_scope(
+                    db,
+                    env.body().scope(),
+                )
+            {
+                let local_dir = QueryDirective::for_scope(db, gms).disallow_lex();
+                let local_q = EarlyNameQueryId::new(db, ident, gms, local_dir);
+                let local_bucket = resolve_query(db, local_q);
+                for domain in [NameDomain::VALUE, NameDomain::TYPE] {
+                    if let Ok(res) = local_bucket.pick(domain)
+                        && crate::analysis::name_resolution::path_resolver::name_res_matches_quote_frame(
+                            db,
+                            res,
+                            origin.frame_id,
+                        )
+                    {
+                        return match resolve_name_res_with_minter(
+                            db,
+                            res,
+                            path,
+                            gms,
+                            env.assumptions(),
+                            lowering_cx,
+                        ) {
+                            Ok(reso) => ResolvedPathInBody::Reso(reso),
+                            Err(err) => {
+                                if let Some(diag) = err.into_diag(db, path, path_span, expected_kind)
+                                {
+                                    ResolvedPathInBody::Diag(diag.into())
+                                } else {
+                                    ResolvedPathInBody::Invalid
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+            (origin.producer.resolve(db), false)
+        }
+    } else {
+        (env.body().scope(), false)
+    };
+    // Locals and quote-frame bindings above take precedence over imports.
+    let mut directive = QueryDirective::for_scope(db, lookup_scope);
+    if disallow_lex {
+        directive = directive.disallow_lex();
+    }
+    let query = EarlyNameQueryId::new(db, ident, lookup_scope, directive);
+    let bucket = match crate::core::meta_pending::lookup(db, query, NameDomain::VALUE) {
+        Ok(bucket) => bucket,
+        Err(module) => return ResolvedPathInBody::PendingDependency(module),
+    };
+    match resolve_bucket(bucket, lookup_scope) {
         ResolvedPathInBody::Invalid => ResolvedPathInBody::NewBinding(ident),
         r => r,
     }
@@ -5856,5 +7974,54 @@ impl TraitOps for AugAssignOp {
             // Range doesn't have an augmented assignment form
             Range => unreachable!("Range operator cannot be used in augmented assignment"),
         }
+    }
+}
+
+fn is_valid_single_splice_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    expect: crate::core::meta::QuoteHoleExpect,
+) -> bool {
+    use crate::core::meta::{CodeKind, QuoteHoleExpect, code_kind_from_ty};
+
+    let inner = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
+    let is_expr_value = || {
+        code_kind_from_ty(db, inner) == Some(CodeKind::Expr)
+            || crate::core::meta::is_core_ident_ty(db, inner)
+            || inner.is_type_val(db).is_some()
+            || inner.is_integral(db)
+            || inner.is_bool(db)
+            || inner.is_string(db)
+            || inner.is_core_dyn_string(db)
+            || matches!(
+                inner.data(db),
+                TyData::TyVar(var) if matches!(var.sort, TyVarSort::String { .. } | TyVarSort::Diverging)
+            )
+    };
+    match expect {
+        QuoteHoleExpect::Expr => is_expr_value(),
+        QuoteHoleExpect::StmtOrExpr | QuoteHoleExpect::BlockTopLevel => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Stmts) || is_expr_value()
+        }
+        QuoteHoleExpect::Type => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Ty)
+                || inner.is_type_val(db).is_some()
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Pat => {
+            code_kind_from_ty(db, inner) == Some(CodeKind::Pat)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::FieldAccess => {
+            crate::core::meta::is_core_field_ty(db, inner)
+                || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::TypeHead => {
+            inner.is_type_val(db).is_some() || crate::core::meta::is_core_ident_ty(db, inner)
+        }
+        QuoteHoleExpect::Ident => crate::core::meta::is_core_ident_ty(db, inner),
+        QuoteHoleExpect::Item => code_kind_from_ty(db, inner) == Some(CodeKind::Item),
+        QuoteHoleExpect::Arm => code_kind_from_ty(db, inner) == Some(CodeKind::Arm),
+        QuoteHoleExpect::Spread(kind) => code_kind_from_ty(db, inner) == Some(kind),
     }
 }

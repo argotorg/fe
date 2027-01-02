@@ -277,3 +277,63 @@ contract C {
         "{body:#?}"
     );
 }
+
+#[test]
+fn evm_try_alloc_bytes_and_try_resize_omit_null_checks() {
+    let mut db = DriverDataBase::default();
+    let url = Url::parse("file:///evm_try_alloc.fe").unwrap();
+    db.workspace().touch(
+        &mut db,
+        url.clone(),
+        Some(
+            r#"
+use core::{MemBuffer, Option}
+use core::ptr
+
+fn try_alloc_and_resize(_ n: usize) -> usize {
+    let Option::Some(p) = ptr::try_alloc_bytes(n) else {
+        return 0
+    }
+    var buf = MemBuffer::empty()
+    if !buf.try_resize(n) {
+        return 1
+    }
+    unsafe { ptr::dealloc(p) }
+    buf.len()
+}
+
+msg Msg {
+    #[selector = 0]
+    Run { n: usize } -> usize,
+}
+
+contract C {
+    recv Msg {
+        Run { n } -> usize {
+            try_alloc_and_resize(n)
+        }
+    }
+}
+"#
+            .to_string(),
+        ),
+    );
+    let file = db.workspace().get(&db, &url).unwrap();
+    let top_mod = db.top_mod(file);
+    let ir =
+        fe_codegen::emit_module_sonatina_ir_optimized(&db, top_mod, fe_codegen::OptLevel::O2, None)
+            .expect("optimized EVM Sonatina IR should emit");
+
+    assert!(
+        !ir.contains("is_null"),
+        "EVM try_alloc_bytes / try_resize must not call is_null:\n{ir}"
+    );
+    assert!(
+        !ir.contains("try_alloc_raw"),
+        "EVM try_alloc_bytes must use alloc_raw rather than try_alloc_raw:\n{ir}"
+    );
+    assert!(
+        !ir.contains("try_realloc_raw"),
+        "EVM try_realloc_bytes must use realloc_raw rather than try_realloc_raw:\n{ir}"
+    );
+}

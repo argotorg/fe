@@ -33,14 +33,16 @@ pub fn resolve_core_trait<'db>(
     segments: &[&str],
 ) -> Option<Trait<'db>> {
     let (module_segments, [trait_name]) = segments.split_last_chunk::<1>()?;
-    let mut module_path = lib_root_path(db, scope, "core");
+    let root_scope = lib_root_scope(db, scope, "core")?;
+    let mut module_path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in module_segments {
         module_path = module_path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    let Ok(PathRes::Mod(module_scope)) = resolve_path(db, module_path, scope, assumptions, false)
+    let Ok(PathRes::Mod(module_scope)) =
+        resolve_path(db, module_path, root_scope, assumptions, false)
     else {
         return None;
     };
@@ -103,12 +105,28 @@ pub fn resolve_lib_trait_path<'db>(
 /// Returns `true` if `func` is the library function at the fully-qualified
 /// `core::...` or `std::...` path.
 ///
-/// This resolves from the owning ingot root instead of an arbitrary caller or
-/// nested module scope, so backend consumers can classify already-resolved
-/// library callees without reintroducing lookup drift.
+/// Check the defining ingot before resolving the path. A local module named
+/// `core` can otherwise make an ordinary extern resolve to itself.
 pub fn lib_func_matches<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, path: &str) -> bool {
     let func = func.trait_method_def(db).unwrap_or(func);
-    resolve_lib_func_path(db, func.scope(), path) == Some(func)
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    is_lib_root(func.top_mod(db).ingot(db).kind(db), root)
+        && resolve_lib_func_path(db, func.scope(), path) == Some(func)
+}
+
+/// Returns `true` if `trait_` is the library trait at the fully-qualified
+/// `core::...` or `std::...` path.
+///
+/// Check the defining ingot before resolving the path. A local module named
+/// `core` or `std` can otherwise make an ordinary trait resolve to itself.
+pub fn lib_trait_matches<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>, path: &str) -> bool {
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    is_lib_root(trait_.top_mod(db).ingot(db).kind(db), root)
+        && resolve_lib_trait_path(db, trait_.scope(), path) == Some(trait_)
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +142,7 @@ pub fn contract_metadata_kind<'db>(
     func: Func<'db>,
 ) -> Option<ContractMetadataKind> {
     let trait_ = func.containing_trait(db)?;
-    if resolve_lib_trait_path(db, func.scope(), "std::evm::Contract") != Some(trait_) {
+    if !lib_trait_matches(db, trait_, "std::evm::Contract") {
         return None;
     }
     match func.name(db).to_opt()?.data(db).as_str() {
@@ -196,6 +214,8 @@ define_runtime_intrinsics! {
     NeedsDrop => (Core, ["mem", "needs_drop"]),
     PtrOffsetBytes => (Core, ["ptr", "offset_bytes"]),
     PtrEq => (Core, ["ptr", "addr_eq"]),
+    BytesPtr => (Core, ["ptr", "bytes_ptr"]),
+    BytesMutPtr => (Core, ["ptr", "bytes_mut_ptr"]),
     Mload => (Std, ["evm", "ops", "mload"]),
     Mstore => (Std, ["evm", "ops", "mstore"]),
     Mstore8 => (Std, ["evm", "ops", "mstore8"]),
@@ -228,7 +248,7 @@ define_runtime_intrinsics! {
     FromLittleEndian => (Core, ["num", "from_le"]),
     SwapBytes => (Core, ["num", "swap_bytes"]),
     BlackBox => (Core, ["hint", "black_box"]),
-    Sha256Compress => (Std, ["native", "sha256_compress"]),
+    Sha256Compress => (Core, ["hash", "sha256_compress"]),
     Byte => (Std, ["evm", "ops", "byte"]),
     SignExtend => (Std, ["evm", "ops", "signextend"]),
     Address => (Std, ["evm", "ops", "address"]),
@@ -267,6 +287,7 @@ define_runtime_intrinsics! {
     Stop => (Std, ["evm", "ops", "stop"]),
     Panic => (Core, ["panic"]),
     PanicWithValue => (Core, ["panic_with_value"]),
+    PanicUnwrapErr => (Core, ["panic_unwrap_err"]),
     PanicCode => (Core, ["panic_code"]),
     Todo => (Core, ["todo"]),
     IntrinsicKeccak256 => (Core, ["intrinsic", "__keccak256"]),
@@ -274,16 +295,117 @@ define_runtime_intrinsics! {
     Clear => (Core, ["intrinsic", "clear"]),
 }
 
+impl RuntimeBuiltinFuncKind {
+    /// The Fe routine substituted for this builtin during runtime lowering.
+    pub fn hash_routine_path(self, evm: bool) -> Option<&'static str> {
+        match (self, evm) {
+            (Self::Keccak256, false) => Some("core::hash::keccak_raw"),
+            (Self::IntrinsicKeccak256, false) => Some("core::hash::keccak_packed"),
+            (Self::IntrinsicKeccakWords, false) => Some("core::hash::keccak_words"),
+            (Self::Sha256Compress, true) => Some("core::hash::sha256_compress_routine"),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a panic with a payload value: `panic_with_value`, or
+    /// `panic_unwrap_err`, which `Result::unwrap` panics with. Both revert
+    /// with the payload's encoding and behave alike everywhere, except for
+    /// the trap a native target reports for a payload without an encoding.
+    pub fn is_panic_with_value(self) -> bool {
+        matches!(self, Self::PanicWithValue | Self::PanicUnwrapErr)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum NumericExternIntrinsic {
     CheckedBinary(ArithBinOp),
     WrappingBinary(ArithBinOp),
-    SaturatingBinary(SaturatingArithmetic),
+    SaturatingBinary(OverflowArithmetic),
+    OverflowingBinary(OverflowArithmetic),
     Comparison(CompBinOp),
     BoolBinary(ArithBinOp),
     CheckedNeg,
     BitNot,
     BoolNot,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AttrTarget {
+    Type,
+    Field,
+    Variant,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReflectIntrinsic {
+    TypeEq,
+    SizeOf,
+    KindOf,
+    Describe,
+    FieldType,
+    FieldCount,
+    Field,
+    FieldIndex,
+    FieldName,
+    FieldTy,
+    VariantCount,
+    Variant,
+    VariantIndex,
+    VariantName,
+    IsUnitVariant,
+    IsTupleVariant,
+    IsRecordVariant,
+    VariantFieldCount,
+    VariantField,
+    AttrCount(AttrTarget),
+    Attr(AttrTarget),
+    AttrName,
+    AttrValueKind,
+    AttrArgCount,
+    Arity,
+    Parameter,
+    AppHead,
+    AppArgCount,
+    AppArg,
+    AllFieldsVisible,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetaExternIntrinsic {
+    Ident,
+    IdentOf,
+    IdentEq,
+    Fail,
+    StringLiteral,
+    Empty,
+    Append,
+    Init,
+    Construct,
+    ConstructApplied,
+    ConstructVariant,
+    OpenRecvBinding,
+    OpenLocalBinding,
+    ScopedBindingExpr,
+    CloseScopedBinding,
+    OpenTypePat,
+    OpenAppliedTypePat,
+    OpenVariantPat,
+    PatScopeField,
+    ClosePatScope,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AssetIntrinsic {
+    Open,
+    Len,
+    ByteAt,
+    EqBytes,
+    EqRange,
+    CmpRange,
+    FindByte,
+    SkipAsciiWs,
+    IdentFrom,
+    StringLitFrom,
 }
 
 #[derive(Clone, Copy)]
@@ -298,7 +420,20 @@ pub(crate) enum CtfeExternIntrinsic {
     MulMod,
     LeadingZeros,
     TrailingZeros,
+    Abort(AbortIntrinsic),
+    Reflect(ReflectIntrinsic),
+    Asset(AssetIntrinsic),
+    Meta(MetaExternIntrinsic),
+}
+
+/// An aborting function: constant evaluation stops with an error at a call.
+#[derive(Clone, Copy)]
+pub(crate) enum AbortIntrinsic {
+    Panic,
     PanicCode,
+    PanicWithValue,
+    Todo,
+    RevertEmpty,
 }
 
 pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
@@ -317,7 +452,21 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(RuntimeBuiltinFuncKind::TrailingZeros) => {
             return Some(CtfeExternIntrinsic::TrailingZeros);
         }
-        Some(RuntimeBuiltinFuncKind::PanicCode) => return Some(CtfeExternIntrinsic::PanicCode),
+        Some(RuntimeBuiltinFuncKind::Panic) => {
+            return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::Panic));
+        }
+        Some(RuntimeBuiltinFuncKind::PanicCode) => {
+            return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::PanicCode));
+        }
+        Some(kind) if kind.is_panic_with_value() => {
+            return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::PanicWithValue));
+        }
+        Some(RuntimeBuiltinFuncKind::Todo) => {
+            return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::Todo));
+        }
+        Some(RuntimeBuiltinFuncKind::RevertEmpty) => {
+            return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::RevertEmpty));
+        }
         _ => {}
     }
     if lib_func_matches(db, func, "core::intrinsic::size_of") {
@@ -330,13 +479,189 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::KeccakWords)
     } else if lib_func_matches(db, func, "core::num::__bitcast") {
         Some(CtfeExternIntrinsic::Bitcast)
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeEq))
+    } else if lib_func_matches(db, func, "core::asset::__asset_open") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::Open))
+    } else if lib_func_matches(db, func, "core::asset::__asset_len") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::Len))
+    } else if lib_func_matches(db, func, "core::asset::__asset_byte_at") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::ByteAt))
+    } else if lib_func_matches(db, func, "core::asset::__asset_eq_bytes") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::EqBytes))
+    } else if lib_func_matches(db, func, "core::asset::__asset_eq_range") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::EqRange))
+    } else if lib_func_matches(db, func, "core::asset::__asset_cmp_range") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::CmpRange))
+    } else if lib_func_matches(db, func, "core::asset::__asset_find_byte") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::FindByte))
+    } else if lib_func_matches(db, func, "core::asset::__asset_skip_ascii_ws") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::SkipAsciiWs))
+    } else if lib_func_matches(db, func, "core::asset::__asset_ident_from") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::IdentFrom))
+    } else if lib_func_matches(db, func, "core::asset::__asset_string_lit_from") {
+        Some(CtfeExternIntrinsic::Asset(AssetIntrinsic::StringLitFrom))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_size_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_describe") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Describe))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_type") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldType))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Field))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_index") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldIndex))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Variant))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_index") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantIndex))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_unit_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsUnitVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_tuple_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsTupleVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_record_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsRecordVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::VariantFieldCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantField))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Type,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Type,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Field,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Field,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrCount(
+            AttrTarget::Variant,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_attr") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Attr(
+            AttrTarget::Variant,
+        )))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_value_kind") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AttrValueKind,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_attr_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AttrArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_arity") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Arity))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_parameter") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Parameter))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_head") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppHead))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArgCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_app_arg") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::AppArg))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_all_fields_visible") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::AllFieldsVisible,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_eq") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentEq))
+    } else if lib_func_matches(db, func, "core::meta::__meta_fail") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Fail))
+    } else if lib_func_matches(db, func, "core::meta::__meta_string_literal") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::StringLiteral,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_empty") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
+    } else if lib_func_matches(db, func, "core::meta::__meta_append") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Append))
+    } else if lib_func_matches(db, func, "core::meta::__meta_init") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Init))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Construct))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct_applied") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ConstructApplied,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ConstructVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_recv_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenRecvBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_local_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenLocalBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_scoped_binding_expr") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ScopedBindingExpr,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_close_scoped_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::CloseScopedBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::OpenTypePat))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_applied_type_pat") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenAppliedTypePat,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenVariantPat,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_pat_scope_field") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::PatScopeField,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_close_pat_scope") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ClosePatScope,
+        ))
     } else {
         core_numeric_const_intrinsic(db, func).map(CtfeExternIntrinsic::Numeric)
     }
 }
 
+/// An operation whose exact result can leave its type's range, which the
+/// saturating intrinsics clamp and the overflowing ones wrap and report.
 #[derive(Clone, Copy)]
-pub(crate) enum SaturatingArithmetic {
+pub(crate) enum OverflowArithmetic {
     Add,
     Sub,
     Mul,
@@ -351,9 +676,12 @@ pub(crate) fn numeric_extern_intrinsic(name: &str) -> Option<NumericExternIntrin
         "__checked_rem" => NumericExternIntrinsic::CheckedBinary(ArithBinOp::Rem),
         "__checked_pow" => NumericExternIntrinsic::CheckedBinary(ArithBinOp::Pow),
         "__checked_neg" => NumericExternIntrinsic::CheckedNeg,
-        "__saturating_add" => NumericExternIntrinsic::SaturatingBinary(SaturatingArithmetic::Add),
-        "__saturating_sub" => NumericExternIntrinsic::SaturatingBinary(SaturatingArithmetic::Sub),
-        "__saturating_mul" => NumericExternIntrinsic::SaturatingBinary(SaturatingArithmetic::Mul),
+        "__saturating_add" => NumericExternIntrinsic::SaturatingBinary(OverflowArithmetic::Add),
+        "__saturating_sub" => NumericExternIntrinsic::SaturatingBinary(OverflowArithmetic::Sub),
+        "__saturating_mul" => NumericExternIntrinsic::SaturatingBinary(OverflowArithmetic::Mul),
+        "__overflowing_add" => NumericExternIntrinsic::OverflowingBinary(OverflowArithmetic::Add),
+        "__overflowing_sub" => NumericExternIntrinsic::OverflowingBinary(OverflowArithmetic::Sub),
+        "__overflowing_mul" => NumericExternIntrinsic::OverflowingBinary(OverflowArithmetic::Mul),
         "__not_bool" => NumericExternIntrinsic::BoolNot,
         "__bitand_bool" => NumericExternIntrinsic::BoolBinary(ArithBinOp::BitAnd),
         "__bitor_bool" => NumericExternIntrinsic::BoolBinary(ArithBinOp::BitOr),
@@ -654,15 +982,16 @@ fn resolve_lib_path<'db>(
     path: LibPath<'db>,
 ) -> Option<TyId<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => Some(ty),
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
         _ => None,
     }
 }
@@ -674,14 +1003,15 @@ fn resolve_lib_func<'db>(
     path: LibPath<'db>,
 ) -> Option<Func<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
         PathRes::Func(ty) => {
             let TyData::TyBase(TyBase::Func(CallableDef::Func(func))) = ty.data(db) else {
                 return None;
@@ -704,30 +1034,119 @@ fn resolve_lib_trait<'db>(
     path: LibPath<'db>,
 ) -> Option<Trait<'db>> {
     let mut segments = path.string(db).split("::");
-    let mut path = lib_root_path(db, scope, segments.next()?);
+    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
+    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in segments {
         path = path.push_str(db, segment);
     }
 
     let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
+    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
         PathRes::Trait(trait_) => Some(trait_.def(db)),
         _ => None,
     }
 }
 
-pub(crate) fn lib_root_path<'db>(
+fn is_lib_root(kind: IngotKind, root: &str) -> bool {
+    matches!(
+        (kind, root),
+        (IngotKind::Core, "core") | (IngotKind::Std, "std")
+    )
+}
+
+/// Resolves the canonical root module scope for built-in library `root`
+/// (`"core"` or `"std"`) visible from `current`, immune to local lexical
+/// modules or imports shadowing that name. Preserves the caller's stage
+/// when `current` is inside that library and uses the package's resolved
+/// dependency (including a dependency workspace's selected library)
+/// otherwise.
+pub(crate) fn lib_root_scope_for_view<'db>(
+    db: &'db dyn HirAnalysisDb,
+    current: crate::hir_def::IngotView<'db>,
+    root: &str,
+) -> Option<ScopeId<'db>> {
+    if !matches!(root, "core" | "std") {
+        return None;
+    }
+    let view = if is_lib_root(current.ingot(db).kind(db), root) {
+        current
+    } else {
+        current
+            .resolved_external_ingots_at(db)
+            .iter()
+            .find_map(|(alias, view)| (alias.data(db) == root).then_some(*view))?
+    };
+    Some(view.root_mod_at(db).scope())
+}
+
+/// Resolves the canonical root module scope for built-in library `root`
+/// (`"core"` or `"std"`) visible from `scope`, immune to local lexical
+/// modules or imports shadowing that name.
+pub(crate) fn lib_root_scope<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     root: &str,
-) -> PathId<'db> {
-    let ingot_kind = scope.top_mod(db).ingot(db).kind(db);
-    if (ingot_kind == IngotKind::Core && root == "core")
-        || (ingot_kind == IngotKind::Std && root == "std")
-    {
-        PathId::from_ident(db, IdentId::make_ingot(db))
-    } else {
-        PathId::from_str(db, root)
+) -> Option<ScopeId<'db>> {
+    lib_root_scope_for_view(db, scope.ingot_view(db), root)
+}
+
+/// Resolves `std::abi::Sol` from the package's selected `std` library root
+/// scope, immune to local `mod std` or import shadowing.
+pub fn resolve_sol_abi_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    let std_scope = lib_root_scope(db, scope, "std")?;
+    let sol_path = PathId::from_ident(db, IdentId::make_ingot(db))
+        .push_str(db, "abi")
+        .push_str(db, "Sol");
+    match resolve_path(db, sol_path, std_scope, assumptions, false).ok()? {
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
+        _ => None,
     }
+}
+
+/// A reflected type or an applied owner can accept a constructor as opaque
+/// Type. Keep the constructor itself in the constant payload.
+pub(crate) fn reflected_type_input<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    index: usize,
+) -> bool {
+    if func.scope().ingot(db).kind(db) != common::ingot::IngotKind::Core {
+        return false;
+    }
+    // The free functions and their Reflect methods use the same operand
+    // positions once the method receiver has been removed.
+    let func = func.trait_method_def(db).unwrap_or(func);
+    let owner = func.containing_trait(db);
+    let Some(index) = index.checked_sub(usize::from(owner.is_some())) else {
+        return false;
+    };
+    if index > 1 {
+        return false;
+    }
+    let Some(name) = func.name(db).to_opt() else {
+        return false;
+    };
+    let name = name.data(db).as_str();
+    let module = match name {
+        "type_eq" => "reflect",
+        "kind_of" | "size_of" | "describe" | "field_type" | "field_count" | "field"
+        | "variant_count" | "variant" | "type_attr_count" | "type_attr" | "arity" | "parameter"
+        | "app_head" | "app_arg_count" | "app_arg" | "decompose_app" | "all_fields_visible"
+            if index == 0 =>
+        {
+            "reflect"
+        }
+        "construct_applied" | "with_applied_type_pat" if index == 0 => "meta",
+        _ => return false,
+    };
+    if let Some(owner) = owner {
+        return module == "reflect"
+            && resolve_lib_trait_path(db, func.scope(), "core::reflect::Reflect") == Some(owner);
+    }
+    lib_func_matches(db, func, &format!("core::{module}::{name}"))
 }

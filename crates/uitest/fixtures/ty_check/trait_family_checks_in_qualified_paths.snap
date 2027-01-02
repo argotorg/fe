@@ -1,0 +1,68 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_checks_in_qualified_paths.fe
+---
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_qualified_paths.fe:20:40
+   │
+ 2 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+20 │ fn q_param(_ x: <S as D2<trait hidden::Secret>>::Out) {}
+   │                                        ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_qualified_paths.fe:21:38
+   │
+ 2 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+21 │ type QAlias = <S as D2<trait hidden::Secret>>::Out
+   │                                      ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_qualified_paths.fe:24:43
+   │
+ 2 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+24 │ fn q_where() where <S as D2<trait hidden::Secret>>::Out: Marker {}
+   │                                           ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_qualified_paths.fe:26:35
+   │
+ 2 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+26 │     let _: <S as D2<trait hidden::Secret>>::Out = panic_val()
+   │                                   ^^^^^^ `Secret` is not visible
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_qualified_paths.fe:23:52
+   │
+23 │ type QAliasDup = <S as D2<trait HasItem<Item = u8, Item = u16>>>::Out
+   │                                         ----       ^^^^ `Item` is bound again here
+   │                                         │
+   │                                         `Item` is first bound here
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_qualified_paths.fe:28:46
+   │
+28 │     let _: <S as D2<trait HasItem<Item = u8, Item = u16>>>::Out = panic_val()
+   │                                   ----       ^^^^ `Item` is bound again here
+   │                                   │
+   │                                   `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_qualified_paths.fe:22:45
+   │
+22 │ type QAliasUnknown = <S as D2<trait HasItem<NoSuch = u8>>>::Out
+   │                                             ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_qualified_paths.fe:27:35
+   │
+27 │     let _: <S as D2<trait HasItem<NoSuch = u8>>>::Out = panic_val()
+   │                                   ^^^^^^ `NoSuch` is not declared by `HasItem`

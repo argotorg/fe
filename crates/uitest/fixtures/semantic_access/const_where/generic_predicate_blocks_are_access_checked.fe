@@ -1,0 +1,10 @@
+// A predicate block is borrow checked like any const body. A generic
+// predicate is not evaluated where it is declared, and its block's conflict is
+// reported by the analysis.
+fn generic<const N: usize>() where {
+    var x: usize = N
+    let a = mut x
+    let b = ref x
+    a = 1
+    b == 1
+} {}

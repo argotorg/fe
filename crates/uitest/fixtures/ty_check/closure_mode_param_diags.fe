@@ -1,0 +1,16 @@
+struct Box<T> {}
+struct FixedN<const N: usize> {}
+
+fn own_param_with_invalid_const_arg() {
+    let _c = |_x: own Box<FixedN<u8>>| -> Box<FixedN<u8>> { Box {} }
+}
+
+fn ref_and_mut_params_with_invalid_types() {
+    let _r = |_x: ref Box<FixedN<u8>>| -> Box<FixedN<u8>> { Box {} }
+    let _m = |_x: mut [u8; u8]| -> Box<FixedN<u8>> { Box {} }
+    let _u = |_x: own MissingType| -> MissingType { _x }
+}
+
+fn maybe_mut_param_with_invalid_type() {
+    let _c = |_x: mut? Box<FixedN<u8>>| -> Box<FixedN<u8>> { Box {} }
+}

@@ -1,0 +1,7 @@
+struct Box<T> {}
+struct Def<T = Box<String<u8>>> {}
+struct Valid<T = u8> { value: T }
+
+fn omitted(_: Def) {}
+fn overridden(_: Def<u8>) {}
+fn get(value: Valid) -> u8 { value.value }

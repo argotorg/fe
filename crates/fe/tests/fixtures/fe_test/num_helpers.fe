@@ -1,0 +1,95 @@
+use core::hint::black_box
+use core::num::{div_ceil, max, min, next_multiple_of, splat}
+
+const C_MIN_U: usize = min(7, 3)
+const C_MAX_U: usize = max(7, 3)
+const C_MIN_I: i32 = min(-9 as i32, -2)
+const C_MAX_I: i32 = max(-9 as i32, -2)
+const C_DIV_CEIL: usize = div_ceil(33, 32)
+const C_NEXT_MULT: usize = next_multiple_of(33, 32)
+const C_SPLAT_8: u256 = splat(0x55 as u8)
+const C_SPLAT_16: u256 = splat(0x00ff as u16)
+
+#[test]
+fn const_eval_helpers() {
+    assert!(C_MIN_U == 3)
+    assert!(C_MAX_U == 7)
+    assert!(C_MIN_I == -9)
+    assert!(C_MAX_I == -2)
+    assert!(C_DIV_CEIL == 2)
+    assert!(C_NEXT_MULT == 64)
+    assert!(C_SPLAT_8 == 0x5555555555555555555555555555555555555555555555555555555555555555)
+    assert!(C_SPLAT_16 == 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)
+}
+
+#[test]
+fn min_max_unsigned_and_signed() {
+    assert!(min(black_box(0 as u8), black_box(255)) == 0)
+    assert!(max(black_box(0 as u8), black_box(255)) == 255)
+    assert!(min(black_box(u256::max()), black_box(0)) == 0)
+    assert!(max(black_box(u256::max()), black_box(0)) == u256::max())
+
+    assert!(min(black_box(-9 as i32), black_box(-2)) == -9)
+    assert!(max(black_box(-9 as i32), black_box(-2)) == -2)
+    assert!(min(black_box(i8::min()), black_box(i8::max())) == i8::min())
+    assert!(max(black_box(i8::min()), black_box(i8::max())) == i8::max())
+    assert!(min(black_box(i256::min()), black_box(i256::max())) == i256::min())
+    assert!(max(black_box(i256::min()), black_box(i256::max())) == i256::max())
+    assert!(min(black_box(-1 as i256), black_box(0)) == -1)
+    assert!(max(black_box(-1 as i256), black_box(0)) == 0)
+}
+
+#[test]
+fn div_ceil_edges() {
+    assert!(div_ceil(black_box(0 as u32), black_box(32)) == 0)
+    assert!(div_ceil(black_box(1 as u32), black_box(32)) == 1)
+    assert!(div_ceil(black_box(32 as u32), black_box(32)) == 1)
+    assert!(div_ceil(black_box(33 as u32), black_box(32)) == 2)
+    assert!(div_ceil(black_box(u8::max()), black_box(1)) == u8::max())
+    assert!(div_ceil(black_box(u8::max()), black_box(2)) == 128)
+    assert!(div_ceil(black_box(u256::max()), black_box(1)) == u256::max())
+    assert!(div_ceil(black_box(u256::max()), black_box(32)) == (1 << 251))
+    assert!(div_ceil(black_box(u256::max()), black_box(u256::max())) == 1)
+}
+
+#[test(should_revert, panic = 0x12)]
+fn div_ceil_zero_reverts() {
+    let _ = div_ceil(black_box(1 as u32), black_box(0))
+}
+
+#[test]
+fn next_multiple_of_edges() {
+    assert!(next_multiple_of(black_box(0 as u32), black_box(32)) == 0)
+    assert!(next_multiple_of(black_box(1 as u32), black_box(32)) == 32)
+    assert!(next_multiple_of(black_box(32 as u32), black_box(32)) == 32)
+    assert!(next_multiple_of(black_box(33 as u32), black_box(32)) == 64)
+    assert!(next_multiple_of(black_box(u256::max()), black_box(1)) == u256::max())
+    assert!(next_multiple_of(black_box(1 as u8), black_box(255)) == 255)
+    assert!(next_multiple_of(black_box(1 as u256), black_box(u256::max())) == u256::max())
+    assert!(next_multiple_of(black_box(2 as u256), black_box(u256::max())) == u256::max())
+}
+
+#[test(should_revert, panic = 0x12)]
+fn next_multiple_of_zero_reverts() {
+    let _ = next_multiple_of(black_box(1 as u32), black_box(0))
+}
+
+#[test(should_revert, panic = 0x11)]
+fn next_multiple_of_overflow_u8_reverts() {
+    let _ = next_multiple_of(black_box(255 as u8), black_box(32))
+}
+
+#[test(should_revert, panic = 0x11)]
+fn next_multiple_of_overflow_u256_reverts() {
+    let _ = next_multiple_of(black_box(u256::max()), black_box(32))
+}
+
+#[test]
+fn splat_widths() {
+    assert!(splat(black_box(0x33 as u8)) == 0x3333333333333333333333333333333333333333333333333333333333333333)
+    assert!(splat(black_box(0x1234 as u16)) == 0x1234123412341234123412341234123412341234123412341234123412341234)
+    assert!(splat(black_box(0xdeadbeef as u32)) == 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+    assert!(splat(black_box(0x0123456789abcdef as u64)) == 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)
+    assert!(splat(black_box(0x0123456789abcdef0123456789abcdef as u128)) == 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)
+    assert!(splat(black_box(42 as u256)) == 42)
+}

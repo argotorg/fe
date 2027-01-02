@@ -1,0 +1,41 @@
+// The body of a default may write the family of its own trait, at a type that
+// the body's check looks at, or call a function whose signature does. The
+// value of the default is 1 whatever the check finds, so the goal of the
+// family is formed and the program is accepted, as the ordinary form with a
+// bound is on master (the last lines). A family that needs the value of the
+// default to be checked before the value exists is the next file.
+struct Wrap<T> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+const fn count(_ x: Wrap<App<trait SelfLoop, u8>>) -> usize { 1 }
+trait SelfLoop<const N: usize = { count(Wrap {}) }> {}
+impl SelfLoop<1> for u8 {}
+type Boom = App<trait SelfLoop, u8>
+fn use_it(_ x: App<trait SelfLoop, u8>) {}
+
+trait Local<const N: usize = {
+    let _x: Wrap<App<trait Local, u8>> = Wrap {}
+    1
+}> {}
+impl Local<1> for u8 {}
+type BoomLocal = App<trait Local, u8>
+
+trait TA<const N: usize = {
+    let _x: App<trait TB, u8> = Req {}
+    1
+}> {}
+trait TB<const M: usize = {
+    let _x: App<trait TA, u8> = Req {}
+    1
+}> {}
+type BoomA = App<trait TA, u8>
+fn use_b(_ x: App<trait TB, u8>) {}
+
+struct WrapOrdinary<T: SelfLoopOrdinary> {}
+trait SelfLoopOrdinary<const N: usize = {
+    let _x: WrapOrdinary<u8> = WrapOrdinary {}
+    1
+}> {}
+impl SelfLoopOrdinary<1> for u8 {}
+type BoomOrdinary = WrapOrdinary<u8>

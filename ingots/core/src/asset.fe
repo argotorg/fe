@@ -1,0 +1,135 @@
+//! Capability-gated compile-time manifest assets.
+//!
+//! Opening an asset requires `uses (Assets)` and resolves the path strictly
+//! against the calling ingot's `fe.toml` `assets` allowlist. Once opened, the
+//! returned [`Asset`] handle is an immutable compile-time value that can be
+//! passed into pure parsers without granting them `Assets` authority.
+
+use super::marker::Copy
+use super::meta::{Code, Expr, Ident}
+use super::reflect::{CompileTime, CtfeCapabilitySeal}
+
+struct Private {}
+impl Copy for Private {}
+
+/// Compile-time-only handle to an immutable manifest-declared byte asset.
+/// Rejected in runtime types, `const` return types, ABI, and quoted splices.
+pub struct Asset {
+    unsafe seal: Private,
+}
+
+impl Copy for Asset {}
+
+/// Sealed compile-time asset-opening capability trait.
+pub trait Assets: CtfeCapabilitySeal {
+    fn open<const N: usize>(self, _ path: [u8; N]) -> Asset
+}
+
+extern {
+    const fn __asset_open<const N: usize>(_ path: [u8; N]) -> Asset
+    const fn __asset_len(_ asset: Asset) -> usize
+    const fn __asset_byte_at(_ asset: Asset, _ index: usize) -> u8
+    const fn __asset_eq_bytes<const N: usize>(
+        _ asset: Asset,
+        _ start: usize,
+        _ end: usize,
+        _ bytes: [u8; N],
+    ) -> bool
+    const fn __asset_eq_range(
+        _ a: Asset,
+        _ a_start: usize,
+        _ a_end: usize,
+        _ b: Asset,
+        _ b_start: usize,
+        _ b_end: usize,
+    ) -> bool
+    const fn __asset_cmp_range(
+        _ a: Asset,
+        _ a_start: usize,
+        _ a_end: usize,
+        _ b: Asset,
+        _ b_start: usize,
+        _ b_end: usize,
+    ) -> i8
+    const fn __asset_find_byte(_ asset: Asset, _ start: usize, _ end: usize, _ needle: u8) -> usize
+    const fn __asset_skip_ascii_ws(_ asset: Asset, _ start: usize, _ end: usize) -> usize
+    const fn __asset_ident_from(_ asset: Asset, _ start: usize, _ end: usize) -> Ident
+    const fn __asset_string_lit_from(_ asset: Asset, _ start: usize, _ end: usize) -> Code<Expr>
+}
+
+impl Assets for CompileTime {
+    fn open<const N: usize>(self, _ path: [u8; N]) -> Asset {
+        __asset_open(path)
+    }
+}
+
+/// Opens a manifest-declared asset belonging to the calling ingot.
+pub fn open<const N: usize>(_ path: [u8; N]) -> Asset uses (a: Assets) {
+    a.open(path)
+}
+
+/// Returns the byte length of `asset`.
+pub fn len(_ asset: Asset) -> usize {
+    __asset_len(asset)
+}
+
+/// Returns the byte at `index` in `asset`. Fails at compile time if out of bounds.
+pub fn byte_at(_ asset: Asset, _ index: usize) -> u8 {
+    __asset_byte_at(asset, index)
+}
+
+/// Returns `true` iff `asset[start..end]` equals `bytes`.
+pub fn eq_bytes<const N: usize>(
+    _ asset: Asset,
+    _ start: usize,
+    _ end: usize,
+    _ bytes: [u8; N],
+) -> bool {
+    __asset_eq_bytes(asset, start, end, bytes)
+}
+
+/// Returns `true` iff `a[a_start..a_end]` equals `b[b_start..b_end]`.
+pub fn eq_range(
+    _ a: Asset,
+    _ a_start: usize,
+    _ a_end: usize,
+    _ b: Asset,
+    _ b_start: usize,
+    _ b_end: usize,
+) -> bool {
+    __asset_eq_range(a, a_start, a_end, b, b_start, b_end)
+}
+
+/// Lexicographically compares `a[a_start..a_end]` against `b[b_start..b_end]`,
+/// returning `-1` (less), `0` (equal), or `1` (greater).
+pub fn cmp_range(
+    _ a: Asset,
+    _ a_start: usize,
+    _ a_end: usize,
+    _ b: Asset,
+    _ b_start: usize,
+    _ b_end: usize,
+) -> i8 {
+    __asset_cmp_range(a, a_start, a_end, b, b_start, b_end)
+}
+
+/// Returns the first index in `[start, end)` equal to `needle`, or `end` if absent.
+pub fn find_byte(_ asset: Asset, _ start: usize, _ end: usize, _ needle: u8) -> usize {
+    __asset_find_byte(asset, start, end, needle)
+}
+
+/// Returns the first index in `[start, end)` that is not ASCII whitespace
+/// (`' '`, `'\t'`, `'\n'`, `'\r'`), or `end`.
+pub fn skip_ascii_ws(_ asset: Asset, _ start: usize, _ end: usize) -> usize {
+    __asset_skip_ascii_ws(asset, start, end)
+}
+
+/// Constructs a checked Fe [`Ident`] from the slice `asset[start..end]`.
+pub fn ident_from(_ asset: Asset, _ start: usize, _ end: usize) -> Ident {
+    __asset_ident_from(asset, start, end)
+}
+
+/// Constructs a frozen string-literal `Code<Expr>` from UTF-8 slice `asset[start..end]`.
+pub fn string_lit_from(_ asset: Asset, _ start: usize, _ end: usize) -> Code<Expr> {
+    __asset_string_lit_from(asset, start, end)
+}

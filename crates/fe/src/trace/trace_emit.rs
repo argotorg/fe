@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::{
     DevTraceEmitArgs, DevTraceInputArgs, TraceReportFormat,
-    dependency_diagnostics::DependencyIssues,
+    dependency_diagnostics::{DependencyIssues, emit_lowering_error},
 };
 
 pub(super) fn run_trace_emit(args: &DevTraceEmitArgs) -> Result<String, String> {
@@ -95,10 +95,30 @@ fn ensure_target_compiles(
     if !mir_diagnostics.is_empty() {
         db.emit_complete_diagnostics(&mir_diagnostics);
     }
-    Err(format!(
+    Err(does_not_compile(label))
+}
+
+fn does_not_compile(label: &str) -> String {
+    format!(
         "cannot trace {label}: it does not compile (diagnostics above); \
          trace bundles claim compiler-emitted provenance, so the target must build first"
-    ))
+    )
+}
+
+/// The error of emitting the trace facts of `root`'s code. A body that
+/// lowering refused because it fails its analysis does not compile: its
+/// errors are written as `ensure_target_compiles` writes them.
+fn trace_facts_error(
+    db: &DriverDataBase,
+    root: hir::Ingot<'_>,
+    label: &str,
+    err: &codegen::LowerError,
+) -> String {
+    if err.diagnostic().is_none() {
+        return format!("failed to emit observable trace facts: {err}");
+    }
+    emit_lowering_error(db, root, "failed to emit observable trace facts", err);
+    does_not_compile(label)
 }
 
 fn ensure_dependencies_compile(
@@ -156,7 +176,7 @@ fn emit_standalone_trace_bundle(
             contract: None,
         },
     )
-    .map_err(|err| format!("failed to emit observable trace facts: {err}"))?;
+    .map_err(|err| trace_facts_error(&db, top_mod.ingot(&db), input_path.as_str(), &err))?;
 
     let metadata = trace_facts::TraceMetadata::compiler_emitted(
         super::compiler_commit(),
@@ -216,7 +236,7 @@ fn emit_ingot_trace_bundle(
     )?;
     ensure_dependencies_compile(&db, &ingot_url, canonical.as_str())?;
     let facts = codegen::trace::emit_observable_ingot_trace_facts(&db, ingot, opt_level)
-        .map_err(|err| format!("failed to emit observable trace facts: {err}"))?;
+        .map_err(|err| trace_facts_error(&db, ingot, canonical.as_str(), &err))?;
     let metadata = trace_facts::TraceMetadata::compiler_emitted(
         super::compiler_commit(),
         "evm/sonatina",
@@ -854,14 +874,31 @@ mod tests {
             )),
             "overflow payload must be straight-line code"
         );
-        for immediate in ["0x4e487b71", "0x11"] {
-            assert!(
-                payload.iter().any(|instruction| opcodes
-                    .get(&instruction.key)
-                    .is_some_and(|opcode| opcode.immediate.as_deref() == Some(immediate))),
-                "shared payload must encode Panic(0x11), missing {immediate}"
-            );
-        }
+        // The high four bytes of the first word hold the Panic selector.
+        // Sonatina can push the entire word or shift the selector left by 224.
+        let ops: Vec<_> = payload
+            .iter()
+            .map(|instruction| {
+                let op = opcodes[&instruction.key];
+                (op.opcode.as_str(), op.immediate.as_deref())
+            })
+            .collect();
+        let selector_word = format!("0x4e487b71{}", "00".repeat(28));
+        assert!(
+            ops.contains(&("PUSH32", Some(selector_word.as_str())))
+                || ops.windows(3).any(|seq| {
+                    seq == [
+                        ("PUSH4", Some("0x4e487b71")),
+                        ("PUSH1", Some("0xe0")),
+                        ("SHL", None),
+                    ]
+                }),
+            "shared payload must encode the Panic selector: {ops:?}"
+        );
+        assert!(
+            ops.contains(&("PUSH1", Some("0x11"))),
+            "shared payload must encode arithmetic overflow: {ops:?}"
+        );
         let revert = tail[revert_index];
         assert!(
             revert.classification != debug_export::InstructionClassification::SourceMapped

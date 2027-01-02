@@ -1,6 +1,6 @@
 use core::abi::DynString
 use core::ptr::{MemBuffer, MemSpan}
-use core::text::Text
+use core::text::{Pattern, Text}
 use core::hint::black_box
 fn check(_ needle: MemBuffer, _ span: MemSpan, _ offset: usize, _ expected: bool) {
     let offset = black_box(offset)
@@ -62,4 +62,49 @@ fn searches_and_prefix_suffix() {
 fn empty_pattern_preserves_matches_at_arbitrary_offsets() {
     let empty = MemBuffer::new(0)
     check(empty, empty.span(), usize::max(), true)
+}
+
+#[test]
+fn text_search_from_near_usize_max() {
+    var pattern = MemBuffer::new(2)
+    pattern[0] = b'x'
+    pattern[1] = b'y'
+    let span = pattern.span()
+    let literal: String<2> = "xy"
+    for from in [usize::max() - 1, usize::max()] {
+        let from = black_box(from)
+        assert!(literal.pattern_find(span, from).is_none())
+        assert!(pattern.pattern_find(span, from).is_none())
+    }
+    assert!(literal.pattern_find(span, from: 0) == Some(0))
+    assert!(pattern.pattern_find(span, from: 0) == Some(0))
+    let empty = MemBuffer::new(0)
+    let empty_literal: String<1> = ""
+    assert!(empty.pattern_find(span, from: 2) == Some(2))
+    assert!(empty_literal.pattern_find(span, from: 2) == Some(2))
+    assert!(empty.pattern_find(span, from: usize::max()).is_none())
+    assert!(empty_literal.pattern_find(span, from: usize::max()).is_none())
+}
+
+struct IndexBytes {}
+
+impl Text for IndexBytes {
+    fn text_len(self) -> usize { usize::max() }
+    fn text_byte(self, _ index: usize) -> u8 { index.downcast_truncate() }
+}
+
+#[test]
+fn default_word_zero_pads_the_final_bytes() {
+    let text = IndexBytes {}
+    for remaining in 1 .. 35 {
+        let offset = black_box(usize::max() - remaining)
+        var expected: u256 = 0
+        for lane in 0 .. 32 {
+            expected <<= 8
+            if lane < remaining {
+                expected |= ((offset + lane) % 256) as u256
+            }
+        }
+        assert!(text.text_word_at(offset) == expected)
+    }
 }

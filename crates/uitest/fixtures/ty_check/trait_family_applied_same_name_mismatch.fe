@@ -1,0 +1,5 @@
+mod a { pub trait T {} }
+mod b { pub trait T {} }
+struct R<G: (Constraint)> {}
+type F<P: * -> Constraint, X> = R<P<X>>
+fn bad(_ x: own F<trait a::T, u8>) -> F<trait b::T, u8> { x }

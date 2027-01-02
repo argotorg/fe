@@ -1,0 +1,31 @@
+---
+source: crates/uitest/tests/name_resolution.rs
+expression: diags
+input_file: fixtures/name_resolution/trait_family_reexport_visibility.fe
+---
+error[2-0003]: `pub_m` is not visible
+   ┌─ trait_family_reexport_visibility.fe:23:41
+   │
+ 4 │     mod priv_m {
+   │         ------ `pub_m` is defined here
+   ·
+23 │ fn bad_reexported_mod(_ x: Fam<trait a::pub_m::Tr>) {}
+   │                                         ^^^^^ `pub_m` is not visible
+
+error[2-0003]: `PubTr` is not visible
+   ┌─ trait_family_reexport_visibility.fe:24:43
+   │
+ 8 │     trait PrivTr {}
+   │           ------ `PubTr` is defined here
+   ·
+24 │ fn bad_reexported_trait(_ x: Fam<trait a::PubTr>) {}
+   │                                           ^^^^^ `PubTr` is not visible
+
+error[2-0003]: `PubTr` is not visible
+   ┌─ trait_family_reexport_visibility.fe:30:44
+   │
+ 8 │     trait PrivTr {}
+   │           ------ `PubTr` is defined here
+   ·
+30 │     fn bad_local_use(_ x: super::Fam<trait PubTr>) {}
+   │                                            ^^^^^ `PubTr` is not visible

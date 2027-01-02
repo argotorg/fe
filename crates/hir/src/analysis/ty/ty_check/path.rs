@@ -36,6 +36,7 @@ pub(super) enum ResolvedPathInBody<'db> {
     Reso(PathRes<'db>),
     Binding(LocalBinding<'db>),
     NewBinding(IdentId<'db>),
+    PendingDependency(crate::hir_def::Mod<'db>),
     Diag(FuncBodyDiag<'db>),
     Invalid,
 }
@@ -113,7 +114,8 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
         if is_scope_visible_from(self.tc.db, field_scope, self.tc.env.scope()) {
             Ok(ty)
         } else {
-            let diag = PathResDiag::Invisible(field_span, label, field_scope.name_span(self.tc.db));
+            let diag =
+                PathResDiag::Invisible(field_span, Some(label), field_scope.name_span(self.tc.db));
 
             self.invalid_field_given = true;
             Err(diag.into())
@@ -268,6 +270,21 @@ impl<'db> RecordLike<'db> {
                 let field_idx = RecordLike::EnumVariant(*variant).record_field_idx(db, name)?;
                 let parent = FieldParent::Variant(variant.variant);
                 Some(ScopeId::Field(parent, field_idx as u16))
+            }
+        }
+    }
+
+    pub fn record_field_count(&self, db: &'db dyn HirAnalysisDb) -> Option<usize> {
+        match self {
+            RecordLike::Type(ty) => {
+                let AdtRef::Struct(s) = ty.adt_ref(db)? else {
+                    return None;
+                };
+                (!s.is_tuple(db)).then(|| FieldParent::Struct(s).fields(db).count())
+            }
+            RecordLike::EnumVariant(variant) => {
+                matches!(variant.kind(db), HirVariantKind::Record(_))
+                    .then(|| FieldParent::Variant(variant.variant).fields(db).count())
             }
         }
     }

@@ -6,47 +6,51 @@
 //! traversal surface free of diagnostic concerns.
 
 use common::{compilation::Target, ingot::IngotKind};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
 
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::name_resolution;
 use crate::analysis::ty;
+use crate::analysis::ty::const_ty::ConstBodyLowering;
 use crate::analysis::ty::diagnostics::{
-    ExportIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection, TyLowerDiag, VariadicIssue,
+    ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
+    TyLowerDiag, VariadicIssue,
 };
 use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
 use crate::analysis::ty::method_cmp::{ConstraintEntailment, classify_constraint_entailment};
 use crate::analysis::ty::method_table::{MethodProbe, probe_method};
-use crate::analysis::ty::normalize::normalize_ty;
+use crate::analysis::ty::normalize::{defined_by_itself, impl_assoc_ty_diverges, normalize_ty};
 use crate::analysis::ty::shape::Shape;
-use crate::analysis::ty::trait_lower::lower_impl_trait;
+use crate::analysis::ty::trait_lower::{lower_impl_trait, lower_impl_trait_header};
 use crate::analysis::ty::trait_resolution::{
-    TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
+    PredicateListId, TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
 };
-use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyData, TyId};
+use crate::analysis::ty::ty_check::written_type_bounds;
+use crate::analysis::ty::ty_def::{BorrowKind, PrimTy, ShapeMode, TyData, TyId};
 use crate::analysis::ty::ty_error::{
-    collect_ty_lower_errors, emit_invalid_ty_error, path_generic_args, trait_ref_arg_diags,
+    check_written_ty, emit_invalid_ty_error, has_non_visibility_written_ty_error,
+    path_generic_args, trait_ref_arg_diags,
 };
 use crate::analysis::ty::ty_lower::generic_param_owner_assumptions;
 use crate::hir_def::{
     Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
     GenericParamOwner, GenericParamView, IdentId, Impl, ImplTrait, ItemKind, ModeMarker, Partial,
     PathId, Struct, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
+    scope_graph::ScopeId,
 };
 use crate::span::DynLazySpan;
 
 use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::binder::Binder;
-use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
+use crate::analysis::ty::trait_def::{ImplementorId, TraitInstId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
     VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, lower_hir_kind_local,
-    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
-    trait_returns_shape, trait_self_predicate,
+    constraints_for, has_access_in_every_impl, header_constraints_for, param_env, returned_shapes,
+    shape_contract_diag, signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
 };
 
 /// Unified "pull" diagnostics surface for HIR items and views.
@@ -109,9 +113,13 @@ fn trait_bound_lowering_diag<'db>(
 
     match error {
         // The reference's argument diagnostics report a path written in an
-        // argument that names no type.
+        // argument that names no type, or an ill-kinded associated type binding.
         TraitRefLowerError::PathResError(err)
-            if matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. }) =>
+            if matches!(
+                err.kind,
+                PathResErrorKind::TraitGenericArgType { .. }
+                    | PathResErrorKind::AssocArgKindMismatch { .. }
+            ) =>
         {
             None
         }
@@ -123,74 +131,98 @@ fn trait_bound_lowering_diag<'db>(
             let ident = trait_ref.path(db).to_opt()?.ident(db).to_opt()?;
             Some(PathResDiag::ExpectedTrait(span.path().into(), ident, res.kind_name()).into())
         }
+        TraitRefLowerError::SelfKindMismatch { expected, actual } => Some(
+            TraitConstraintDiag::TraitArgKindMismatch {
+                span,
+                expected,
+                actual,
+            }
+            .into(),
+        ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
         TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
     }
 }
 
+/// Reports the associated types `inst` binds that the bounds in scope define
+/// by themselves, as `T: A<Out = (T::Out, u8)>` defines `Out`.
+fn self_defined_assoc_ty_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    span: DynLazySpan<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    inst.assoc_type_bindings(db)
+        .keys()
+        .filter_map(|binding| {
+            let projection = inst.project_assoc_ty(db, binding.name)?;
+            Some(
+                binding
+                    .mode
+                    .map_or(projection, |mode| projection.with_shape_mode(db, mode)),
+            )
+        })
+        .filter(|&projection| defined_by_itself(db, projection, scope, assumptions))
+        .map(|projection| TraitConstraintDiag::SelfDefinedAssocTy(span.clone(), projection).into())
+        .collect()
+}
+
 impl<'db> WherePredicateView<'db> {
     /// Aggregate diagnostics for this where-predicate:
-    /// - Subject-level errors (const/concrete or path-domain remapped)
+    /// - Written-type errors in the subject, as for any written type
+    /// - Const-subject and concrete-subject errors, which end the predicate
     /// - Per-bound trait diagnostics
     /// - Per-bound kind consistency
     pub fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(subject) = self.subject_ty(db) else {
+        let (Some(hir_ty), Some(subject)) = (self.hir_pred(db).ty.to_opt(), self.subject_ty(db))
+        else {
             return Vec::new();
         };
 
-        if let Some(diag) = self.diag_subject_ty(db, subject) {
-            return vec![diag];
-        }
-
-        self.bound_diags(db, subject)
-    }
-
-    /// Diagnostic for this predicate's subject type, if any:
-    /// - Path-resolution domain errors are remapped to precise diagnostics.
-    /// - Const subjects are rejected.
-    /// - Fully concrete, non-generic subjects are rejected.
-    fn diag_subject_ty(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        subject: TyId<'db>,
-    ) -> Option<TyDiagCollection<'db>> {
-        use crate::analysis::name_resolution::diagnostics::PathResDiag;
-        use crate::analysis::name_resolution::{ExpectedPathKind, resolve_path};
-
-        // Path-resolution failures are carried via the subject's InvalidCause.
         let owner_item = ItemKind::from(self.clause.owner);
         let assumptions = header_constraints_for(db, owner_item);
-        if let Some(InvalidCause::PathResolutionFailed { path }) = subject.invalid_cause(db) {
-            // Re-run name resolution on the failed path and surface a precise diagnostic
-            // at the type path span within the where-predicate.
-            let ty_span = self.span().ty().into_path_type().path();
-            match resolve_path(db, path, owner_item.scope(), assumptions, false) {
-                Ok(res) => {
-                    // Resolved to a non-type domain
-                    if let Some(ident) = path.ident(db).to_opt() {
-                        let diag =
-                            PathResDiag::ExpectedType(ty_span.into(), ident, res.kind_name());
-                        return Some(diag.into());
-                    }
-                }
-                Err(inner) => {
-                    if let Some(diag) = inner.into_diag(db, path, ty_span, ExpectedPathKind::Type) {
-                        return Some(diag);
-                    }
-                }
-            }
-        }
+        let mut out = check_written_ty(
+            db,
+            owner_item.scope(),
+            hir_ty,
+            self.span().ty(),
+            assumptions,
+            ty::const_ty::ConstBodyLowering::Eager,
+        );
         let span = self.span().ty().into();
 
+        if !ty::scope_allows_all_primitives(db, owner_item.scope())
+            && ty::normalize::normalize_ty(db, subject, owner_item.scope(), assumptions)
+                .contains_denied_primitive(db, Some(owner_item.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().ty().into(),
+                }
+                .into(),
+            );
+        }
         if subject.is_const_ty(db) {
-            return Some(TraitConstraintDiag::ConstTyBound(span, subject).into());
+            out.push(TraitConstraintDiag::ConstTyBound(span, subject).into());
+            return out;
         }
 
-        if !subject.has_invalid(db) && !subject.has_param(db) && !subject.has_projection(db) {
-            return Some(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
+        // An impl's where clause may bound a concrete type to decide when the
+        // impl applies. A function item is already reported as not a type.
+        if !subject.has_invalid(db)
+            && !subject.has_param(db)
+            && !subject.has_projection(db)
+            && !matches!(owner_item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
+        {
+            if !subject.contains_func(db) {
+                out.push(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
+            }
+            return out;
         }
 
-        None
+        out.extend(self.bound_diags(db, subject));
+        out
     }
 }
 
@@ -203,7 +235,10 @@ impl<'db> WherePredicateBoundView<'db> {
         subject: ty::ty_def::TyId<'db>,
     ) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower;
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::{
+            check_trait_requirements, check_trait_requirements_without_self,
+            explicit_trait_ref_arg_count,
+        };
 
         let mut out = Vec::new();
         let owner_item = ItemKind::from(self.pred.clause.owner);
@@ -235,45 +270,32 @@ impl<'db> WherePredicateBoundView<'db> {
                 out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
             }
             Ok(inst) => {
-                let expected = inst.def(db).self_param(db).kind(db);
-                if !expected.does_match(subject.kind(db)) {
-                    out.push(
-                        TraitConstraintDiag::TraitArgKindMismatch {
-                            span: span.clone(),
-                            expected: expected.clone(),
-                            actual: subject,
-                        }
-                        .into(),
-                    );
-                }
-
+                out.extend(self_defined_assoc_ty_diags(
+                    db,
+                    inst,
+                    span.clone().into(),
+                    scope,
+                    param_env(db, owner_item),
+                ));
+                // A bound on an associated type of a parameter is the caller's
+                // to prove. Its subject, as any written type, has its bounds
+                // checked with the item's written types.
                 if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                     return out;
                 }
 
-                // For trait-level `Self: Bound` constraints, treat as preconditions;
-                // do not emit unsatisfied bound diagnostics here.
-                if !is_trait_self_subject {
-                    match check_trait_inst_wf(
-                        db,
-                        ty::trait_resolution::TraitSolveCx::new(db, scope)
-                            .with_assumptions(param_env(db, owner_item)),
-                        inst,
-                    ) {
-                        WellFormedness::WellFormed => {}
-                        WellFormedness::IllFormed { goal, .. } => {
-                            out.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: None,
-                                    required_by: None,
-                                }
-                                .into(),
-                            );
-                        }
-                    }
-                }
+                // A trait's `Self: Bound` is a requirement on its implementors,
+                // which provide what the bound's trait requires of `Self`. The
+                // rest must hold here.
+                let solve_cx = ty::trait_resolution::TraitSolveCx::new(db, scope)
+                    .with_assumptions(param_env(db, owner_item));
+                let explicit_args = explicit_trait_ref_arg_count(db, tr);
+                let wf = if is_trait_self_subject {
+                    check_trait_requirements_without_self(db, solve_cx, inst, explicit_args)
+                } else {
+                    check_trait_requirements(db, solve_cx, inst, explicit_args)
+                };
+                out.extend(wf.diag(db, span.into(), false));
             }
             Err(error) => out.extend(trait_bound_lowering_diag(
                 db,
@@ -331,48 +353,18 @@ impl<'db> Func<'db> {
         let mut diags = Vec::new();
         if self.has_explicit_return_ty(db) {
             // First, surface name-resolution/path-domain errors on the return type itself
-            let errs = self.ret_ty_errors(db);
-            if !errs.is_empty() {
-                return errs;
+            let errors = self.check_ret_ty(db);
+            if !errors.is_empty() {
+                return errors;
             }
 
-            // Then run kind/const checks on the lowered semantic type
+            // Then run kind/const checks on the lowered semantic type.
             let ret = self.return_ty(db);
             let span: DynLazySpan<'db> = self.span().ret_ty().into();
-            let solve_cx = ty::trait_resolution::TraitSolveCx::new(db, self.scope())
-                .with_assumptions(param_env(db, self.into()));
-            if let Some(diag) = ty::ty_error::normalization_limit_diag(
-                db,
-                ret,
-                self.scope(),
-                self.assumptions(db),
-                span.clone(),
-            ) {
-                return vec![diag];
-            }
-            if !ret.is_star_kind(db) {
-                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
-            } else if ret.is_const_ty(db) {
+            if ret.is_const_ty(db) {
                 diags.push(TyLowerDiag::NormalTypeExpected { span, given: ret }.into());
-            } else if let ty::trait_resolution::WellFormedness::IllFormed { goal, subgoal } =
-                ty::trait_resolution::check_ty_wf(db, solve_cx, ret)
-            {
-                // Point at the written type inside a qualified path when that
-                // is what is ill-formed.
-                let precise = self.ret_ty_qualified_path_wf_diags(db, solve_cx);
-                if precise.is_empty() {
-                    diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span,
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                } else {
-                    diags.extend(precise);
-                }
+            } else if !ret.is_star_kind(db) {
+                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
             }
         }
         // Only a use of its result calls a `mut?` function at `mut`. A result
@@ -403,7 +395,9 @@ impl<'db> Func<'db> {
         let wasm = db.compilation_settings().target(db) == Target::Wasm;
         [
             (!self.vis(db).is_pub()).then(|| (self.span().name().into(), ExportIssue::NotPub)),
-            (GenericParamOwner::Func(self).params(db).next().is_some())
+            GenericParamOwner::Func(self)
+                .params_list(db)
+                .has_declared_params(db)
                 .then(|| (self.span().generic_params().into(), ExportIssue::Generic)),
             (!wasm && !self.declared_effects(db).data(db).is_empty())
                 .then(|| (self.span().effects().into(), ExportIssue::Effects)),
@@ -412,6 +406,82 @@ impl<'db> Func<'db> {
         .flatten()
         .map(|(span, issue)| TyLowerDiag::InvalidExport { span, issue }.into())
         .collect()
+    }
+
+    /// Runtime entries, exported functions, and non-`core`/`std` `extern`
+    /// function signatures cannot pass or return compile-time-only types on
+    /// any target.
+    pub fn diags_foreign_compile_time_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let is_foreign_extern = self.is_extern(db)
+            && !matches!(
+                self.top_mod(db).ingot(db).kind(db),
+                IngotKind::Core | IngotKind::Std
+            );
+        let is_exported = self.is_exported(db);
+        let is_runtime_entry =
+            self.is_main_entry(db) || self.is_test(db) || self.is_manual_contract_root(db);
+        if !is_foreign_extern && !is_exported && !is_runtime_entry {
+            return Vec::new();
+        }
+        let (param_pos, ret_pos) = if is_exported {
+            (
+                "an exported function parameter",
+                "an exported function return type",
+            )
+        } else if is_runtime_entry {
+            (
+                "a runtime function parameter",
+                "a runtime function return type",
+            )
+        } else {
+            (
+                "an `extern` function parameter",
+                "an `extern` function return type",
+            )
+        };
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let mut diags = Vec::new();
+        for (idx, param) in self.params(db).enumerate() {
+            let ty = ty::normalize::normalize_ty(db, param.ty(db), scope, assumptions);
+            if ty.has_invalid(db) {
+                continue;
+            }
+            let shape = ty.runtime_shape(db, assumptions);
+            if shape != RuntimeShape::Representable {
+                diags.push(
+                    TyLowerDiag::CompileTimeOnlyType {
+                        shape,
+                        span: self.span().params().param(idx).ty().into(),
+                        ty,
+                        position: param_pos,
+                    }
+                    .into(),
+                );
+            }
+        }
+        if self.has_explicit_return_ty(db) {
+            let ret = ty::normalize::normalize_ty(db, self.return_ty(db), scope, assumptions);
+            if !ret.has_invalid(db) {
+                let shape = ret.runtime_shape(db, assumptions);
+                if shape != RuntimeShape::Representable {
+                    diags.push(
+                        TyLowerDiag::CompileTimeOnlyType {
+                            shape,
+                            span: self.span().ret_ty().into(),
+                            ty: ret,
+                            position: ret_pos,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        diags
     }
 
     /// A variadic `extern` function is a C function that native code calls
@@ -423,6 +493,20 @@ impl<'db> Func<'db> {
         if !self.is_variadic(db) {
             return Vec::new();
         }
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let is_non_builtin = !matches!(
+            self.top_mod(db).ingot(db).kind(db),
+            IngotKind::Core | IngotKind::Std
+        );
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let reported_ct_only = |ty: TyId<'db>| {
+            is_non_builtin && {
+                let normalized = ty::normalize::normalize_ty(db, ty, scope, assumptions);
+                !normalized.has_invalid(db)
+                    && normalized.runtime_shape(db, assumptions) != RuntimeShape::Representable
+            }
+        };
         // A generic parameter is reported as such.
         let no_c_form =
             |ty: TyId<'db>| !(ty.has_invalid(db) || ty.has_param(db) || is_c_scalar(db, ty));
@@ -440,13 +524,19 @@ impl<'db> Func<'db> {
             .enumerate()
             .filter_map(|(idx, param)| {
                 let ty = param.ty(db);
+                if reported_ct_only(ty) {
+                    return None;
+                }
                 let mutable = param.mode_at(db, None) == FuncParamMode::Mut;
                 (mutable || no_c_form(ty))
                     .then(|| c_abi(self.span().params().param(idx).ty().into(), ty, mutable))
             })
             .chain(
-                (no_c_form(ret) && ret != TyId::unit(db) && !ret.is_never(db))
-                    .then(|| c_abi(self.span().ret_ty().into(), ret, false)),
+                (!reported_ct_only(ret)
+                    && no_c_form(ret)
+                    && ret != TyId::unit(db)
+                    && !ret.is_never(db))
+                .then(|| c_abi(self.span().ret_ty().into(), ret, false)),
             );
         [
             (db.compilation_settings().target(db) != Target::Native).then(|| {
@@ -455,7 +545,9 @@ impl<'db> Func<'db> {
                     VariadicIssue::NotNative,
                 )
             }),
-            (GenericParamOwner::Func(self).params(db).next().is_some())
+            GenericParamOwner::Func(self)
+                .params_list(db)
+                .has_declared_params(db)
                 .then(|| (self.span().generic_params().into(), VariadicIssue::Generic)),
             (!self.declared_effects(db).data(db).is_empty())
                 .then(|| (self.span().effects().into(), VariadicIssue::Effects)),
@@ -476,12 +568,21 @@ impl<'db> Func<'db> {
         if db.compilation_settings().target(db) != Target::Native {
             return Vec::new();
         }
+        use crate::analysis::ty::adt_def::RuntimeShape;
+        let assumptions = self.assumptions(db);
+        let scope = self.scope();
+        let is_ct_only = |ty: TyId<'db>| {
+            let normalized = ty::normalize::normalize_ty(db, ty, scope, assumptions);
+            !normalized.has_invalid(db)
+                && normalized.runtime_shape(db, assumptions) != RuntimeShape::Representable
+        };
         let ret = self.return_ty(db);
         let mut diags = Vec::new();
         if self.is_main_entry(db)
             && ret != TyId::unit(db)
             && ret.as_prim(db) != Some(PrimTy::I32)
             && !ret.has_invalid(db)
+            && !is_ct_only(ret)
         {
             diags.push(
                 TyLowerDiag::InvalidMainReturn {
@@ -512,11 +613,14 @@ impl<'db> Func<'db> {
         };
         diags.extend(self.params(db).enumerate().filter_map(|(idx, param)| {
             let ty = param.ty(db);
+            if is_ct_only(ty) {
+                return None;
+            }
             let mutable = param.mode_at(db, None) == FuncParamMode::Mut;
             (mutable || !has_c_form(db, ty))
                 .then(|| invalid(self.span().params().param(idx).ty().into(), ty, mutable))
         }));
-        if !(has_c_form(db, ret) || ret.is_never(db)) {
+        if !is_ct_only(ret) && !(has_c_form(db, ret) || ret.is_never(db)) {
             diags.push(invalid(self.span().ret_ty().into(), ret, false));
         }
         diags
@@ -696,6 +800,87 @@ impl<'db> Func<'db> {
             .collect()
     }
 
+    /// Target root provider types (`std::{native,wasm,gpu}::Host`,
+    /// `std::evm::effects::Evm`) cannot appear as non-`self` function
+    /// parameters or return types.
+    pub fn diags_root_effect_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        self.target_signature_diags(db, |ty| {
+            ty::normalize::normalize_ty(db, ty, self.scope(), self.assumptions(db))
+        })
+    }
+
+    pub(crate) fn target_signature_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        normalize: impl Fn(TyId<'db>) -> TyId<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut out = Vec::new();
+        for (arg, span) in ty::ty_error::written_signature_args(db, self) {
+            let ty = normalize(*arg);
+            if ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone(),
+                        ty,
+                        position: "a signature argument",
+                    }
+                    .into(),
+                );
+            } else if ty.contains_denied_primitive(db, Some(self.scope())) {
+                out.push(TyLowerDiag::GpuU64RequiresCapability { span: span.clone() }.into());
+            }
+        }
+        for param in self.params(db) {
+            if param.is_self_param(db) {
+                continue;
+            }
+            let ty = normalize(param.ty(db));
+            if ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: param.span().into(),
+                        ty,
+                        position: "a function parameter",
+                    }
+                    .into(),
+                );
+            }
+        }
+        let ret_ty = normalize(self.return_ty(db));
+        if ret_ty.contains_root_only_provider(db) {
+            out.push(
+                TyLowerDiag::RootEffectTypeInValuePosition {
+                    span: self.span().ret_ty().into(),
+                    ty: ret_ty,
+                    position: "a function return type",
+                }
+                .into(),
+            );
+        }
+        if !ty::scope_allows_all_primitives(db, self.scope()) {
+            for param in self.params(db) {
+                let param_ty = normalize(param.ty(db));
+                if param_ty.contains_denied_primitive(db, Some(self.scope())) {
+                    out.push(
+                        TyLowerDiag::GpuU64RequiresCapability {
+                            span: param.span().into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+            if ret_ty.contains_denied_primitive(db, Some(self.scope())) {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: self.span().ret_ty().into(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        out
+    }
+
     /// Diagnostics for function parameter types:
     /// - For all params: star kind required and reject const types
     /// - For self param: enforce exact `Self` type shape
@@ -718,18 +903,48 @@ impl<'db> Diagnosable<'db> for TypeAlias<'db> {
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.ty_errors(db);
-        out.extend(self.ty_wf_errors(db));
         out.extend(GenericParamOwner::TypeAlias(self).diags(db));
+        if out.is_empty()
+            && !ty::ingot_exempt_from_target_prim_gate(self.scope().ingot(db).kind(db))
+        {
+            let normalized = ty::normalize::normalize_ty(
+                db,
+                self.ty(db),
+                self.scope(),
+                constraints_for(db, self.into()),
+            );
+            if !normalized.has_invalid(db) {
+                if normalized.contains_root_only_provider(db) {
+                    out.push(
+                        TyLowerDiag::RootEffectTypeInValuePosition {
+                            span: self.span().ty().into(),
+                            ty: normalized,
+                            position: "a type alias",
+                        }
+                        .into(),
+                    );
+                } else if normalized.contains_denied_primitive(db, Some(self.scope())) {
+                    out.push(
+                        TyLowerDiag::GpuU64RequiresCapability {
+                            span: self.span().ty().into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
         out
     }
 }
 
 impl<'db> Trait<'db> {
     /// Diagnostics for associated type defaults, in the trait's context: the
-    /// written type, as an impl's value is checked, and bounds satisfaction.
+    /// written type, as an impl's value is checked, and its declared bounds.
     pub fn diags_assoc_defaults(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let mut diags = Vec::new();
         let assumptions = param_env(db, self.into());
+        let solve_cx =
+            ty::trait_resolution::TraitSolveCx::new(db, self.scope()).with_assumptions(assumptions);
         for assoc in self.assoc_types(db) {
             let (Some(hir), Some(default_ty)) = (assoc.default_hir(db), assoc.default_ty(db))
             else {
@@ -744,7 +959,9 @@ impl<'db> Trait<'db> {
                 default_ty,
                 assoc.span().ty(),
             );
-            if !value_diags.is_empty() {
+            // A default whose bounds don't hold is reported with the trait's
+            // written types, and what it must satisfy isn't checked.
+            if !value_diags.is_empty() || written_type_bounds(db, self.into()).is_ill_formed(hir) {
                 diags.extend(value_diags);
                 continue;
             }
@@ -764,12 +981,7 @@ impl<'db> Trait<'db> {
                 continue;
             }
             for trait_inst in assoc.bounds_on_subject(db, default_ty) {
-                match ty::trait_resolution::is_goal_satisfiable(
-                    db,
-                    ty::trait_resolution::TraitSolveCx::new(db, self.scope())
-                        .with_assumptions(assumptions),
-                    trait_inst,
-                ) {
+                match ty::trait_resolution::is_goal_satisfiable(db, solve_cx, trait_inst) {
                     ty::trait_resolution::GoalSatisfiability::Satisfied(_) => {}
                     ty::trait_resolution::GoalSatisfiability::UnSat(_) => {
                         diags.push(
@@ -794,7 +1006,7 @@ impl<'db> Trait<'db> {
     /// their arguments and bindings write.
     pub fn diags_assoc_type_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_resolution::{
-            TraitSolveCx, WellFormedness, check_trait_inst_wf_without_self,
+            TraitSolveCx, check_trait_requirements_without_self, explicit_trait_ref_arg_count,
         };
 
         let scope = self.scope();
@@ -810,6 +1022,27 @@ impl<'db> Trait<'db> {
                 continue;
             };
             let subject = TyId::assoc_ty(db, formal, name);
+            let actual_kind = subject.kind(db);
+            for (idx, kb) in assoc.raw_kind_bounds(db) {
+                let span = assoc.span().bounds().bound(idx).kind_bound();
+                if matches!(kb, crate::hir_def::KindBound::Shape)
+                    || ty::ty_lower::kind_bound_has_param(kb)
+                {
+                    diags.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                    continue;
+                }
+                let expected = ty::ty_lower::lower_kind_in_scope(db, scope, kb);
+                if !actual_kind.does_match(&expected) {
+                    diags.push(
+                        TyLowerDiag::InconsistentKindBound {
+                            span: span.into(),
+                            ty: subject,
+                            bound: expected,
+                        }
+                        .into(),
+                    );
+                }
+            }
             for bound in assoc.bounds(db) {
                 let bound_span = assoc.span().bounds().bound(bound.index());
                 // A trait has no mode for a `mut?` bound to be at.
@@ -833,23 +1066,30 @@ impl<'db> Trait<'db> {
                     assumptions,
                     Some(self_ty),
                 ) {
+                    // A bound gives an associated shape no mode.
+                    Ok(inst) if ty::shape::names_shape_without_mode(db, &inst) => {
+                        diags.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
+                    }
                     // The arguments a bound passes, and the bound trait's
                     // requirements on them, must hold; its requirements on
                     // the associated type fall to the impls that define it.
                     Ok(inst) => {
-                        if let WellFormedness::IllFormed { goal, subgoal } =
-                            check_trait_inst_wf_without_self(db, solve_cx, inst)
-                        {
-                            diags.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: subgoal,
-                                    required_by: None,
-                                }
-                                .into(),
-                            );
-                        }
+                        diags.extend(self_defined_assoc_ty_diags(
+                            db,
+                            inst,
+                            span.clone().into(),
+                            scope,
+                            param_env(db, self.into()),
+                        ));
+                        diags.extend(
+                            check_trait_requirements_without_self(
+                                db,
+                                solve_cx,
+                                inst,
+                                explicit_trait_ref_arg_count(db, tr),
+                            )
+                            .diag(db, span.into(), true),
+                        );
                     }
                     Err(error) => diags.extend(trait_bound_lowering_diag(
                         db,
@@ -881,6 +1121,37 @@ impl<'db> Trait<'db> {
             .collect()
     }
 
+    /// Diagnostics for duplicate member names declared within this trait.
+    pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut diags = Vec::new();
+        for is_shape in [false, true] {
+            diags_duplicate_names(
+                self.assoc_types(db)
+                    .filter(|t| t.is_shape(db) == is_shape)
+                    .filter_map(|t| t.name(db).map(|n| (n, t.span().name().into()))),
+                &mut diags,
+            );
+        }
+        diags_duplicate_names(
+            self.assoc_consts(db)
+                .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into())))
+                .chain(
+                    self.methods(db)
+                        .filter_map(|m| m.name(db).to_opt().map(|n| (n, m.span().name().into()))),
+                ),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.rows(db).iter().enumerate().filter_map(|(idx, r)| {
+                r.name
+                    .to_opt()
+                    .map(|n| (n, self.span().item_list().assoc_row(idx).name().into()))
+            }),
+            &mut diags,
+        );
+        diags
+    }
+
     /// Diagnostics for generic parameter issues (duplicates, defined in parent).
     pub fn diags_generic_params(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let owner = GenericParamOwner::Trait(self);
@@ -893,7 +1164,7 @@ impl<'db> Trait<'db> {
     /// trait, one whose implementor kind `Self` does not match, and one that
     /// is not well-formed.
     pub fn diags_super_traits(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::{check_trait_requirements, explicit_trait_ref_arg_count};
 
         let mut diags = Vec::new();
         let scope = self.scope();
@@ -929,37 +1200,23 @@ impl<'db> Trait<'db> {
                 }
             };
 
-            let expected = inst.def(db).self_param(db).kind(db);
-            if !expected.does_match(self_ty.kind(db)) {
-                diags.push(
-                    TraitConstraintDiag::TraitArgKindMismatch {
-                        span: view.span(),
-                        expected: expected.clone(),
-                        actual: self_ty,
-                    }
-                    .into(),
-                );
-            }
-
-            match check_trait_inst_wf(
+            diags.extend(self_defined_assoc_ty_diags(
                 db,
-                ty::trait_resolution::TraitSolveCx::new(db, scope)
-                    .with_assumptions(param_env(db, self.into())),
                 inst,
-            ) {
-                WellFormedness::WellFormed => {}
-                WellFormedness::IllFormed { goal, subgoal } => {
-                    diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: view.span().into(),
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                }
-            }
+                view.span().into(),
+                scope,
+                param_env(db, self.into()),
+            ));
+            diags.extend(
+                check_trait_requirements(
+                    db,
+                    ty::trait_resolution::TraitSolveCx::new(db, scope)
+                        .with_assumptions(param_env(db, self.into())),
+                    inst,
+                    explicit_trait_ref_arg_count(db, trait_ref),
+                )
+                .diag(db, view.span().into(), true),
+            );
         }
         diags
     }
@@ -971,41 +1228,65 @@ impl<'db> Impl<'db> {
     pub fn diags_preconditions(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
 
-        let mut out = self.ty_errors(db);
+        // A visibility error leaves the target type usable for inherent-impl
+        // admissibility and well-formedness checks; any other written-type
+        // error (or a function target) stops here.
+        let mut out = self.check_ty(db);
+        if has_non_visibility_written_ty_error(&out) || self.ty(db).is_func(db) {
+            return out;
+        }
+        if !ty::scope_allows_all_primitives(db, self.scope())
+            && ty::normalize::normalize_ty(
+                db,
+                self.ty(db),
+                self.scope(),
+                constraints_for(db, self.into()),
+            )
+            .contains_denied_primitive(db, Some(self.scope()))
+        {
+            out.push(
+                TyLowerDiag::GpuU64RequiresCapability {
+                    span: self.span().target_ty().into(),
+                }
+                .into(),
+            );
+        }
         match self.inherent_impl_admissibility(db) {
-            InherentImplAdmissibility::Admissible { .. } => {}
-            InherentImplAdmissibility::NotAllowed { ty, is_nominal } => {
-                let base = ty.base_ty(db);
+            InherentImplAdmissibility::NotAllowed { ty, is_nominal }
+                if !self.ty_is_ill_formed(db) =>
+            {
+                // A goal is named as written, with its subject.
+                let is_goal = ty.kind(db).yields_constraint();
+                let shown = if is_goal { ty } else { ty.base_ty(db) };
                 out.push(
                     ImplDiag::InherentImplIsNotAllowed {
                         primary: self.span().target_ty().into(),
-                        ty: base.pretty_print(db).to_string(),
+                        ty: shown.pretty_print(db).to_string(),
                         is_nominal,
+                        is_goal,
                     }
                     .into(),
                 );
                 return out;
             }
             InherentImplAdmissibility::InvalidTy { ty } => {
-                if out.is_empty()
-                    && let Some(diag) =
-                        ty::ty_error::emit_invalid_ty_error(db, ty, self.span().target_ty().into())
-                {
-                    out.push(diag);
+                if out.is_empty() {
+                    out.extend(ty::ty_error::emit_invalid_ty_error(
+                        db,
+                        ty,
+                        self.span().target_ty().into(),
+                    ));
                 }
                 return out;
             }
-            InherentImplAdmissibility::IllFormed { goal, subgoal, .. } => {
-                out.push(
-                    TraitConstraintDiag::TraitBoundNotSat {
-                        span: self.span().target_ty().into(),
-                        primary_goal: goal,
-                        unsat_subgoal: subgoal,
-                        required_by: None,
-                    }
-                    .into(),
-                );
+            // A part written ill-formed is reported with the impl's written
+            // types, and the normalized type only if none is.
+            InherentImplAdmissibility::IllFormed { wf, .. } if !self.ty_is_ill_formed(db) => {
+                out.extend(wf.diag(db, self.span().target_ty().into(), true));
             }
+            InherentImplAdmissibility::Admissible { .. }
+            | InherentImplAdmissibility::NotAllowed { .. }
+            | InherentImplAdmissibility::IllFormed { .. } => {}
         }
 
         out
@@ -1110,20 +1391,22 @@ impl<'db> Impl<'db> {
             // Report unresolvable/invalid type annotations; checking the body
             // against an invalid expected type would only produce noise.
             if let Some(hir_ty) = impl_const.hir_ty(db) {
-                let ty_diags = ty::ty_error::collect_hir_ty_diags(
+                let errors = check_written_ty(
                     db,
                     self.scope(),
                     hir_ty,
                     impl_const.span().ty(),
                     assumptions,
+                    ConstBodyLowering::Eager,
                 );
-                if !ty_diags.is_empty() {
-                    diags.extend(ty_diags);
+                if !errors.is_empty() {
+                    diags.extend(errors);
                 } else if let Some(ty) = impl_const.ty(db) {
+                    let normalized = ty::normalize::normalize_ty(db, ty, self.scope(), assumptions);
                     diags.extend(ty::ty_check::const_type_diag(
                         db,
                         impl_const.span().ty().into(),
-                        ty,
+                        normalized,
                     ));
                 }
             }
@@ -1320,7 +1603,7 @@ impl<'db> ImplTrait<'db> {
         // the type's own ingot can implement a core trait for it.
         let copy = ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Copy"])?;
         let adt_ty = ty.base_ty(db);
-        if impls_for_trait_def(db, adt.ingot(db), copy)
+        if impls_for_trait_def(db, adt.ingot_view(db), copy)
             .iter()
             .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
         {
@@ -1418,6 +1701,41 @@ impl<'db> ImplTrait<'db> {
         self.implementor_with_errors(db)
     }
 
+    /// Diagnostics for duplicate associated types, shapes, consts, and effect
+    /// rows within this `impl Trait` block (duplicate methods are reported by
+    /// `diags_method_conformance`, which accounts for `mut?` dual bodies).
+    pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut diags = Vec::new();
+        // The result is the second argument in the callable syntax's span.
+        let header_output = self.callable_output_conflicts(db).then(|| {
+            let args = self.span().trait_ref().path().segment(0).generic_args();
+            let result = args.arg(1).into_assoc_type_arg().ty();
+            (ty::closure::out_ident(db), result.into())
+        });
+        for is_shape in [false, true] {
+            let body_types = self.types(db).iter().enumerate().filter_map(|(idx, t)| {
+                let name = t.name.to_opt().filter(|_| t.is_shape == is_shape)?;
+                Some((name, self.span().associated_type(idx).name().into()))
+            });
+            let header = header_output.iter().filter(|_| !is_shape).cloned();
+            diags_duplicate_names(header.chain(body_types), &mut diags);
+        }
+        diags_duplicate_names(
+            self.assoc_consts(db)
+                .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into()))),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.rows(db).iter().enumerate().filter_map(|(idx, r)| {
+                r.name
+                    .to_opt()
+                    .map(|n| (n, self.span().item_list().assoc_row(idx).name().into()))
+            }),
+            &mut diags,
+        );
+        diags
+    }
+
     /// Diagnostics for missing associated types and types not declared in the trait.
     pub fn diags_assoc_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
@@ -1454,6 +1772,17 @@ impl<'db> ImplTrait<'db> {
                     }
                     .into(),
                 ),
+                Some(_)
+                    if let Some(projection) = implementor.trait_(db).project_assoc_ty(db, name)
+                        && defined_by_itself(
+                            db,
+                            projection,
+                            self.scope(),
+                            param_env(db, self.into()),
+                        ) =>
+                {
+                    diags.push(TraitConstraintDiag::SelfDefinedAssocTy(primary, projection).into())
+                }
                 Some(_) => {}
             }
         }
@@ -1470,6 +1799,20 @@ impl<'db> ImplTrait<'db> {
                         trait_: trait_hir,
                     }
                     .into(),
+                );
+            }
+            // A default the impl takes over is the impl's definition.
+            if has_default
+                && !self
+                    .types(db)
+                    .iter()
+                    .any(|written| written.name.to_opt() == Some(name))
+                && let Some(projection) = implementor.trait_(db).project_assoc_ty(db, name)
+                && defined_by_itself(db, projection, self.scope(), param_env(db, self.into()))
+            {
+                diags.push(
+                    TraitConstraintDiag::SelfDefinedAssocTy(self.span().ty().into(), projection)
+                        .into(),
                 );
             }
         }
@@ -1719,26 +2062,36 @@ impl<'db> ImplTrait<'db> {
             };
             let scope = self.scope();
             let assumptions = constraints_for(db, self.into());
+            let errors = impl_const.hir_ty(db).map_or_else(Vec::new, |hir_ty| {
+                check_written_ty(
+                    db,
+                    scope,
+                    hir_ty,
+                    impl_const.span().ty(),
+                    assumptions,
+                    ConstBodyLowering::Eager,
+                )
+            });
+            if !errors.is_empty()
+                || impl_const.hir_ty(db).is_some_and(|hir_ty| {
+                    written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
+                })
+            {
+                diags.extend(errors);
+                continue;
+            }
             if impl_header_ty.has_invalid(db) {
-                let errs = impl_const.hir_ty(db).map(|hir_ty| {
-                    collect_ty_lower_errors(db, scope, hir_ty, impl_const.span().ty(), assumptions)
-                });
-                match errs {
-                    Some(errs) if !errs.is_empty() => diags.extend(errs),
-                    _ => {
-                        if let Some(diag) =
-                            impl_header_ty.emit_diag(db, impl_const.span().ty().into())
-                        {
-                            diags.push(diag);
-                        }
-                    }
+                if let Some(diag) = impl_header_ty.emit_diag(db, impl_const.span().ty().into()) {
+                    diags.push(diag);
                 }
                 continue;
             }
+            let normalized_header_ty =
+                ty::normalize::normalize_ty(db, impl_header_ty, self.scope(), assumptions);
             diags.extend(ty::ty_check::const_type_diag(
                 db,
                 impl_const.span().ty().into(),
-                impl_header_ty,
+                normalized_header_ty,
             ));
 
             let Some(trait_const) = trait_hir.const_(db, name) else {
@@ -1885,6 +2238,14 @@ impl<'db> ImplTrait<'db> {
 
         for assoc in implementor.assoc_type_views(db) {
             let Some(name) = assoc.name(db) else { continue };
+            if self.types(db).iter().any(|def| {
+                def.name.to_opt() == Some(name)
+                    && def.type_ref.to_opt().is_some_and(|hir_ty| {
+                        written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
+                    })
+            }) {
+                continue;
+            }
 
             for bound_inst in assoc.bounds(db) {
                 let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
@@ -1917,7 +2278,9 @@ impl<'db> ImplTrait<'db> {
     /// Diagnostics for trait-ref WF and satisfiability for this impl-trait.
     pub fn diags_trait_ref_and_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower::lower_impl_trait;
-        use ty::trait_resolution::{self, GoalSatisfiability, WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::{
+            self, GoalSatisfiability, check_trait_requirements, explicit_trait_ref_arg_count,
+        };
 
         let mut diags = Vec::new();
         let Some(implementor) = lower_impl_trait(db, self) else {
@@ -1929,25 +2292,24 @@ impl<'db> ImplTrait<'db> {
         let solve_cx = trait_resolution::TraitSolveCx::new(db, self.scope())
             .with_assumptions(param_env(db, self.into()));
 
-        if let WellFormedness::IllFormed { goal, subgoal } =
-            check_trait_inst_wf(db, solve_cx, trait_inst)
-        {
-            diags.push(
-                TraitConstraintDiag::TraitBoundNotSat {
-                    span: self.span().trait_ref().into(),
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                }
-                .into(),
-            );
+        let explicit_args = self
+            .hir_trait_ref(db)
+            .to_opt()
+            .map_or(0, |tr| explicit_trait_ref_arg_count(db, tr));
+        if let Some(diag) = check_trait_requirements(db, solve_cx, trait_inst, explicit_args).diag(
+            db,
+            self.span().trait_ref().into(),
+            true,
+        ) {
+            diags.push(diag);
             return diags;
         }
 
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
             match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
                 GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
-                GoalSatisfiability::NeedsConfirmation { .. } => {}
+                GoalSatisfiability::PendingDependency(_)
+                | GoalSatisfiability::NeedsConfirmation { .. } => {}
                 GoalSatisfiability::UnSat(_) => {
                     out.push(
                         TraitConstraintDiag::TraitBoundNotSat {
@@ -1976,6 +2338,23 @@ impl<'db> ImplTrait<'db> {
         self.assoc_types(db)
             .flat_map(|view| view.diags(db))
             .collect()
+    }
+
+    pub fn diags_divergent_assoc_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for view in self.assoc_types(db) {
+            let Some(name) = view.name(db) else {
+                continue;
+            };
+            if seen.insert(name) && impl_assoc_ty_diverges(db, self, name) {
+                out.push(TyLowerDiag::TypeNormalizationLimit(view.span().ty().into()).into());
+            }
+        }
+        out
     }
 }
 
@@ -2017,7 +2396,6 @@ impl<'db> VariantView<'db> {
     pub fn diags_tuple_elems_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use crate::hir_def::types::TypeKind as HirTyKind;
         use name_resolution::{PathRes, resolve_path};
-        use ty::trait_resolution::{TraitSolveCx, WellFormedness, check_ty_wf};
         use ty::ty_lower::lower_hir_ty;
 
         let mut out = Vec::new();
@@ -2053,25 +2431,22 @@ impl<'db> VariantView<'db> {
             };
 
             if !is_const_path {
-                let mut errs = ty::ty_error::collect_ty_lower_errors(
+                let errors = check_written_ty(
                     db,
                     scope,
                     hir_ty,
                     span.clone(),
                     assumptions,
+                    ConstBodyLowering::Eager,
                 );
-                if !errs.is_empty() {
-                    out.append(&mut errs);
+                if !errors.is_empty() {
+                    out.extend(errors);
                     continue;
                 }
             }
 
             let ty = lower_hir_ty(db, hir_ty, scope, assumptions);
             if ty.has_invalid(db) {
-                continue;
-            }
-            if !ty.is_star_kind(db) {
-                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
                 continue;
             }
             if ty.is_const_ty(db) {
@@ -2082,6 +2457,10 @@ impl<'db> VariantView<'db> {
                     }
                     .into(),
                 );
+                continue;
+            }
+            if !ty.is_star_kind(db) {
+                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
                 continue;
             }
             if ty.is_view(db) {
@@ -2095,25 +2474,45 @@ impl<'db> VariantView<'db> {
                 );
                 continue;
             }
-
-            // Trait-bound well-formedness for element type.
-            match check_ty_wf(
+            let normalized_ty = ty::normalize::normalize_ty(
                 db,
-                TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enum_.into())),
                 ty,
-            ) {
-                WellFormedness::WellFormed => {}
-                WellFormedness::IllFormed { goal, subgoal } => {
-                    out.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: span.clone().into(),
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                }
+                self.owner.scope(),
+                constraints_for(db, self.owner.into()),
+            );
+            let shape = normalized_ty.runtime_shape(db, assumptions);
+            use crate::analysis::ty::adt_def::RuntimeShape;
+            if shape == RuntimeShape::LimitExceeded {
+                out.push(
+                    TyLowerDiag::CompileTimeOnlyType {
+                        shape,
+                        span: span.clone().into(),
+                        ty: normalized_ty,
+                        position: "a field",
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if normalized_ty.contains_root_only_provider(db) {
+                out.push(
+                    TyLowerDiag::RootEffectTypeInValuePosition {
+                        span: span.clone().into(),
+                        ty: normalized_ty,
+                        position: "a field",
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if normalized_ty.contains_denied_primitive(db, Some(self.owner.scope())) {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: span.clone().into(),
+                    }
+                    .into(),
+                );
+                continue;
             }
         }
 
@@ -2196,6 +2595,33 @@ impl<'db> Diagnosable<'db> for AdtRef<'db> {
     }
 }
 
+impl crate::hir_def::KindBound {
+    /// Parameter bounds and where clauses check names in the same scope as lowering.
+    pub(crate) fn bound_diag<'db>(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        ty: TyId<'db>,
+        span: DynLazySpan<'db>,
+    ) -> Option<TyDiagCollection<'db>> {
+        let (bound, missing) = ty::ty_lower::resolve_kind_bound(db, scope, self);
+        if let Some(name) = missing {
+            return Some(
+                TyLowerDiag::KindParam {
+                    span,
+                    name,
+                    issue: KindParamIssue::Unbound,
+                }
+                .into(),
+            );
+        }
+        if ty.kind(db).does_match(&bound) {
+            return None;
+        }
+        Some(TyLowerDiag::InconsistentKindBound { span, ty, bound }.into())
+    }
+}
+
 impl<'db> GenericParamOwner<'db> {
     pub fn diags_params_defined_in_parent(
         self,
@@ -2240,11 +2666,19 @@ impl<'db> GenericParamOwner<'db> {
     }
 
     pub fn diags_const_param_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        self.diags_const_param_types_in(db, self.params(db))
+    }
+
+    pub(crate) fn diags_const_param_types_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        params: impl IntoIterator<Item = GenericParamView<'db>>,
+    ) -> Vec<TyDiagCollection<'db>> {
         use ty::ty_def::{InvalidCause, TyData};
 
         let mut out = Vec::new();
         let param_set = ty::ty_lower::collect_generic_params(db, self);
-        for view in self.params(db) {
+        for view in params {
             let GenericParam::Const(c) = view.param else {
                 continue;
             };
@@ -2252,15 +2686,22 @@ impl<'db> GenericParamOwner<'db> {
                 continue;
             };
             let span = view.span().into_const_param().ty();
-            let mut source_diags = collect_ty_lower_errors(
+            let errors = check_written_ty(
                 db,
                 self.scope(),
                 hir_ty,
                 span.clone(),
                 generic_param_owner_assumptions(db, self.scope()),
+                ConstBodyLowering::Eager,
             );
-            if !source_diags.is_empty() {
-                out.append(&mut source_diags);
+            if !errors.is_empty() {
+                out.extend(errors);
+                continue;
+            }
+            // A part whose bounds don't hold is reported with the item's
+            // written types, before what the type is: a projection whose impl
+            // doesn't apply stays unresolved, and no parameter has that type.
+            if written_type_bounds(db, self.into()).is_ill_formed(hir_ty) {
                 continue;
             }
             if let Some(ty) = param_set.param_by_original_idx(db, view.idx) {
@@ -2268,6 +2709,22 @@ impl<'db> GenericParamOwner<'db> {
                     TyData::Invalid(cause) => Some(cause.clone()),
                     TyData::ConstTy(ct) => match ct.ty(db).data(db) {
                         TyData::Invalid(cause) => Some(cause.clone()),
+                        _ if ty::normalize::normalize_ty(
+                            db,
+                            ct.ty(db),
+                            self.scope(),
+                            generic_param_owner_assumptions(db, self.scope()),
+                        )
+                        .contains_denied_primitive(db, Some(self.scope())) =>
+                        {
+                            out.push(
+                                TyLowerDiag::GpuU64RequiresCapability {
+                                    span: span.clone().into(),
+                                }
+                                .into(),
+                            );
+                            None
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -2337,22 +2794,10 @@ impl<'db> GenericParamOwner<'db> {
             let Some(ty) = param_set.param_by_original_idx(db, view.idx) else {
                 continue;
             };
-            let actual = ty.kind(db);
-
             for (i, bound) in tp.bounds.iter().enumerate() {
                 if let TypeBound::Kind(Partial::Present(kb)) = bound {
-                    let expected = lower_hir_kind_local(kb);
-                    if !actual.does_match(&expected) {
-                        let span = view.span().into_type_param().bounds().bound(i).kind_bound();
-                        out.push(
-                            TyLowerDiag::InconsistentKindBound {
-                                span: span.into(),
-                                ty,
-                                bound: expected,
-                            }
-                            .into(),
-                        );
-                    }
+                    let span = view.span().into_type_param().bounds().bound(i).kind_bound();
+                    out.extend(kb.bound_diag(db, self.scope(), ty, span.into()));
                 }
             }
         }
@@ -2362,7 +2807,7 @@ impl<'db> GenericParamOwner<'db> {
 
     pub fn diags_trait_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower;
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::{check_trait_requirements, explicit_trait_ref_arg_count};
 
         let mut out = Vec::new();
         let param_set = ty::ty_lower::collect_generic_params(db, self);
@@ -2406,39 +2851,27 @@ impl<'db> GenericParamOwner<'db> {
                         out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
                     }
                     Ok(inst) => {
-                        let expected = inst.def(db).self_param(db).kind(db);
-                        if !expected.does_match(subject.kind(db)) {
-                            out.push(
-                                TraitConstraintDiag::TraitArgKindMismatch {
-                                    span: span.clone(),
-                                    expected: expected.clone(),
-                                    actual: subject,
-                                }
-                                .into(),
-                            );
-                        }
-
+                        out.extend(self_defined_assoc_ty_diags(
+                            db,
+                            inst,
+                            span.clone().into(),
+                            scope,
+                            param_env(db, self.into()),
+                        ));
                         if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                             continue;
                         }
 
-                        match check_trait_inst_wf(
-                            db,
-                            ty::trait_resolution::TraitSolveCx::new(db, scope)
-                                .with_assumptions(param_env(db, self.into())),
-                            inst,
-                        ) {
-                            WellFormedness::WellFormed => {}
-                            WellFormedness::IllFormed { goal, .. } => out.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: None,
-                                    required_by: None,
-                                }
-                                .into(),
-                            ),
-                        }
+                        out.extend(
+                            check_trait_requirements(
+                                db,
+                                ty::trait_resolution::TraitSolveCx::new(db, scope)
+                                    .with_assumptions(param_env(db, self.into())),
+                                inst,
+                                explicit_trait_ref_arg_count(db, *tr),
+                            )
+                            .diag(db, span.into(), false),
+                        );
                     }
                     Err(error) => {
                         out.extend(trait_bound_lowering_diag(
@@ -2489,6 +2922,80 @@ impl<'db> GenericParamView<'db> {
     }
 }
 
+impl<'db> GenericParamOwner<'db> {
+    fn diags_kind_params(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        use rustc_hash::FxHashSet;
+
+        let mut out = Vec::new();
+        let params_list = self.params_list(db);
+        let kind_params = params_list.kind_params(db);
+        if kind_params.is_empty() {
+            return out;
+        }
+        let allowed_owner = matches!(
+            self,
+            GenericParamOwner::Trait(_) | GenericParamOwner::ImplTrait(_)
+        );
+        let ordinary_names: FxHashSet<_> = params_list
+            .data(db)
+            .iter()
+            .filter_map(|p| p.name().to_opt())
+            .collect();
+        let mut seen_names = FxHashSet::default();
+        let param_set = crate::analysis::ty::ty_lower::collect_generic_params(db, self);
+        let offset = param_set.offset_to_explicit_params_position(db);
+        let mut header_uses = FxHashSet::default();
+        for param in &param_set.params(db)[offset..] {
+            param.kind(db).collect_kind_params(&mut header_uses);
+        }
+
+        for (ord, kp) in kind_params.iter().enumerate() {
+            let span: DynLazySpan<'db> = self.params_span().param(kp.ast_idx(ord)).into();
+            if !allowed_owner || kp.ordinary_before != 0 {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                continue;
+            }
+            let Some(name) = kp.name.to_opt() else {
+                continue;
+            };
+            let kind_param = crate::analysis::ty::ty_def::KindParam {
+                scope: self.scope(),
+                idx: ord,
+                name,
+            };
+            let issue = match name.data(db).as_str() {
+                "Constraint" | "shape" | "const" | "kind" | "Self" => KindParamIssue::Reserved,
+                _ if !seen_names.insert(name) => KindParamIssue::Duplicate,
+                _ if ordinary_names.contains(&name) => KindParamIssue::ConflictsWithParam,
+                _ if !header_uses.contains(&kind_param) => KindParamIssue::Unused,
+                _ => continue,
+            };
+            out.push(TyLowerDiag::KindParam { span, name, issue }.into());
+        }
+        if let GenericParamOwner::Trait(t) = self {
+            let mut self_uses = FxHashSet::default();
+            t.self_param(db)
+                .kind(db)
+                .collect_kind_params(&mut self_uses);
+            for (ord, kp) in kind_params.iter().enumerate() {
+                if let Some(name) = kp.name.to_opt() {
+                    let kind_param = crate::analysis::ty::ty_def::KindParam {
+                        scope: self.scope(),
+                        idx: ord,
+                        name,
+                    };
+                    if self_uses.contains(&kind_param) {
+                        let span: DynLazySpan<'db> =
+                            self.params_span().param(kp.ast_idx(ord)).into();
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2497,6 +3004,7 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
         out.extend(self.diags_check_duplicate_names(db));
         out.extend(self.diags_const_param_types(db));
         out.extend(self.diags_params_defined_in_parent(db));
+        out.extend(self.diags_kind_params(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
         out.extend(self.diags_non_trailing_defaults(db));
@@ -2540,10 +3048,12 @@ impl<'db> Diagnosable<'db> for Func<'db> {
         out.extend(self.diags_return(db));
         out.extend(self.diags_effects(db));
         out.extend(self.diags_export(db));
+        out.extend(self.diags_foreign_compile_time_types(db));
         out.extend(self.diags_native_signature(db));
         out.extend(self.diags_variadic(db));
         out.extend(self.diags_view_types(db));
         out.extend(self.diags_state_only_types(db));
+        out.extend(self.diags_root_effect_types(db));
 
         for pred in WhereClauseOwner::Func(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
@@ -2555,10 +3065,10 @@ impl<'db> Diagnosable<'db> for Func<'db> {
             && let Some(func_def) = self.as_callable(db)
             && let Some(self_ty) = impl_.admissible_inherent_impl_ty(db)
         {
-            let ingot = self.top_mod(db).ingot(db);
+            let view = self.top_mod(db).ingot_view(db);
             for cand in probe_method(
                 db,
-                ingot,
+                view,
                 MethodProbe {
                     receiver: self_ty,
                     assumptions: param_env(db, impl_.into()),
@@ -2592,15 +3102,27 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
         let assumptions = constraints_for(db, self.into());
         for assoc in self.assoc_consts(db) {
             if let Some(hir_ty) = assoc.hir_ty(db) {
-                out.extend(ty::ty_error::collect_hir_ty_diags(
+                let ty_diags = check_written_ty(
                     db,
                     self.scope(),
                     hir_ty,
                     assoc.span().ty(),
                     assumptions,
-                ));
+                    ConstBodyLowering::Eager,
+                );
+                if !ty_diags.is_empty() {
+                    out.extend(ty_diags);
+                } else if let Some(ty) = assoc.ty(db) {
+                    let normalized = ty::normalize::normalize_ty(db, ty, self.scope(), assumptions);
+                    out.extend(ty::ty_check::const_type_diag(
+                        db,
+                        assoc.span().ty().into(),
+                        normalized,
+                    ));
+                }
             }
         }
+        out.extend(self.diags_duplicate_members(db));
         out.extend(self.diags_assoc_defaults(db));
         out.extend(self.diags_access_defaults(db));
         out.extend(self.diags_assoc_type_bounds(db));
@@ -2621,6 +3143,9 @@ impl<'db> Diagnosable<'db> for Impl<'db> {
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_preconditions(db);
         out.extend(self.diags_assoc_consts(db));
+        for pred in WhereClauseOwner::Impl(self).clause(db).predicates(db) {
+            out.extend(pred.diags(db));
+        }
         out.extend(GenericParamOwner::Impl(self).diags(db));
         out
     }
@@ -2631,43 +3156,94 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_header_trait_ref_args(db);
+        let is_pending_derive = self.is_pending_derive(db);
 
-        // Early path/domain/WF checks; bail out on errors to avoid noisy follow-ups
+        // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
+        // while still checking where-clauses and generic parameters.
         let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
         out.extend(validity_diags);
-        let Some(implementor) = implementor_opt else {
-            return out;
-        };
-
-        // The effects of a `drop` are diagnosed as such, not as bounds the
-        // trait's method lacks.
-        match self.drop_with_effects(db, implementor) {
-            Some(func) => out.push(
-                ty::diagnostics::ImplDiag::DropEffects {
-                    primary: func.span().effects().into(),
+        if let Some(implementor) = implementor_opt {
+            if !ty::scope_allows_all_primitives(db, self.scope())
+                && ty::normalize::normalize_ty(
+                    db,
+                    implementor.self_ty(db),
+                    self.scope(),
+                    constraints_for(db, self.into()),
+                )
+                .contains_denied_primitive(db, Some(self.scope()))
+            {
+                out.push(
+                    TyLowerDiag::GpuU64RequiresCapability {
+                        span: self.span().ty().into(),
+                    }
+                    .into(),
+                );
+            }
+            out.extend(self.diags_blanket_copy(db, implementor));
+            out.extend(self.diags_view_copy(db, implementor));
+            out.extend(self.diags_state_only_copy(db, implementor));
+            out.extend(self.diags_drop(db, implementor));
+            out.extend(self.diags_compiler_implemented_trait(db, implementor));
+            out.extend(self.diags_unsafe_impl(db, implementor));
+            if !is_pending_derive {
+                // The effects of a `drop` are diagnosed as such, not as bounds the
+                // trait's method lacks.
+                match self.drop_with_effects(db, implementor) {
+                    Some(func) => out.push(
+                        ty::diagnostics::ImplDiag::DropEffects {
+                            primary: func.span().effects().into(),
+                        }
+                        .into(),
+                    ),
+                    None => out.extend(implementor.diags_method_conformance(db)),
                 }
-                .into(),
-            ),
-            None => out.extend(implementor.diags_method_conformance(db)),
+                out.extend(self.diags_copy_fields(db, implementor));
+                out.extend(self.diags_pin(db, implementor));
+                out.extend(self.diags_trait_ref_and_wf(db));
+                out.extend(self.diags_assoc_types_wf(db));
+                out.extend(self.diags_assoc_types(db));
+                out.extend(self.diags_super_trait_shapes(db, implementor));
+                out.extend(self.diags_access_items(db));
+                out.extend(self.diags_assoc_types_bounds(db));
+                out.extend(self.diags_missing_assoc_consts(db));
+                out.extend(self.diags_assoc_consts(db));
+                out.extend(self.diags_assoc_const_evaluability(db));
+            }
+        } else if !is_pending_derive && lower_impl_trait_header(db, self).is_some() {
+            // Even when header validation fails, a registered impl can still
+            // mark projections as divergent and suppress use-site limit errors;
+            // report any divergent associated types here so the error is never
+            // lost.
+            out.extend(self.diags_divergent_assoc_types(db));
         }
-        out.extend(self.diags_blanket_copy(db, implementor));
-        out.extend(self.diags_view_copy(db, implementor));
-        out.extend(self.diags_state_only_copy(db, implementor));
-        out.extend(self.diags_copy_fields(db, implementor));
-        out.extend(self.diags_drop(db, implementor));
-        out.extend(self.diags_compiler_implemented_trait(db, implementor));
-        out.extend(self.diags_pin(db, implementor));
-        out.extend(self.diags_unsafe_impl(db, implementor));
-        out.extend(self.diags_trait_ref_and_wf(db));
-        out.extend(self.diags_assoc_types_wf(db));
-        out.extend(self.diags_assoc_types(db));
-        out.extend(self.diags_super_trait_shapes(db, implementor));
-        out.extend(self.diags_access_items(db));
-        out.extend(self.diags_assoc_types_bounds(db));
-        out.extend(self.diags_missing_assoc_consts(db));
-        out.extend(self.diags_assoc_consts(db));
-        out.extend(self.diags_assoc_const_evaluability(db));
+        for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
+            out.extend(pred.diags(db));
+        }
+        if !is_pending_derive {
+            out.extend(self.diags_duplicate_members(db));
+        }
         out.extend(GenericParamOwner::ImplTrait(self).diags(db));
         out
+    }
+}
+
+fn diags_duplicate_names<'db>(
+    items: impl IntoIterator<Item = (IdentId<'db>, DynLazySpan<'db>)>,
+    out: &mut Vec<TyDiagCollection<'db>>,
+) {
+    let mut seen: FxHashMap<IdentId<'db>, DynLazySpan<'db>> = FxHashMap::default();
+    for (name, span) in items {
+        if let Some(first) = seen.get(&name) {
+            out.push(
+                TraitLowerDiag::DuplicateMember {
+                    primary: span,
+                    conflict_with: first.clone(),
+                    name,
+                }
+                .into(),
+            );
+        } else {
+            seen.insert(name, span);
+        }
     }
 }

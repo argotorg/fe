@@ -1,6 +1,5 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 27
 expression: diags
 input_file: fixtures/ty_check/effect_clause_suggestions.fe
 ---
@@ -26,8 +25,8 @@ error[8-0036]: missing effect `RawStorage` required by `raw`
 32 │     unsafe { raw() }
    │              ^^^^^ `raw` requires effect `RawStorage` to be in scope
    │
-   = require it in this function's signature with `uses (storage: RawStorage)`, so that its callers provide it
-   = or provide it to a block of this function with `with (RawStorage = value) { .. }`
+   = require `RawStorage` in the enclosing `uses` clause
+   = or provide `RawStorage` locally in a `with` block
 
 error[8-0116]: contract field `total` is not in this handler's `uses`
    ┌─ effect_clause_suggestions.fe:26:13

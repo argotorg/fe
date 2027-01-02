@@ -1,0 +1,29 @@
+trait Transform {
+    type Out: * -> *
+}
+
+fn qualified<S: Transform, K>(_ x: own S::Out<K>) -> <S as Transform>::Out<K> {
+    x
+}
+
+fn short<S: Transform, K>(_ x: own <S as Transform>::Out<K>) -> S::Out<K> {
+    x
+}
+
+struct Pair<K> { left: K, right: K }
+struct Signal {}
+impl Transform for Signal {
+    type Out = Pair
+}
+
+fn concrete(_ x: own <Signal as Transform>::Out<u32>) -> Pair<u32> {
+    x
+}
+
+struct Fixed<const N: usize, T> { v: T }
+
+fn deferred<S: Transform, const N: usize>(
+    _ x: own <S as Transform>::Out<Fixed<{N + 1}, u8>>
+) -> S::Out<Fixed<{N + 1}, u8>> {
+    x
+}

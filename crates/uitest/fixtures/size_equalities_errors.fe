@@ -1,0 +1,26 @@
+trait Shape {
+    const SIZE: usize
+}
+fn same<const A: usize, const B: usize>() where A == B {}
+fn expect<S: Shape, const N: usize>() where S::SIZE == N {}
+
+fn unrelated<S: Shape, T: Shape, const N: usize>() where S::SIZE == N {
+    expect<T, N>()
+}
+fn disconnected<const A: usize, const B: usize, const C: usize>() where A == B, B == A {
+    same<A, C>()
+}
+fn false_at_use() {
+    same<2, 3>()
+}
+
+fn require_size<S: Shape, const A: usize, const B: usize>() where S::SIZE == A, A == B {}
+fn unrelated_substitution<S: Shape, T: Shape, const X: usize, const Y: usize>()
+    where S::SIZE == X, T::SIZE == Y {
+    require_size<T, Y, X>()
+}
+
+const fn valid_same_assoc<S: Shape>() -> bool where S::SIZE == S::SIZE {
+    true
+}
+fn assoc_identity_in_where<T: Shape>() where valid_same_assoc<T>() {}

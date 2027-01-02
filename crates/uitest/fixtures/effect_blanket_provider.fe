@@ -1,0 +1,47 @@
+trait Access<H> {
+    const fn get(self) -> u32
+}
+
+impl<H> Access<H> for H {
+    const fn get(self) -> u32 { 3 }
+}
+
+const fn read<H>() -> u32 uses (a: Access<H>) { a.get() }
+
+const fn concrete(_ value: bool) -> u32 {
+    with (Access<bool> = value) { read<bool>() }
+}
+
+const fn generic<H>(_ value: H) -> u32 {
+    with (Access<H> = value) { read<H>() }
+}
+
+const fn bounded<H: Access<H>>(_ value: H) -> u32 {
+    with (Access<H> = value) { read<H>() }
+}
+
+static_assert(concrete(true) == 3)
+static_assert(generic(42 as u32) == 3)
+static_assert(bounded(true) == 3)
+
+trait Price<H> {
+    const fn price(self) -> u32
+}
+
+impl Price<u32> for u32 {
+    const fn price(self) -> u32 { self }
+}
+
+const fn total<H>() -> u32 uses (a: Access<H>, p: Price<u32>) {
+    a.get() + p.price()
+}
+
+const fn nested<H>(_ value: H) -> u32 {
+    with (Access<H> = value, Price<u32> = 7 as u32) {
+        let before = total<H>()
+        let inside = with (Price<u32> = 11 as u32) { total<H>() }
+        before + inside + total<H>()
+    }
+}
+
+static_assert(nested(true) == 34)

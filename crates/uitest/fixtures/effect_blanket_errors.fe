@@ -1,0 +1,13 @@
+trait Access<H> {
+    const fn get(self) -> u32
+}
+impl<H> Access<H> for H {
+    const fn get(self) -> u32 { 3 }
+}
+const fn read<H>() -> u32 uses (a: Access<H>) { a.get() }
+const fn wrong_key(_ value: bool) -> u32 {
+    with (Access<bool> = value) { read<u32>() }
+}
+const fn wrong_provider(_ value: bool) -> u32 {
+    with (Access<u32> = value) { read<u32>() }
+}

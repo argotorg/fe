@@ -1,0 +1,22 @@
+trait K {
+    const V: usize
+}
+trait F<const N: usize = { 1 / Self::V }>: K {}
+struct Z {}
+impl K for Z {
+    const V: usize = 0
+}
+struct Req<G: (Constraint)> {}
+enum Hold<P: * -> Constraint> {
+    Empty,
+    Bad(Req<P<Z>>),
+}
+
+fn make_empty<P: * -> Constraint>() -> Hold<P> {
+    Hold::Empty
+}
+
+#[test]
+fn enum_subst_divzero() {
+    let _h: Hold<trait F> = make_empty<trait F>()
+}

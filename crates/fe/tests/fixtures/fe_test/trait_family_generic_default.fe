@@ -1,0 +1,24 @@
+trait Add0<const N: usize, const M: usize = { N + 0 }> {}
+struct Fam<P: * -> Constraint> {}
+trait Tag {
+    const fn v() -> u256
+}
+impl Tag for Fam<trait Add0<1>> {
+    const fn v() -> u256 { 2 }
+}
+impl Tag for Fam<trait Add0<2>> {
+    const fn v() -> u256 { 3 }
+}
+const fn via<P: * -> Constraint>() -> u256 where Fam<P>: Tag { Fam<P>::v() }
+const fn shifted<const K: usize>() -> u256 where Fam<trait Add0<K>>: Tag {
+    Fam<trait Add0<K>>::v()
+}
+
+#[test]
+fn a_family_is_named_as_written_after_substitution() {
+    assert(Fam<trait Add0<1>>::v() == 2)
+    assert(Fam<trait Add0<2>>::v() == 3)
+    assert(via<trait Add0<1>>() == 2)
+    assert(shifted<1>() == 2)
+    assert(shifted<2>() == 3)
+}

@@ -1,0 +1,24 @@
+// An application whose head normalizes through a projection is checked on
+// its normalized goal, matching `App<<S as P>::F, N>` with `struct Need<X: B>`,
+// while a generic parameter substituted in a struct field (`Hold<trait F>`)
+// is not re-checked on substitution.
+trait B {}
+trait F<R: B = Self> {}
+struct N {}
+struct Y {}
+impl B for Y {}
+struct Req<G: (Constraint)> {}
+struct Hold3<P: * -> Constraint> {
+    x: Req<P<N>>,
+}
+fn g(_ x: Hold3<trait F>) {}
+trait P {
+    type Fam: * -> Constraint
+}
+struct S {}
+impl P for S {
+    type Fam = trait F
+}
+type App<Q: * -> Constraint, A> = Req<Q<A>>
+type Bad = App<<S as P>::Fam, N>
+fn f(_ x: Bad) {}

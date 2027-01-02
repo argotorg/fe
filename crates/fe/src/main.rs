@@ -124,6 +124,9 @@ impl BuildBackend {
             Target::Wasm => {
                 Err("`target = \"wasm\"` in `fe.toml` requires the `wasm` feature".to_string())
             }
+            Target::Gpu => {
+                Err("`target = \"gpu\"` has no codegen backend yet; use `fe check`".to_string())
+            }
         }
     }
 
@@ -173,14 +176,7 @@ impl BuildBackend {
     /// Sets up a new compiler database to compile for this backend's target
     /// and platform, as [`BuildBackend::database`] does.
     pub fn configure(self, db: &mut DriverDataBase, profile: &str, recovery_mode: bool) {
-        db.compiler_options()
-            .set_recovery_mode(db)
-            .to(recovery_mode);
-        db.compilation_settings().set_profile(db).to(profile.into());
-        db.compilation_settings().set_target(db).to(self.target());
-        db.compilation_settings()
-            .set_platform(db)
-            .to(self.platform());
+        configure_database(db, profile, recovery_mode, self.target(), self.platform());
     }
 
     pub fn is_native(self) -> bool {
@@ -318,6 +314,11 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
+        /// Expected executions per deployment for EVM gas and code size decisions.
+        /// Use 0 to favor size or max to favor runtime gas. Defaults to -O 2
+        /// when supplied without an optimization level on a source build.
+        #[arg(long, value_name = "RUNS|max")]
+        optimize_runs: Option<codegen::RunsTarget>,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -336,9 +337,10 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         link_lib: Vec<String>,
         /// Size in bytes of the stack of a WebAssembly module, which holds the
-        /// frames of its calls (default: 1048576, 1 MiB). It is rounded up so
-        /// that the stack ends on a 64 KiB page boundary. Requires `--backend
-        /// wasm`.
+        /// frames of the calls in progress (default: 1048576, 1 MiB). A call
+        /// whose frame does not fit traps, so deep recursion that does not end
+        /// in tail calls may need more. It is rounded up so that the stack ends
+        /// on a 64 KiB page boundary. Requires `--backend wasm`.
         #[arg(long, value_name = "BYTES", value_parser = value_parser!(u32).range(1..))]
         wasm_stack_size: Option<u32>,
         /// Write a debugging report as a `.tar.gz` file (includes sources, IR, backend output, and bytecode artifacts).
@@ -768,6 +770,41 @@ fn workspace_target_error(conflict: TargetConflict) -> String {
     )
 }
 
+fn configure_database(
+    db: &mut DriverDataBase,
+    profile: &str,
+    recovery_mode: bool,
+    target: Target,
+    platform: Option<Platform>,
+) {
+    db.compiler_options()
+        .set_recovery_mode(db)
+        .to(recovery_mode);
+    db.compilation_settings().set_profile(db).to(profile.into());
+    db.compilation_settings().set_target(db).to(target);
+    db.compilation_settings().set_platform(db).to(platform);
+}
+
+fn check_target(
+    flag: Option<BuildBackend>,
+    path: &Utf8PathBuf,
+    ingot: Option<&str>,
+    standalone: bool,
+) -> (Target, Option<Platform>) {
+    if let Some(backend) = flag {
+        return (backend.target(), backend.platform());
+    }
+    let target = project_target(path, ingot, standalone)
+        .unwrap_or_else(|err| exit_with_error(&workspace_target_error(err)))
+        .unwrap_or_default();
+    let platform = if target == Target::Native {
+        Platform::host()
+    } else {
+        None
+    };
+    (target, platform)
+}
+
 /// The backend `--backend` names, or the one for the target in `fe.toml`.
 fn resolve_backend(
     flag: Option<BuildBackend>,
@@ -851,6 +888,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
+            optimize_runs,
             out_dir,
             profile,
             emit,
@@ -881,6 +919,7 @@ pub fn run(opts: &Options) {
                     metadata_path,
                     contract.as_deref(),
                     optimize.as_deref(),
+                    *optimize_runs,
                     &emit,
                     out_dir.as_ref(),
                     profile,
@@ -888,20 +927,21 @@ pub fn run(opts: &Options) {
                 );
                 return;
             }
-            let opt_level = match effective_opt_level(optimize.as_deref()) {
-                Ok(level) => level,
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    std::process::exit(1);
-                }
-            };
+            let optimization =
+                match build::optimization_settings(backend, optimize.as_deref(), *optimize_runs) {
+                    Ok(level) => level,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                };
             build(
                 path,
                 ingot.as_deref(),
                 *standalone,
                 contract.as_deref(),
                 backend,
-                opt_level,
+                optimization,
                 &emit,
                 NativeLink {
                     paths: link,
@@ -931,7 +971,7 @@ pub fn run(opts: &Options) {
                 path,
                 ingot.as_deref(),
                 *standalone,
-                resolve_backend(*backend, path, ingot.as_deref(), *standalone),
+                check_target(*backend, path, ingot.as_deref(), *standalone),
                 profile,
                 *dump_mir,
                 (*report).then_some(report_out),

@@ -1,0 +1,9 @@
+---
+source: crates/hir/tests/frontend/module_references.rs
+expression: output
+input_file: test_files/module_references/trait_family.fe
+---
+11: `Inside` -> trait_family::hidden::Inside
+11: `Secret` -> trait_family::hidden::Secret
+14: `Fam` -> trait_family::Fam
+14: `HasItem` -> trait_family::HasItem

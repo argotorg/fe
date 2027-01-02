@@ -1,0 +1,126 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_nonfinal_segment_args.fe
+---
+error[2-0002]: `Tr` is not found
+   ┌─ trait_family_nonfinal_segment_args.fe:55:31
+   │
+55 │ type TypeSeg = Fam<trait S<>::Tr>
+   │                               ^^ `Tr` is not found
+
+error[2-0002]: `Tr` is not found
+   ┌─ trait_family_nonfinal_segment_args.fe:56:32
+   │
+56 │ type AliasSeg = Fam<trait A<>::Tr>
+   │                                ^^ `Tr` is not found
+
+error[2-0002]: `Tr` is not found
+   ┌─ trait_family_nonfinal_segment_args.fe:57:35
+   │
+57 │ type TraitSeg = Fam<trait Base<>::Tr>
+   │                                   ^^ `Tr` is not found
+
+error[2-0003]: `hidden` is not visible
+   ┌─ trait_family_nonfinal_segment_args.fe:51:44
+   │
+17 │     mod hidden {
+   │         ------ `hidden` is defined here
+   ·
+51 │ fn private_mod_empty(_ x: Fam<trait outer::hidden<>::Tr>) {}
+   │                                            ^^^^^^ `hidden` is not visible
+
+error[2-0011]: incorrect number of generic arguments for `m`; expected 0, given 1
+   ┌─ trait_family_nonfinal_segment_args.fe:42:30
+   │
+42 │ type NonEmptyMod = Fam<trait m<u8>::Tr>
+   │                              ^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `self`; expected 0, given 1
+   ┌─ trait_family_nonfinal_segment_args.fe:43:31
+   │
+43 │ type NonEmptySelf = Fam<trait self<u8>::RootTr>
+   │                               ^^^^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `ingot`; expected 0, given 1
+   ┌─ trait_family_nonfinal_segment_args.fe:44:32
+   │
+44 │ type NonEmptyIngot = Fam<trait ingot<u8>::RootTr>
+   │                                ^^^^^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `core`; expected 0, given 1
+   ┌─ trait_family_nonfinal_segment_args.fe:45:31
+   │
+45 │ type NonEmptyCore = Fam<trait core<u8>::functional::Fn<(u8,), Out = u8>>
+   │                               ^^^^ expected 0 arguments, but 1 were given
+
+error[2-0011]: incorrect number of generic arguments for `super`; expected 0, given 1
+   ┌─ trait_family_nonfinal_segment_args.fe:63:43
+   │
+63 │     type SuperNonEmpty = super::Fam<trait super<u8>::RootTr>
+   │                                           ^^^^^ expected 0 arguments, but 1 were given
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_nonfinal_segment_args.fe:50:72
+   │
+50 │ type EmptyModBindings = Fam<trait m<>::HasItem<NoSuch = u8, Item = u8, Item = u16>>
+   │                                                             ----       ^^^^ `Item` is bound again here
+   │                                                             │
+   │                                                             `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_nonfinal_segment_args.fe:50:48
+   │
+50 │ type EmptyModBindings = Fam<trait m<>::HasItem<NoSuch = u8, Item = u8, Item = u16>>
+   │                                                ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_nonfinal_segment_args.fe:35:5
+   │
+29 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+35 │     require<Fam<trait m<>::Tr>>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait Tr>` doesn't implement `Unimplemented`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_nonfinal_segment_args.fe:36:5
+   │
+29 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+36 │     require<Fam<trait self<>::RootTr>>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait RootTr>` doesn't implement `Unimplemented`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_nonfinal_segment_args.fe:37:5
+   │
+29 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+37 │     require<Fam<trait ingot<>::RootTr>>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait RootTr>` doesn't implement `Unimplemented`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_nonfinal_segment_args.fe:38:5
+   │
+29 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+38 │     require<Fam<trait core<>::functional::Fn<(u8,), Out = u8>>>()
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait Fn<(ref u8), Out = u8>>` doesn't implement `Unimplemented`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_nonfinal_segment_args.fe:61:9
+   │
+29 │ fn require<X: Unimplemented>() {}
+   │               ------------- required by this bound on `require`
+   ·
+61 │         super::require<super::Fam<trait super<>::RootTr>>()
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait RootTr>` doesn't implement `Unimplemented`
+
+error[6-0039]: `Step` grants `mut` where it is named at `ref`
+   ┌─ trait_family_nonfinal_segment_args.fe:49:58
+   │
+49 │ type EmptyModShape = Fam<trait m<>::HasShape<Step<ref> = mut u8>>
+   │                                                          ^^^^^^ a shape's accesses are at most its mode: bind `Step<mut>` for a `mut` access

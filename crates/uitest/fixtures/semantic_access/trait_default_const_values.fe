@@ -1,0 +1,37 @@
+// A trait's default constant typed by an associated type is a value of the
+// type the implementation binds.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+}
+
+trait Signed {
+    type X
+    const NEG: Self::X = -(3 as i8)
+}
+
+struct A {}
+
+impl Typed for A {
+    type X = u256
+}
+
+impl Signed for A {
+    type X = i8
+}
+
+fn value() -> u256 {
+    A::D
+}
+
+fn neg() -> i8 {
+    A::NEG
+}
+
+fn generic<T: Typed>() -> T::X {
+    T::D
+}
+
+fn uses_generic() -> u256 {
+    generic<A>()
+}

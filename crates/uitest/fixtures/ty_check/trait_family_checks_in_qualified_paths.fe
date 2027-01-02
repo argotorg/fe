@@ -1,0 +1,31 @@
+mod hidden {
+    trait Secret {}
+}
+trait HasItem {
+    type Item
+}
+trait D2<P: * -> Constraint> {
+    type Out
+}
+struct S {}
+impl<P: * -> Constraint> D2<P> for S {
+    type Out = u8
+}
+trait Marker {}
+trait Rel<T> {}
+
+// Faults and visibility of a family in the trait of a qualified path are
+// reported uniformly across signatures, alias bodies, `where` subjects,
+// and local annotations, matching ordinary written types.
+fn q_param(_ x: <S as D2<trait hidden::Secret>>::Out) {}
+type QAlias = <S as D2<trait hidden::Secret>>::Out
+type QAliasUnknown = <S as D2<trait HasItem<NoSuch = u8>>>::Out
+type QAliasDup = <S as D2<trait HasItem<Item = u8, Item = u16>>>::Out
+fn q_where() where <S as D2<trait hidden::Secret>>::Out: Marker {}
+fn q_local() {
+    let _: <S as D2<trait hidden::Secret>>::Out = panic_val()
+    let _: <S as D2<trait HasItem<NoSuch = u8>>>::Out = panic_val()
+    let _: <S as D2<trait HasItem<Item = u8, Item = u16>>>::Out = panic_val()
+}
+fn panic_val<T>() -> T { loop {} }
+type QCycle = <S as D2<trait Rel<QCycle>>>::Out

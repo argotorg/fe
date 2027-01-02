@@ -1,0 +1,8 @@
+// The default of a const parameter may not name an item of the trait it is a
+// default for, whatever the type of an earlier parameter is.
+trait Tr<const N: <One as Tr<1>>::Item, const M: usize = { Self::C }> {
+    type Item
+    const C: usize
+}
+
+struct One {}

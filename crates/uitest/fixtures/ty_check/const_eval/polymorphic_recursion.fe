@@ -1,0 +1,5 @@
+fn grow<T>(_ x: T) -> usize {
+    grow((x, true))
+}
+
+type Bad = [u8; grow(true)]

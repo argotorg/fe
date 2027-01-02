@@ -1,0 +1,28 @@
+mod m {
+    pub fn identity(_ h: Type<* -> *>) -> Type<* -> *> {
+        h
+    }
+
+    pub fn tree(_ t: Type, _ n: usize) -> Type {
+        t
+    }
+}
+
+type T = m::tree(u256, 0)
+
+fn check(_ x: T) -> u256 {
+    x
+}
+
+fn f(_ x: Type<Constraint -> *>) {}
+fn g(_ x: Type<(Constraint) -> *>) {}
+
+struct Wrapper<A> {
+    value: A,
+}
+
+type Wrapped = m::identity(Wrapper)<u256>
+
+fn unwrap(_ x: Wrapped) -> u256 {
+    x.value
+}

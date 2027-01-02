@@ -10,6 +10,7 @@ pub enum SemanticVerifyError {
     MissingSemanticLocal(SLocalId),
     DuplicateSemanticEntryLocal(SLocalId),
     DuplicateSemanticVariantCase(VariantIndex),
+    DuplicateSemanticSwitchKey,
 }
 
 pub fn verify_semantic_body<'db>(body: &SemanticBody<'db>) -> Result<(), SemanticVerifyError> {
@@ -56,6 +57,30 @@ pub fn verify_semantic_body<'db>(body: &SemanticBody<'db>) -> Result<(), Semanti
                 if body.block(target).is_none() {
                     return Err(SemanticVerifyError::MissingSemanticBlock(target));
                 }
+            }
+        }
+
+        if let STerminatorKind::SwitchInt {
+            value,
+            cases,
+            default,
+            ..
+        } = &block.terminator.kind
+        {
+            if body.local(value.value).is_none() {
+                return Err(SemanticVerifyError::MissingSemanticLocal(value.value));
+            }
+            let mut seen = FxHashSet::default();
+            for (key, target) in cases.iter().copied() {
+                if !seen.insert(key) {
+                    return Err(SemanticVerifyError::DuplicateSemanticSwitchKey);
+                }
+                if body.block(target).is_none() {
+                    return Err(SemanticVerifyError::MissingSemanticBlock(target));
+                }
+            }
+            if body.block(*default).is_none() {
+                return Err(SemanticVerifyError::MissingSemanticBlock(*default));
             }
         }
     }

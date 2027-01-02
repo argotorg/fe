@@ -1,8 +1,8 @@
 use crate::{
     analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
     hir_def::{
-        Body, Contract, Expr, ExprId, Func, IdentId, ModeMarker, Partial, Pat, PatId, Stmt, StmtId,
-        TypeId as HirTypeId, scope_graph::ScopeId,
+        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, Mod, ModeMarker, Partial,
+        Pat, PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -14,14 +14,16 @@ use cranelift_entity::{PrimaryMap, SecondaryMap};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
+use std::collections::BTreeMap;
 use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
 use super::{
-    BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
-    TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
-    stmt::ForLoopPlan,
+    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, PathFormedTypes,
+    SemanticExprLowering, SumShapeOp, TyChecker, TypedBody, TypedBodyTables, ValuePathRef,
+    callable::EffectProviderSpecialization, const_requirements::PathRequirements,
+    stmt::ForLoopPlan, written_type_bounds,
 };
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -37,12 +39,12 @@ use crate::analysis::{
         corelib::resolve_lib_type_path,
         drop_glue::implements_drop,
         effects::{
-            EffectKeyKind,
+            EffectForwarder, EffectKeyKind,
             elaborate::{build_pattern_from_requirement_decl, seed_forwarder_from_requirement},
             model::EffectRequirementDecl,
             rows::{RowComponent, RowComponentRequirement, expand_rows},
         },
-        evidence::prove,
+        evidence::prove_reporting,
         fold::{TyFoldable, TyFolder},
         normalize::normalize_ty,
         provider::AddressSpace,
@@ -138,6 +140,7 @@ pub(crate) fn func_row_components<'db>(
 }
 
 pub(crate) struct TyCheckEnv<'db> {
+    pub(super) pending_dependency: Option<String>,
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     owner_scope: ScopeId<'db>,
@@ -145,10 +148,12 @@ pub(crate) struct TyCheckEnv<'db> {
 
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+    rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+    type_construct_lowerings: BTreeMap<ExprId, super::TypeConstructLowering<'db>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
-    semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
+    semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
     closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
     resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
@@ -223,6 +228,8 @@ pub(crate) struct TyCheckEnv<'db> {
     /// Index expressions naming an entry of a collection whose elements are
     /// places (`core::ops::StateIndex`).
     place_entries: FxHashSet<ExprId>,
+    /// The expressions of type `!` typed as their context's type.
+    never_coercions: FxHashSet<ExprId>,
     /// The tuples that are unsafe splits (`check_unsafe_split`).
     unsafe_splits: FxHashSet<ExprId>,
     /// The tuples passed to product parameters, a part each.
@@ -234,6 +241,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The compound assignments that assign their operator method's result
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
+    rejected_effect_calls: FxHashSet<PendingEffectsTarget>,
     covered_providers: FxHashSet<ExprId>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
@@ -245,6 +253,14 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+    path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
+    pub(super) const_dependencies: Vec<TyId<'db>>,
+
+    /// The bounds of the alias parameters that resolving the body's paths
+    /// passed through, on their arguments, each with the span of the
+    /// expression or pattern whose path it is. They are checked once
+    /// inference has found the arguments it supplies.
+    path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -285,6 +301,14 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    pub(super) fn defer_for(
+        &mut self,
+        reason: crate::analysis::ty::trait_resolution::PendingReason,
+    ) {
+        self.pending_dependency
+            .get_or_insert_with(|| reason.message().into());
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -302,7 +326,9 @@ impl<'db> TyCheckEnv<'db> {
                 let assumptions = preds.extend_all_bounds(db);
                 (preds, assumptions)
             }
-            BodyOwner::AnonConstBody { .. } | BodyOwner::Const(_) => {
+            BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. } => {
                 let preds = const_body_assumptions(db, owner_scope);
                 let assumptions = preds.extend_all_bounds(db);
                 (preds, assumptions)
@@ -320,10 +346,13 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            pending_dependency: None,
+            rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             callables: SecondaryMap::new(),
-            semantic_expr_lowering: SecondaryMap::new(),
+            semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
@@ -333,7 +362,7 @@ impl<'db> TyCheckEnv<'db> {
             base_assumptions,
             signature: base_assumptions,
             assumptions: base_assumptions,
-            var_env: vec![BlockEnv::new(owner_scope, 0)],
+            var_env: vec![BlockEnv::new(owner_scope, 0, true)],
             binding_block_idx: FxHashMap::default(),
             closure_stack: Vec::new(),
             closure_expectations: FxHashMap::default(),
@@ -360,15 +389,20 @@ impl<'db> TyCheckEnv<'db> {
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
             place_entries: FxHashSet::default(),
+            never_coercions: FxHashSet::default(),
             unsafe_splits: FxHashSet::default(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
+            path_formed_types: FxHashMap::default(),
+            path_bounds: Vec::new(),
+            const_dependencies: Vec::new(),
         };
 
         env.enter_scope(body.expr(db));
@@ -385,7 +419,9 @@ impl<'db> TyCheckEnv<'db> {
                 env.input_bindings = bindings.inputs;
                 env.param_products = bindings.products;
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
+            | BodyOwner::AnonConstBody { .. } => {}
             BodyOwner::ContractInit { contract } => {
                 let Some(init) = contract.init(db) else {
                     return Ok(env);
@@ -440,13 +476,43 @@ impl<'db> TyCheckEnv<'db> {
     fn register_effect_bindings(&mut self, base_assumptions: PredicateListId<'db>) {
         match self.owner {
             BodyOwner::Func(func, mode) => self.register_func_effect_bindings(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.register_const_effect_bindings(const_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.register_const_effect_bindings(const_);
+                }
+            }
+            BodyOwner::ModGenerate { .. } | BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
             BodyOwner::ContractRecvArm { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
+        }
+    }
+
+    fn register_const_effect_bindings(&mut self, const_: Const<'db>) {
+        // Bind written witnesses even during error recovery. Only resolve_const_effects
+        // decides whether the declaration grants evaluation capabilities.
+        let site = EffectParamSite::Const(const_);
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            self.register_var_in_current_scope(
+                resolved_binding.requirement.binding_name,
+                LocalBinding::effect_param(&resolved_binding),
+            );
         }
     }
 
@@ -515,6 +581,7 @@ impl<'db> TyCheckEnv<'db> {
             )),
             BodyOwner::Func(_, _)
             | BodyOwner::Const(_)
+            | BodyOwner::ModGenerate { .. }
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::Closure { .. } => None,
         }
@@ -579,6 +646,10 @@ impl<'db> TyCheckEnv<'db> {
     fn effect_binding_scope(&self, site: EffectParamSite<'db>) -> ScopeId<'db> {
         match site {
             EffectParamSite::Func(func, _) => func.scope(),
+            EffectParamSite::Const(const_) => const_.scope(),
+            EffectParamSite::ModGenerate(mod_) => {
+                mod_.scope().parent(self.db).unwrap_or_else(|| mod_.scope())
+            }
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => contract.scope(),
@@ -643,12 +714,67 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    fn effect_site_quote_frame(&self, site: EffectParamSite<'db>) -> Option<usize> {
+        match site {
+            EffectParamSite::Func(func, _) => func.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Const(const_) => const_.scope().data(self.db).quote_frame_id,
+            EffectParamSite::ModGenerate(mod_) => mod_.scope().data(self.db).quote_frame_id,
+            EffectParamSite::Contract(contract)
+            | EffectParamSite::ContractInit { contract }
+            | EffectParamSite::ContractRecvArm { contract, .. } => {
+                contract.scope().data(self.db).quote_frame_id
+            }
+            EffectParamSite::Closure(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+        }
+    }
+
+    fn param_site_quote_frame(&self, site: ParamSite<'db>) -> Option<usize> {
+        match site {
+            ParamSite::Func(func) => func.scope().data(self.db).quote_frame_id,
+            ParamSite::ContractInit(contract) => contract.scope().data(self.db).quote_frame_id,
+            ParamSite::Closure(def) | ParamSite::ClosureEnv(def) => def
+                .body
+                .expr_quote_origin(self.db, def.expr)
+                .map(|o| o.frame_id)
+                .or_else(|| def.body.scope().data(self.db).quote_frame_id),
+            ParamSite::EffectField(effect_site) => self.effect_site_quote_frame(effect_site),
+        }
+    }
+
+    fn binding_quote_frame(&self, binding: LocalBinding<'db>) -> Option<usize> {
+        match binding {
+            LocalBinding::Local { pat, .. } => {
+                if let Partial::Present(Pat::Path(Partial::Present(pat_path), _)) =
+                    pat.data(self.db, self.body)
+                {
+                    pat_path.local_quote_origin(self.db).map(|o| o.frame_id)
+                } else {
+                    None
+                }
+            }
+            LocalBinding::Param { site, idx, .. } => {
+                if param_name(self.db, site, idx).is_some_and(|n| n.data(self.db) == "self") {
+                    None
+                } else {
+                    self.param_site_quote_frame(site)
+                }
+            }
+            LocalBinding::ParamPart { site, .. } => self.param_site_quote_frame(site),
+            LocalBinding::EffectParam { site, .. } => self.effect_site_quote_frame(site),
+        }
+    }
+
     fn register_var_in_current_scope(&mut self, name: IdentId<'db>, binding: LocalBinding<'db>) {
         let block_idx = self.current_block_idx();
+        let frame_id = self.binding_quote_frame(binding);
         self.var_env
             .last_mut()
             .expect("scope exists")
-            .register_var(name, binding);
+            .register_var(name, frame_id, binding);
         self.binding_block_idx.insert(binding, block_idx);
     }
 
@@ -708,7 +834,7 @@ impl<'db> TyCheckEnv<'db> {
             callable.set_mode(mode);
         }
         if let Some(SemanticExprLowering::Call { callable }) =
-            &mut self.semantic_expr_lowering[expr]
+            self.semantic_expr_lowering.get_mut(&expr)
         {
             callable.set_mode(mode);
         }
@@ -730,16 +856,61 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    pub(super) fn register_path_applications(
+    pub(super) fn register_type_construct_lowering(
         &mut self,
-        site: DynLazySpan<'db>,
-        applications: impl IntoIterator<Item = TyId<'db>>,
+        expr: ExprId,
+        lowering: super::TypeConstructLowering<'db>,
     ) {
+        self.type_construct_lowerings.insert(expr, lowering);
+    }
+
+    pub(super) fn register_path_requirements(
+        &mut self,
+        site_node: BodyPathSite<'db>,
+        site: DynLazySpan<'db>,
+        requirements: PathRequirements<'db>,
+    ) {
+        let PathRequirements {
+            applications,
+            bounds,
+            formed_types,
+        } = requirements;
         self.path_applications.extend(
             applications
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_bounds
+            .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+        self.register_path_formed_types(site_node, formed_types);
+    }
+
+    pub(super) fn register_path_formed_types(
+        &mut self,
+        site_node: BodyPathSite<'db>,
+        formed_types: Vec<TyId<'db>>,
+    ) {
+        if !formed_types.is_empty() {
+            let scope = self.scope();
+            self.path_formed_types
+                .entry(site_node)
+                .or_insert_with(|| PathFormedTypes {
+                    scope,
+                    types: Vec::new(),
+                })
+                .types
+                .extend(formed_types);
+        }
+    }
+
+    pub(super) fn take_path_formed_types(
+        &mut self,
+    ) -> FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>> {
+        std::mem::take(&mut self.path_formed_types)
+    }
+
+    pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {
+        std::mem::take(&mut self.path_bounds)
     }
 
     pub(super) fn register_for_loop_plan(&mut self, stmt: StmtId, plan: ForLoopPlan<'db>) {
@@ -754,8 +925,8 @@ impl<'db> TyCheckEnv<'db> {
 
     /// The `Option` or `Result` method `expr` calls on a sum shape.
     pub(super) fn sum_shape_op(&self, expr: ExprId) -> Option<SumShapeOp> {
-        match self.semantic_expr_lowering[expr] {
-            Some(SemanticExprLowering::SumShape { op, .. }) => Some(op),
+        match self.semantic_expr_lowering.get(&expr) {
+            Some(&SemanticExprLowering::SumShape { op, .. }) => Some(op),
             _ => None,
         }
     }
@@ -769,10 +940,7 @@ impl<'db> TyCheckEnv<'db> {
         expr: ExprId,
         lowering: SemanticExprLowering<'db>,
     ) {
-        if self.semantic_expr_lowering[expr]
-            .replace(lowering)
-            .is_some()
-        {
+        if self.semantic_expr_lowering.insert(expr, lowering).is_some() {
             panic!("semantic expr lowering is already registered for the given expr")
         }
     }
@@ -881,12 +1049,22 @@ impl<'db> TyCheckEnv<'db> {
             }
             BodyOwner::Const(const_) => {
                 let ty = const_.ty(self.db);
-                if ty.is_star_kind(self.db) {
+                if ty.is_star_kind(self.db)
+                    && !const_.hir_ty(self.db).is_some_and(|hir_ty| {
+                        written_type_bounds(self.db, const_.into()).is_ill_formed(hir_ty)
+                    })
+                {
                     ty
                 } else {
                     TyId::invalid(self.db, InvalidCause::Other)
                 }
             }
+            BodyOwner::ModGenerate { .. } => crate::core::meta::code_ty_for_kind(
+                self.db,
+                self.owner_scope,
+                crate::core::meta::CodeKind::Item,
+            )
+            .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other)),
             BodyOwner::AnonConstBody { expected, .. } => {
                 if expected.is_star_kind(self.db) {
                     expected
@@ -991,6 +1169,16 @@ impl<'db> TyCheckEnv<'db> {
         self.place_entries.insert(expr);
     }
 
+    /// Records whether `expr`, of type `!`, is typed as its context's type;
+    /// a new check of `expr` starts without.
+    pub(super) fn set_never_coercion(&mut self, expr: ExprId, coerced: bool) {
+        if coerced {
+            self.never_coercions.insert(expr);
+        } else {
+            self.never_coercions.remove(&expr);
+        }
+    }
+
     pub(super) fn register_builtin_op(&mut self, expr: ExprId, op: BuiltinOp) {
         self.builtin_ops.insert(expr, op);
     }
@@ -1076,6 +1264,10 @@ impl<'db> TyCheckEnv<'db> {
         &self.effect_env
     }
 
+    pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
+        self.rejected_effect_calls.insert(call);
+    }
+
     pub(super) fn call_effect_args_mut(
         &mut self,
         call_expr: ExprId,
@@ -1094,17 +1286,17 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(super) fn enter_scope(&mut self, block: ExprId) {
-        let new_scope = match block.data(self.db, self.body) {
-            Partial::Present(Expr::Block(..)) => ScopeId::Block(self.body, block),
-            _ => self.scope(),
+        let (new_scope, owns_scope) = match block.data(self.db, self.body) {
+            Partial::Present(Expr::Block(..)) => (ScopeId::Block(self.body, block), true),
+            _ => (self.scope(), false),
         };
 
-        let var_env = BlockEnv::new(new_scope, self.var_env.len());
+        let var_env = BlockEnv::new(new_scope, self.var_env.len(), owns_scope);
         self.var_env.push(var_env);
     }
 
     pub(super) fn enter_lexical_scope(&mut self) {
-        let var_env = BlockEnv::new(self.scope(), self.var_env.len());
+        let var_env = BlockEnv::new(self.scope(), self.var_env.len(), false);
         self.var_env.push(var_env);
     }
 
@@ -1302,15 +1494,16 @@ impl<'db> TyCheckEnv<'db> {
     /// Where a call checked now is: see `CallSite`.
     pub(super) fn call_site(&self) -> CallSite<'db> {
         CallSite {
+            scope: self.scope(),
             frames: self.effect_env.with_frames(),
             closure: self.closure_stack.last().map(|active| active.def),
         }
     }
 
     /// Resolves what follows at `site`, a deferred call's, until
-    /// `leave_call_site`: under its `with` blocks, in its closure's body. A
-    /// closure already checked gives its finished environment, whose row is
-    /// fixed.
+    /// `leave_call_site`: under its lexical scope, its `with` blocks, and in
+    /// its closure's body. A closure already checked gives its finished
+    /// environment, whose row is fixed.
     pub(super) fn enter_call_site(&mut self, site: &CallSite<'db>) {
         debug_assert!(
             site.closure.is_some() || self.closure_stack.is_empty(),
@@ -1329,11 +1522,14 @@ impl<'db> TyCheckEnv<'db> {
             let enclosing = std::mem::replace(&mut self.effect_env, env);
             self.late_closure = Some((def, enclosing));
         }
+        self.var_env
+            .push(BlockEnv::new(site.scope, self.var_env.len(), false));
         self.effect_env.reopen_with_frames(site.frames.clone());
     }
 
     pub(super) fn leave_call_site(&mut self) {
         self.effect_env.close_with_frames();
+        self.var_env.pop().unwrap();
         if let Some((def, enclosing)) = self.late_closure.take() {
             let env = std::mem::replace(&mut self.effect_env, enclosing);
             self.closure_envs.insert(def.expr, env);
@@ -1441,6 +1637,10 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.iter().nth_back(1).copied()
     }
 
+    pub(super) fn reject_expr_for_lowering(&mut self, expr: ExprId) {
+        self.rejected_exprs.insert(expr);
+    }
+
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
         self.expr_ty[expr] = Some(typed);
     }
@@ -1514,9 +1714,13 @@ impl<'db> TyCheckEnv<'db> {
     /// `pending_vars` map will be empty.
     pub(super) fn flush_pending_bindings(&mut self) {
         let block_idx = self.current_block_idx();
-        let var_env = self.var_env.last_mut().unwrap();
-        for (name, binding) in self.pending_vars.drain() {
-            var_env.register_var(name, binding);
+        let pending: Vec<_> = self.pending_vars.drain().collect();
+        for (name, binding) in pending {
+            let frame_id = self.binding_quote_frame(binding);
+            self.var_env
+                .last_mut()
+                .unwrap()
+                .register_var(name, frame_id, binding);
             self.binding_block_idx.insert(binding, block_idx);
         }
     }
@@ -1539,6 +1743,28 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn register_pending_method(&mut self, pending: PendingMethod<'db>) {
         self.deferred.push(DeferredTask::Method(pending))
+    }
+
+    /// The goals of the trait obligations that still wait.
+    pub(super) fn pending_obligation_goals(&self) -> Vec<TraitInstId<'db>> {
+        self.deferred
+            .iter()
+            .filter_map(|task| match task {
+                DeferredTask::Obligation(obligation) => Some(obligation.goal),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The retained type equalities that still wait.
+    pub(super) fn pending_type_equalities(&self) -> Vec<TypeEquality<'db>> {
+        self.deferred
+            .iter()
+            .filter_map(|task| match task {
+                DeferredTask::TypeEquality(equality) => Some(equality.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn register_pending_effects(&mut self, pending: PendingEffects<'db>) {
@@ -1567,7 +1793,7 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(callable) = &mut self.callables[expr] {
             *callable.effect_providers_mut() = providers.to_vec();
         }
-        if let Some(lowering) = &mut self.semantic_expr_lowering[expr] {
+        if let Some(lowering) = self.semantic_expr_lowering.get_mut(&expr) {
             *lowering.callable_mut().effect_providers_mut() = providers.to_vec();
         }
     }
@@ -1598,6 +1824,12 @@ impl<'db> TyCheckEnv<'db> {
         self.deferred.push(DeferredTask::Negation(pending))
     }
 
+    pub(super) fn take_pending_negation(&mut self, expr: ExprId) {
+        self.deferred.retain(
+            |task| !matches!(task, DeferredTask::Negation(pending) if pending.expr == expr),
+        );
+    }
+
     pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
         self.deferred.push(DeferredTask::TypeEquality(equality))
     }
@@ -1619,10 +1851,7 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
-        let mut prober = Prober {
-            table,
-            scope: self.scope(),
-        };
+        let mut prober = Prober::new(table, self.scope());
 
         self.expr_ty
             .values_mut()
@@ -1662,7 +1891,6 @@ impl<'db> TyCheckEnv<'db> {
 
         self.semantic_expr_lowering
             .values_mut()
-            .flatten()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(self.db, &mut prober));
         self.record_init_lowering
             .values_mut()
@@ -1679,21 +1907,26 @@ impl<'db> TyCheckEnv<'db> {
         for callable in self
             .semantic_expr_lowering
             .values_mut()
-            .flatten()
             .flat_map(SemanticExprLowering::callables_mut)
         {
-            callable.record_evidence(self.db, solve_cx);
+            callable.record_evidence(self.db, solve_cx, &mut prober.pending);
             callable.record_bound_evidence(self.db, solve_cx);
         }
         for plan in self.for_loop_plans.values_mut().flatten() {
             for call in &mut plan.calls {
-                call.callable.record_evidence(self.db, solve_cx);
+                call.callable
+                    .record_evidence(self.db, solve_cx, &mut prober.pending);
                 call.callable.record_bound_evidence(self.db, solve_cx);
             }
         }
         for const_ref in self.const_refs.values_mut().flatten() {
             if let ConstRef::TraitConst { use_, evidence, .. } = const_ref {
-                *evidence = prove(self.db, use_.solve_cx(self.db), use_.inst());
+                *evidence = prove_reporting(
+                    self.db,
+                    use_.solve_cx(self.db),
+                    use_.inst(),
+                    &mut prober.pending,
+                );
             }
             const_ref.record_bound_evidence(self.db);
         }
@@ -1730,14 +1963,20 @@ impl<'db> TyCheckEnv<'db> {
         );
 
         TypedBodyTables {
+            pending_dependency: self
+                .pending_dependency
+                .or_else(|| prober.pending.map(|reason| reason.message().to_owned())),
+            written_target_types: Vec::new(),
             body: Some(self.body),
             result_ty,
             signature,
             assumptions,
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
+            rejected_exprs: self.rejected_exprs,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
+            never_coercions: self.never_coercions,
             unsafe_splits: self.unsafe_splits,
             product_args: self.product_args,
             value_calls: self.value_calls,
@@ -1745,9 +1984,11 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: self.operator_assigns,
             matched_places: self.matched_places,
             inspected_places: self.inspected_places,
+            rejected_effect_calls: self.rejected_effect_calls,
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
+            type_construct_lowerings: self.type_construct_lowerings,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,
             closure_infos: self.closure_infos,
@@ -1766,6 +2007,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            const_dependencies: self.const_dependencies,
         }
         .into()
     }
@@ -1799,9 +2041,62 @@ impl<'db> TyChecker<'db> {
     pub(super) fn seed_effect_witnesses(&mut self) {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.seed_const_effect_witnesses(const_),
+            BodyOwner::ModGenerate { mod_, .. } => self.seed_mod_generate_effect_witnesses(mod_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.seed_const_effect_witnesses(const_);
+                }
+            }
+            BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
                 self.seed_contract_effect_witnesses();
+            }
+        }
+    }
+
+    fn seed_const_effect_witnesses(&mut self, const_: Const<'db>) {
+        self.seed_site_effect_witnesses(EffectParamSite::Const(const_), const_.scope());
+    }
+
+    fn seed_mod_generate_effect_witnesses(&mut self, mod_: Mod<'db>) {
+        let parent_scope = mod_.scope().parent(self.db).unwrap_or_else(|| mod_.scope());
+        self.seed_site_effect_witnesses(EffectParamSite::ModGenerate(mod_), parent_scope);
+    }
+
+    fn seed_site_effect_witnesses(&mut self, site: EffectParamSite<'db>, scope: ScopeId<'db>) {
+        let assumptions = self.env.base_assumptions();
+
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.env.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            let local_binding = LocalBinding::effect_param(&resolved_binding);
+            let provided = ProvidedEffect {
+                origin: EffectOrigin::Param(local_binding),
+                ty: EffectEnvView::new(site)
+                    .visible_effect_binding_ty(self.db, idx)
+                    .unwrap_or_else(|| self.env.lookup_binding_ty(&local_binding)),
+                is_mut: local_binding.is_mut(),
+            };
+
+            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
+                && let Some(forwarder) =
+                    seed_forwarder_from_requirement(self, &req, provided, scope, assumptions)
+            {
+                self.env
+                    .effect_env_mut()
+                    .insert_forwarder(self.db, forwarder, scope, assumptions);
             }
         }
     }
@@ -1809,6 +2104,7 @@ impl<'db> TyChecker<'db> {
     fn seed_func_effect_witnesses(&mut self, func: Func<'db>, mode: Option<BorrowKind>) {
         let assumptions = self.env.base_assumptions();
         let site = EffectParamSite::Func(func, mode);
+        let mut forwarders: Vec<EffectForwarder<'db, ProvidedEffect<'db>>> = Vec::new();
 
         for binding in func.effect_requirements(self.db, mode) {
             if !matches!(
@@ -1836,15 +2132,11 @@ impl<'db> TyChecker<'db> {
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
-                self.env.effect_env_mut().insert_forwarder(
-                    self.db,
-                    forwarder,
-                    func.scope(),
-                    assumptions,
-                );
+                forwarders.push(forwarder);
             }
         }
 
+        let declared_len = forwarders.len();
         for component in self.env.row_components().to_vec() {
             let local_binding = LocalBinding::effect_param(&component);
             let provided = ProvidedEffect {
@@ -1857,13 +2149,26 @@ impl<'db> TyChecker<'db> {
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
-                self.env.effect_env_mut().insert_forwarder(
-                    self.db,
-                    forwarder,
-                    func.scope(),
-                    assumptions,
-                );
+                if let Some(existing) = forwarders[declared_len..]
+                    .iter_mut()
+                    .find(|existing| existing.key == forwarder.key)
+                {
+                    if !existing.provider.is_mut && forwarder.provider.is_mut {
+                        *existing = forwarder;
+                    }
+                } else {
+                    forwarders.push(forwarder);
+                }
             }
+        }
+
+        for forwarder in forwarders {
+            self.env.effect_env_mut().insert_forwarder(
+                self.db,
+                forwarder,
+                func.scope(),
+                assumptions,
+            );
         }
     }
 
@@ -1953,25 +2258,52 @@ impl<'db> TyChecker<'db> {
 
 pub(super) struct BlockEnv<'db> {
     pub(super) scope: ScopeId<'db>,
-    pub(super) vars: FxHashMap<IdentId<'db>, LocalBinding<'db>>,
+    pub(super) owns_scope: bool,
+    pub(super) vars: FxHashMap<IdentId<'db>, Vec<(Option<usize>, LocalBinding<'db>)>>,
     idx: usize,
 }
 
 impl<'db> BlockEnv<'db> {
     pub(super) fn lookup_var(&self, var: IdentId<'db>) -> Option<LocalBinding<'db>> {
-        self.vars.get(&var).copied()
+        self.vars
+            .get(&var)
+            .and_then(|entries| entries.last().map(|(_, b)| *b))
     }
 
-    fn new(scope: ScopeId<'db>, idx: usize) -> Self {
+    pub(super) fn lookup_var_for_frame(
+        &self,
+        var: IdentId<'db>,
+        ref_frame: Option<usize>,
+    ) -> Option<LocalBinding<'db>> {
+        self.vars
+            .get(&var)?
+            .iter()
+            .rev()
+            .find_map(|&(bind_frame, binding)| {
+                let compatible = match (ref_frame, bind_frame) {
+                    (Some(r), Some(b)) => r == b,
+                    _ => true,
+                };
+                compatible.then_some(binding)
+            })
+    }
+
+    fn new(scope: ScopeId<'db>, idx: usize, owns_scope: bool) -> Self {
         Self {
             scope,
+            owns_scope,
             vars: FxHashMap::default(),
             idx,
         }
     }
 
-    fn register_var(&mut self, name: IdentId<'db>, var: LocalBinding<'db>) {
-        self.vars.insert(name, var);
+    fn register_var(
+        &mut self,
+        name: IdentId<'db>,
+        frame_id: Option<usize>,
+        var: LocalBinding<'db>,
+    ) {
+        self.vars.entry(name).or_default().push((frame_id, var));
     }
 }
 
@@ -1980,6 +2312,11 @@ pub enum EffectParamSite<'db> {
     /// A function's effects, at the mode of the body that binds them (`None`
     /// for a function without one).
     Func(Func<'db>, Option<BorrowKind>),
+    /// A `const` item's effects (e.g., `const X: T uses (Reflect) = ...`).
+    Const(Const<'db>),
+    /// Implicit compile-time effects (`CompileTime`, `Reflect`, `Assets`) for
+    /// an expression-bodied generated module (`mod name = <expr>`).
+    ModGenerate(Mod<'db>),
     Contract(Contract<'db>),
     ContractInit {
         contract: Contract<'db>,
@@ -2197,6 +2534,8 @@ fn effect_param_name<'db>(
 ) -> Option<IdentId<'db>> {
     match site {
         EffectParamSite::Func(func, _) => func.effect_params(db).nth(idx).and_then(|p| p.name(db)),
+        EffectParamSite::Const(const_) => const_.effects(db).data(db).get(idx).and_then(|p| p.name),
+        EffectParamSite::ModGenerate(_) => None,
         EffectParamSite::Contract(contract) => {
             contract.effects(db).data(db).get(idx).and_then(|p| p.name)
         }
@@ -2233,6 +2572,8 @@ pub(super) fn effect_param_span<'db>(
             .effects()
             .param_idx(func.effect_origin(db, idx))
             .into(),
+        EffectParamSite::Const(const_) => const_.span().effects().param_idx(idx).into(),
+        EffectParamSite::ModGenerate(mod_) => mod_.span().into(),
         EffectParamSite::Contract(contract) => contract.span().effects().param_idx(idx).into(),
         EffectParamSite::ContractInit { contract } => {
             contract.span().init_block().effects().param_idx(idx).into()
@@ -2598,19 +2939,46 @@ impl<'db> LocalBinding<'db> {
 }
 
 pub(super) struct Prober<'db, 'a> {
+    pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
     table: &'a mut UnificationTable<'db>,
     scope: ScopeId<'db>,
 }
 
 impl<'db, 'a> Prober<'db, 'a> {
     pub(super) fn new(table: &'a mut UnificationTable<'db>, scope: ScopeId<'db>) -> Self {
-        Self { table, scope }
+        Self {
+            table,
+            scope,
+            pending: None,
+        }
+    }
+}
+
+/// The type a string literal of `min_len` bytes takes when nothing else decides
+/// it: its inline `String`, or a `DynString` if its fallback says so.
+pub(super) fn string_literal_default_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    min_len: usize,
+    fallback: StringFallback,
+) -> TyId<'db> {
+    match fallback {
+        StringFallback::Dynamic => resolve_lib_type_path(db, scope, "core::abi::DynString")
+            .unwrap_or_else(|| TyId::string_with_len(db, min_len)),
+        StringFallback::Fixed => TyId::string_with_len(db, min_len),
     }
 }
 
 impl<'db> TyFolder<'db> for Prober<'db, '_> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let ty = self.table.fold_ty(db, ty);
+        if let TyData::Invalid(crate::analysis::ty::ty_def::InvalidCause::PendingDependency(
+            reason,
+            _,
+        )) = ty.data(db)
+        {
+            self.pending.get_or_insert(*reason);
+        }
         if let TyData::ConstTy(const_ty) = ty.data(db)
             && let ConstTyData::TyVar(var, len_ty) = const_ty.data(db)
             && let Some(TyVarSort::StringLen { min_len }) = self.table.unbound_sort(var.key)
@@ -2629,13 +2997,7 @@ impl<'db> TyFolder<'db> for Prober<'db, '_> {
 
         // String type variable fallback.
         if let TyVarSort::String { min_len, fallback } = var.sort {
-            match fallback {
-                StringFallback::Dynamic => {
-                    resolve_lib_type_path(db, self.scope, "core::abi::DynString")
-                        .unwrap_or_else(|| TyId::string_with_len(db, min_len))
-                }
-                StringFallback::Fixed => TyId::string_with_len(db, min_len),
-            }
+            string_literal_default_ty(db, self.scope, min_len, fallback)
         } else {
             ty.super_fold_with(db, self)
         }
@@ -2660,26 +3022,32 @@ pub(super) struct PendingEffects<'db> {
     pub site: CallSite<'db>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PendingEffectsTarget {
     Call(ExprId),
     Loop(StmtId),
 }
 
 /// Where a call is checked, for one resolved later to take its effects
-/// there: the frames of the `with` blocks it is under, and the closure whose
-/// body it is in.
+/// there: its lexical scope, the frames of the `with` blocks it is under,
+/// and the closure whose body it is in.
 #[derive(Debug, Clone)]
 pub(super) struct CallSite<'db> {
+    scope: ScopeId<'db>,
     frames: Vec<keyed_effect_env::EffectFrame<'db>>,
     pub closure: Option<ClosureDef<'db>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingMethodCandidate<'db> {
+    pub refinements: Option<crate::analysis::ty::canonical::KindRefinements<'db>>,
     pub inst: TraitInstId<'db>,
     pub method: Func<'db>,
     pub needs_confirmation: bool,
+    pub pending: Option<crate::analysis::ty::trait_resolution::PendingReason>,
+    /// Its `Self` is an open string literal: it fits only a type that
+    /// implements the trait.
+    pub literal_self: bool,
 }
 
 /// `-inner`, at `expr`, on an integer whose type is not yet known.

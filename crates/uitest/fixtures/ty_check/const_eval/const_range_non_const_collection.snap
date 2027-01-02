@@ -1,0 +1,17 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/const_range_non_const_collection.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ const_range_non_const_collection.fe:55:5
+   │
+52 │ fn require_copy<T: Copy>(_ x: T) {}
+   │                    ---- required by this bound on `require_copy`
+   ·
+55 │     require_copy(r)
+   │     ^^^^^^^^^^^^
+   │     │
+   │     `Range<DropBound, DropBound>` doesn't implement `Copy`
+   │     trait bound `DropBound::Repr: Copy` is not satisfied

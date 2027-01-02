@@ -94,7 +94,7 @@ error[8-0036]: missing effect `Ctx` required by `needs_ctx`
     │         ^^^^^^^^^^^ `needs_ctx` requires effect `Ctx` to be in scope
     │
     = a `drop` declares no effects: it runs where no call is written, so no caller provides one
-    = provide it to a block of this `drop` with `with (Ctx = value) { .. }`
+    = provide `Ctx` locally inside this `drop` with a `with` block
 
 error[8-0106]: missing effect row `F::E` required by `call`
     ┌─ drop_impls.fe:126:9
