@@ -174,7 +174,7 @@ fn lower_contract_field_def<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     ast: ast::RecordFieldDef,
 ) -> FieldDef<'db> {
-    super::item::report_unsupported_member_attrs(ctxt, ast.attr_list(), "field", None);
+    super::item::validate_member_attrs(ctxt, ast.attr_list(), "field", None);
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
     let name = super::item::lower_declared_name(ctxt, ast.name(), ast.name_hole());
     let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());

@@ -463,7 +463,7 @@ fn lower_msg_variant_struct<'db>(
 ) -> Struct<'db> {
     let name =
         super::item::lower_declared_name(builder.ctxt(), variant.name(), variant.name_hole());
-    super::item::report_unsupported_member_attrs(
+    super::item::validate_member_attrs(
         builder.ctxt(),
         variant.attr_list(),
         "msg variant",
@@ -488,7 +488,7 @@ fn lower_msg_variant_fields<'db>(
                 common::generation::FrozenCodeKind::Fields,
                 parser::SyntaxKind::RecordFieldDefList,
                 &mut |ctxt, field: ast::RecordFieldDef| {
-                    super::item::report_unsupported_member_attrs(
+                    super::item::validate_member_attrs(
                         ctxt,
                         field.attr_list(),
                         "field",
