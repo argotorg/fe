@@ -12,7 +12,10 @@ use hir::{
     span::LazySpan,
 };
 
-use crate::{backend::Backend, util::calculate_line_offsets};
+use crate::{
+    backend::Backend,
+    util::{calculate_line_offsets, to_position_from_offset},
+};
 
 /// Supported semantic token types
 pub const TOKEN_TYPES: &[SemanticTokenType] = &[
@@ -69,6 +72,12 @@ pub async fn handle_semantic_tokens_full(
 
     let file_text = file.text(&backend.db);
     let line_offsets = calculate_line_offsets(file_text.as_str());
+    // The line, column and length of a token, the last two in UTF-16 code units.
+    let token_extent = |range: parser::TextRange| {
+        let start = to_position_from_offset(range.start().into(), file_text, &line_offsets);
+        let length = file_text[range].encode_utf16().count() as u32;
+        (start.line, start.character, length)
+    };
 
     let top_mod = map_file_to_mod(&backend.db, file);
 
@@ -105,14 +114,8 @@ pub async fn handle_semantic_tokens_full(
                     };
 
                     if let Some(token_type) = token_type {
-                        let start_offset: usize = seg_span.range.start().into();
-                        let end_offset: usize = seg_span.range.end().into();
-                        let length = (end_offset - start_offset) as u32;
-                        let line = line_offsets
-                            .binary_search(&start_offset)
-                            .unwrap_or_else(|x| x.saturating_sub(1));
-                        let col = start_offset - line_offsets.get(line).copied().unwrap_or(0);
-                        tokens.push((line as u32, col as u32, length, token_type, 0));
+                        let (line, col, length) = token_extent(seg_span.range);
+                        tokens.push((line, col, length, token_type, 0));
                     }
                 }
                 continue;
@@ -136,15 +139,8 @@ pub async fn handle_semantic_tokens_full(
                 continue;
             };
 
-            let start_offset: usize = span.range.start().into();
-            let end_offset: usize = span.range.end().into();
-            let length = (end_offset - start_offset) as u32;
-            let line = line_offsets
-                .binary_search(&start_offset)
-                .unwrap_or_else(|x| x.saturating_sub(1));
-            let col = start_offset - line_offsets.get(line).copied().unwrap_or(0);
-
-            tokens.push((line as u32, col as u32, length, token_type, 0));
+            let (line, col, length) = token_extent(span.range);
+            tokens.push((line, col, length, token_type, 0));
         }
     }
 

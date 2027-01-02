@@ -1,4 +1,5 @@
 use crate::backend::Backend;
+use crate::util::{calculate_line_offsets, to_position_from_offset};
 
 use async_lsp::lsp_types::FileChangeType;
 use async_lsp::{
@@ -1037,17 +1038,12 @@ pub async fn handle_formatting(
 
     match fmt::format_str(source, &fmt::Config::default()) {
         Ok(formatted) => {
-            let end_line = source.split('\n').count().saturating_sub(1) as u32;
-            let end_character = source.rsplit('\n').next().map_or(0, |l| l.len()) as u32;
             let range = Range {
                 start: Position {
                     line: 0,
                     character: 0,
                 },
-                end: Position {
-                    line: end_line,
-                    character: end_character,
-                },
+                end: to_position_from_offset(source.len(), source, &calculate_line_offsets(source)),
             };
             Ok(Some(vec![TextEdit {
                 range,
