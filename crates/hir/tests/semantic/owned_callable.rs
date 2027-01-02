@@ -1,15 +1,88 @@
 use fe_hir::analysis::initialize_analysis_pass;
 use fe_hir::analysis::semantic::SemanticAccessAnalysisPass;
+use fe_hir::analysis::ty::ty_check::SmirLoweringIssue;
 use fe_hir::test_db::{HirAnalysisTestDb, format_diagnostics};
 
 fn check_source(source: &str) -> String {
+    check_result(source).text
+}
+
+struct Report {
+    text: String,
+    source: String,
+    primaries: Vec<(String, std::ops::Range<usize>)>,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+fn check_result(source: &str) -> Report {
+    check_result_with(source, None)
+}
+
+fn check_result_with(source: &str, blocked_by: Option<fn(&SmirLoweringIssue) -> bool>) -> Report {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone("owned_callable.fe".into(), source);
     let (top_mod, _) = db.top_mod(file);
     let mut pass_manager = initialize_analysis_pass();
     pass_manager.add_module_pass("SemanticAccess", Box::new(SemanticAccessAnalysisPass));
     let diags = pass_manager.run_on_module(&db, top_mod);
-    format_diagnostics(&db, &diags)
+    let text = format_diagnostics(&db, &diags);
+    if let Some(cause) = blocked_by {
+        let blocked = fe_hir::analysis::semantic::collect_blocked_semantic_bodies(&db, top_mod);
+        assert!(
+            blocked.iter().any(|body| body.causes.iter().any(cause)),
+            "{source}\n{text}\n{blocked:?}"
+        );
+    }
+    let primaries = diags
+        .iter()
+        .filter_map(|diag| {
+            let diag = diag.to_complete(&db);
+            let label = diag
+                .sub_diagnostics
+                .iter()
+                .find(|label| label.is_primary())?;
+            let span = label.span.as_ref().filter(|span| span.file == file)?;
+            Some((diag.error_code.to_string(), span.range.into()))
+        })
+        .collect();
+    Report {
+        text,
+        source: source.to_owned(),
+        primaries,
+    }
+}
+
+fn primary_lines(
+    report: &Report,
+    code: &str,
+    source_line: &str,
+    token: &str,
+) -> std::collections::BTreeSet<usize> {
+    report
+        .primaries
+        .iter()
+        .filter_map(|(id, range)| {
+            if id != code || !report.source[range.clone()].starts_with(token) {
+                return None;
+            }
+            let start = report.source[..range.start]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            (report.source[start..].lines().next()?.trim() == source_line).then_some(start)
+        })
+        .collect()
+}
+
+fn assert_primary(report: &Report, code: &str, source_line: &str, token: &str) {
+    assert!(
+        !primary_lines(report, code, source_line, token).is_empty(),
+        "missing {code} at {token} in {source_line}\n{report}"
+    );
 }
 
 #[test]
@@ -1967,8 +2040,8 @@ fn exercise() -> u256 {
     assert!(report.is_empty(), "{report}");
 }
 
-fn check_argument_control(method: &str, annotation: &str, body: &str) -> String {
-    check_source(&format!(
+fn check_argument_control(method: &str, annotation: &str, body: &str) -> Report {
+    check_result(&format!(
         r#"
 use core::abi::DynString
 use core::functional::FnOnce
@@ -1988,13 +2061,6 @@ fn exercise(_ stop: bool) {{
     ))
 }
 
-fn reports_line(report: &str, source: &str) -> bool {
-    report.lines().any(|line| {
-        line.split_once('│')
-            .is_some_and(|(_, text)| text.trim() == source)
-    })
-}
-
 #[test]
 fn delayed_blocks_return_from_their_own_closure() {
     for method in ["call", "call_mut"] {
@@ -2009,21 +2075,23 @@ fn delayed_blocks_return_from_their_own_closure() {
         })
 "#;
             let report = check_argument_control(method, annotation, block);
-            assert!(report.is_empty(), "{method}{annotation}\n{report}");
+            assert!(report.text.is_empty(), "{method}{annotation}\n{report}");
             let report = check_argument_control(
                 method,
                 annotation,
                 &block.replace("return early", "return"),
             );
             assert!(
-                report.matches("error[").count() == 1
-                    && report.contains("error[8-0013]")
-                    && report.contains("expected `DynString`, but `()` is returned")
-                    && !report.contains("try adding")
-                    && !report.contains("this function expects")
-                    && reports_line(&report, "return"),
+                report.text.matches("error[").count() == 1
+                    && report.text.contains("error[8-0013]")
+                    && report
+                        .text
+                        .contains("expected `DynString`, but `()` is returned")
+                    && !report.text.contains("try adding")
+                    && !report.text.contains("this function expects"),
                 "{method}{annotation}\n{report}"
             );
+            assert_primary(&report, "8-0013", "return", "return");
         }
     }
 }
@@ -2043,12 +2111,12 @@ fn delayed_blocks_keep_the_lexical_loop_and_its_only_break() {
         }
 "#;
             let report = check_argument_control(method, annotation, block);
-            assert!(report.is_empty(), "{method}{annotation}\n{report}");
+            assert!(report.text.is_empty(), "{method}{annotation}\n{report}");
             let tail = format!("let invalid: u256 = {{ {block} }}");
             let report = check_argument_control(method, annotation, &tail);
             assert!(
-                report.matches("error[").count() == 1
-                    && report.contains("error[8-0000]: type mismatch"),
+                report.text.matches("error[").count() == 1
+                    && report.text.contains("error[8-0000]: type mismatch"),
                 "{method}{annotation}\n{report}"
             );
             let bad = r#"
@@ -2067,13 +2135,13 @@ fn delayed_blocks_keep_the_lexical_loop_and_its_only_break() {
 "#;
             let report = check_argument_control(method, annotation, bad);
             assert!(
-                report.matches("error[").count() == 3
-                    && report.matches("error[8-0019]").count() == 3
-                    && reports_line(&report, "if stop { break }")
-                    && reports_line(&report, "if !stop { continue }")
-                    && reports_line(&report, "let callback = || { break }"),
+                report.text.matches("error[").count() == 3
+                    && report.text.matches("error[8-0019]").count() == 3,
                 "{method}{annotation}\n{report}"
             );
+            assert_primary(&report, "8-0019", "if stop { break }", "break");
+            assert_primary(&report, "8-0019", "if !stop { continue }", "continue");
+            assert_primary(&report, "8-0019", "let callback = || { break }", "break");
         }
     }
 }
@@ -2102,8 +2170,8 @@ fn exercise(_ input: Option<u256>) {{
 }}
 "#
             );
-            let report = check_source(&source);
-            assert!(report.is_empty(), "{source}\n{report}");
+            let report = check_result(&source);
+            assert!(report.text.is_empty(), "{source}\n{report}");
         }
     }
 }
@@ -2133,14 +2201,14 @@ fn exercise(_ input: Result<bool, u256>) -> Result<bool, u256> {{
 }}
 "#
             );
-            let report = check_source(&source);
+            let report = check_result(&source);
             assert!(
-                report.matches("error[").count() == 1
-                    && report.contains("error[8-0104]")
-                    && report.contains("`Result<u8, DynString>` cannot carry")
-                    && reports_line(&report, "let value = input?"),
+                report.text.matches("error[").count() == 1
+                    && report.text.contains("error[8-0104]")
+                    && report.text.contains("`Result<u8, DynString>` cannot carry"),
                 "{source}\n{report}"
             );
+            assert_primary(&report, "8-0104", "let value = input?", "input?");
         }
     }
 }
@@ -2173,20 +2241,20 @@ fn project(_ input: mut u256, _ stop: bool) -> ref u256 {{
 }}
 "#
             );
-            let report = check_source(&source);
-            assert!(report.is_empty(), "{source}\n{report}");
-            let report = check_source(&source.replace("return early", "yield early"));
-            assert!(
-                report.matches("error[").count() == 1
-                    && report.contains("error[8-0100]")
-                    && reports_line(&report, "yield early"),
+            let report = check_result(&source);
+            assert!(report.text.is_empty(), "{source}\n{report}");
+            let report = check_result(&source.replace("return early", "yield early"));
+            assert_eq!(
+                report.text.matches("error[").count(),
+                1,
                 "{source}\n{report}"
             );
+            assert_primary(&report, "8-0100", "yield early", "yield");
         }
     }
 }
 
-fn check_delayed_validation(argument: &str, annotation: &str) -> String {
+fn check_delayed_validation(argument: &str, annotation: &str) -> Report {
     let mut source = format!(
         r#"
 use core::abi::DynString
@@ -2219,14 +2287,14 @@ fn nested_{method}() -> (u256, DynString) {{
 "#
         ));
     }
-    check_source(&source)
+    check_result(&source)
 }
 
 #[test]
 fn deferred_validation_accepts_consumed_accesses() {
     for annotation in [": DynString", ""] {
         let report = check_delayed_validation("ref input", annotation);
-        assert!(report.is_empty(), "{annotation}\n{report}");
+        assert!(report.text.is_empty(), "{annotation}\n{report}");
     }
 }
 
@@ -2237,13 +2305,16 @@ fn deferred_validation_reports_marked_owned_components() {
             "{\n            let (ref a, mut b) = (5, 6)\n            a + b\n        }",
             annotation,
         );
+        let line = "let (ref a, mut b) = (5, 6)";
+        let refs = primary_lines(&report, "8-0120", line, "ref a");
+        assert_eq!(refs.len(), 4, "{annotation}\n{report}");
         assert_eq!(
-            report.matches("8-0120").count(),
-            8,
+            refs,
+            primary_lines(&report, "8-0120", line, "mut b"),
             "{annotation}\n{report}"
         );
         assert_eq!(
-            report.matches("error[").count(),
+            report.text.matches("error[").count(),
             8,
             "{annotation}\n{report}"
         );
@@ -2258,14 +2329,201 @@ fn deferred_validation_reports_misplaced_initializer_markers() {
             annotation,
         );
         assert_eq!(
-            report.matches("8-0124").count(),
+            primary_lines(&report, "8-0124", "let (a, b) = mut pair", "mut").len(),
             4,
             "{annotation}\n{report}"
         );
         assert_eq!(
-            report.matches("error[").count(),
+            report.text.matches("error[").count(),
             4,
             "{annotation}\n{report}"
         );
+    }
+}
+
+#[test]
+fn exit_contract_inferred_closure_results_carry_try_failures() {
+    for (input_ty, result_ty, constructor, mismatched) in [
+        ("Option<u256>", "Option<DynString>", "Option::Some", false),
+        (
+            "Result<u8, u256>",
+            "Result<u8, DynString>",
+            "Result::Ok",
+            false,
+        ),
+        (
+            "Result<bool, u256>",
+            "Result<u8, DynString>",
+            "Result::Ok",
+            true,
+        ),
+    ] {
+        for method in ["call", "call_mut"] {
+            for annotation in [": DynString", ""] {
+                let source = format!(
+                    r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+
+fn exercise(_ input: {input_ty}) {{
+    let outer = || {{
+        let text{annotation} = "hi"
+        var read = || text
+        let n: u256 = read.{method}({{
+            let value = input?
+            value
+        }})
+        let result: {result_ty} = {constructor}(read.call_once())
+        result
+    }}
+    let _ = outer()
+}}
+"#
+                );
+                let report = check_result(&source);
+                if mismatched {
+                    assert_eq!(
+                        report.text.matches("error[").count(),
+                        1,
+                        "{source}\n{report}"
+                    );
+                    assert_primary(&report, "8-0104", "let value = input?", "input?");
+                    assert!(
+                        report.text.contains("`Result<u8, DynString>` cannot carry"),
+                        "{source}\n{report}"
+                    );
+                } else {
+                    assert!(report.text.is_empty(), "{source}\n{report}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exit_contract_standalone_non_sum_try_blocks_lowering() {
+    let check = |source: &str| {
+        let report = check_result_with(
+            source,
+            Some(|issue| matches!(issue, SmirLoweringIssue::InvalidExpr(_))),
+        );
+        assert_eq!(
+            report.text.matches("error[").count(),
+            1,
+            "{source}\n{report}"
+        );
+        assert_primary(&report, "8-0103", "input?", "input");
+    };
+    check(
+        r#"
+fn exercise(_ input: u256) -> Option<u256> {
+    input?
+    Option::Some(input)
+}
+"#,
+    );
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            check(&format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+
+fn exercise(_ input: u256) -> Option<DynString> {{
+    let text{annotation} = "hi"
+    var read = || text
+    let n: u256 = read.{method}({{
+        input?
+        7
+    }})
+    Option::Some(read.call_once())
+}}
+"#
+            ));
+        }
+    }
+}
+
+#[test]
+fn exit_contract_copy_warning_preserves_return_validation() {
+    let cell = r#"
+struct Cell { word: u256 }
+impl Cell {
+    fn get_mut(mut self) -> mut u256 { mut self.word }
+}
+"#;
+    let check = |source: &str, valid: bool| {
+        let report = if valid {
+            check_result(source)
+        } else {
+            check_result_with(
+                source,
+                Some(|issue| matches!(issue, SmirLoweringIssue::InvalidStmt(_))),
+            )
+        };
+        assert_eq!(
+            report.text.matches("error[").count(),
+            usize::from(!valid),
+            "{source}\n{report}"
+        );
+        assert_eq!(
+            report.text.matches("warning[").count(),
+            1,
+            "{source}\n{report}"
+        );
+        assert_primary(&report, "8-0121", "var copied = cell.get_mut()", "copied");
+        if !valid {
+            assert_primary(&report, "8-0013", "return {", "return");
+        }
+    };
+    for (valid, value) in [(true, "copied"), (false, "false")] {
+        check(
+            &format!(
+                r#"
+{cell}
+fn exercise(_ cell: mut Cell) -> u256 {{
+    return {{
+        var copied = cell.get_mut()
+        {value}
+    }}
+}}
+"#
+            ),
+            valid,
+        );
+    }
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            for (valid, value) in [(true, "n"), (false, "false")] {
+                check(
+                    &format!(
+                        r#"
+use core::abi::DynString
+use core::functional::FnOnce
+use helpers::Inspect
+{CALL_METHOD_EXTENSIONS}
+{cell}
+
+fn exercise(_ cell: mut Cell) -> (u256, DynString) {{
+    let text{annotation} = "hi"
+    var read = || text
+    return {{
+        let n: u256 = read.{method}({{
+            var copied = cell.get_mut()
+            copied
+        }})
+        ({value}, read.call_once())
+    }}
+}}
+"#
+                    ),
+                    valid,
+                );
+            }
+        }
     }
 }

@@ -3404,6 +3404,9 @@ impl<'db> TyChecker<'db> {
                         self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(body).into()));
                     }
                 }
+                env::DeferredTask::TryExit(exit) => {
+                    let _ = self.check_try_exit(exit, true);
+                }
                 env::DeferredTask::Negation(pending) => {
                     self.check_pending_negation(pending);
                 }
@@ -3573,6 +3576,9 @@ impl<'db> TyChecker<'db> {
                     }
                     env::DeferredTask::Effects(pending) => {
                         progressed |= self.resolve_pending_effects(pending, false);
+                    }
+                    env::DeferredTask::TryExit(exit) => {
+                        progressed |= self.check_try_exit(exit, false).is_some();
                     }
                     env::DeferredTask::Negation(pending) => {
                         if !self.check_pending_negation(pending) {

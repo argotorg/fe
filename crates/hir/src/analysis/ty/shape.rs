@@ -1005,7 +1005,7 @@ pub(crate) fn check_param_product<'db>(
 }
 
 /// The sums whose payload variant can carry a shape or be taken by `?`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SumKind {
     /// `Option<T>`: `None`, `Some(T)`.
     Option,

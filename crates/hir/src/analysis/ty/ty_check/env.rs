@@ -50,7 +50,7 @@ use crate::analysis::{
         fold::{TyFoldable, TyFolder},
         normalize::normalize_ty,
         provider::AddressSpace,
-        shape::Shape,
+        shape::{Shape, SumKind},
         trait_def::TraitInstId,
         trait_resolution::{
             PredicateListId, TraitSolveCx, constraint::collect_func_effect_provider_constraints,
@@ -2121,6 +2121,10 @@ impl<'db> TyCheckEnv<'db> {
         })
     }
 
+    pub(super) fn register_try_exit(&mut self, exit: TryExit<'db>) {
+        self.deferred.push(DeferredTask::TryExit(exit));
+    }
+
     pub(super) fn register_pending_negation(&mut self, pending: PendingNegation) {
         self.deferred.push(DeferredTask::Negation(pending))
     }
@@ -3601,8 +3605,20 @@ pub(super) struct PendingNegation {
     pub inner: ExprId,
 }
 
+/// The failure branch of `?` must fit the lexical result, even if that
+/// result is still inferred from the tail of the enclosing closure.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TryExit<'db> {
+    pub expr: ExprId,
+    pub scope: ScopeId<'db>,
+    pub kind: SumKind,
+    pub operand: TyId<'db>,
+    pub result: TyId<'db>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum DeferredTask<'db> {
+    TryExit(TryExit<'db>),
     Obligation(TraitObligation<'db>),
     Method(PendingMethod<'db>),
     ClosureCall { expr: ExprId, site: CallSite<'db> },

@@ -1,4 +1,4 @@
-use common::indexmap::IndexMap;
+use common::{diagnostics::Severity, indexmap::IndexMap};
 use salsa::SalsaValue;
 
 use crate::analysis::{
@@ -942,7 +942,10 @@ impl<'db> TyChecker<'db> {
             let expected = self.fresh_ty();
             let prop = self.check_expr(expr, expected);
             let ty = expected.fold_with(self.db, &mut self.table);
-            (Some(expr), Some(prop), ty, self.diags.len() > before)
+            let had_child_err = self.diags[before..]
+                .iter()
+                .any(|diag| diag.severity() == Severity::Error);
+            (Some(expr), Some(prop), ty, had_child_err)
         } else {
             (None, None, TyId::unit(self.db), false)
         };
@@ -955,35 +958,36 @@ impl<'db> TyChecker<'db> {
         let result = self.return_target(region).0;
         let expected = result.fold_with(self.db, &mut self.table);
         let expected = self.normalize_ty(expected);
-        let ret_ty_ok = !had_child_err
-            && !returned_ty_norm.has_invalid(self.db)
-            && self.table.unify(returned_ty_norm, expected).is_ok();
-
-        if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
+        if had_child_err || returned_ty_norm.has_invalid(self.db) {
+            self.env.reject_stmt_for_lowering(stmt);
+            return;
+        }
+        if self.table.unify(returned_ty_norm, expected).is_err() {
+            self.env.reject_stmt_for_lowering(stmt);
             let func = if region.is_some() {
                 None
             } else {
                 self.env.func()
             };
             let span = stmt.span(self.env.body());
-            self.env.reject_stmt_for_lowering(stmt);
             let diag = BodyDiag::ReturnedTypeMismatch {
                 primary: span.into(),
                 actual: returned_ty,
-                expected: result,
+                expected,
                 func,
             };
 
             self.push_diag(diag);
-        } else if ret_ty_ok
-            && let Some(expr) = returned_expr
+            return;
+        }
+
+        if let Some(expr) = returned_expr
             && let Some(shape) = self.return_target(region).1.cloned()
         {
             self.check_yield_site(expr, &shape);
         }
 
-        if ret_ty_ok
-            && region.is_none()
+        if region.is_none()
             && returned_expr.is_some()
             && let Some(prop) = returned_prop
             && let Some(provider) = prop.borrow_provider

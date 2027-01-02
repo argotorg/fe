@@ -1393,33 +1393,26 @@ impl<'db> TyChecker<'db> {
         let ty = prop.ty.fold_with(self.db, &mut self.table);
         let ty = self.normalize_ty(ty);
         if ty.has_invalid(self.db) {
+            self.env.reject_expr_for_lowering(expr);
             return ExprProp::invalid(self.db);
         }
         let scope = self.env.scope();
         let Some(kind) = sum_kind(self.db, scope, ty) else {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::TryOnNonSum {
                 primary: inner.span(self.body()).into(),
                 ty,
             });
             return ExprProp::invalid(self.db);
         };
-        let result = self.return_target(self.regions().expr(expr)).0;
-        let ret_expected = result.fold_with(self.db, &mut self.table);
-        let ret = self.normalize_ty(ret_expected);
-        let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
-            && (kind == SumKind::Option
-                || self
-                    .table
-                    .unify(ty.generic_args(self.db)[0], ret.generic_args(self.db)[0])
-                    .is_ok());
-        if !carries_exit {
-            if !ret.has_invalid(self.db) {
-                self.push_diag(BodyDiag::TryReturnMismatch {
-                    primary: expr.span(self.body()).into(),
-                    operand: ty,
-                    ret: ret_expected,
-                });
-            }
+        let exit = super::env::TryExit {
+            expr,
+            scope,
+            kind,
+            operand: ty,
+            result: self.return_target(self.regions().expr(expr)).0,
+        };
+        if self.check_try_exit(exit, false) == Some(false) {
             return ExprProp::invalid(self.db);
         }
         if let Some(Shape::Sum { payload, .. }) = prop.shape {
@@ -1434,6 +1427,42 @@ impl<'db> TyChecker<'db> {
         }
         let args = ty.generic_args(self.db);
         ExprProp::new(args[kind.payload_arg()], true)
+    }
+
+    /// The payload can be used while the enclosing result is still open.
+    /// Return None only when the requirement has been queued for another pass.
+    pub(super) fn check_try_exit(
+        &mut self,
+        exit: super::env::TryExit<'db>,
+        final_pass: bool,
+    ) -> Option<bool> {
+        let db = self.db;
+        let previous = self.env.replace_scope(exit.scope);
+        let operand = self.normalize_ty(exit.operand);
+        let ret = self.normalize_ty(exit.result);
+        self.env.replace_scope(previous);
+        let kind = sum_kind(db, exit.scope, ret);
+        if !final_pass && kind.is_none() && ret.has_var(db) {
+            self.env.register_try_exit(exit);
+            return None;
+        }
+        let valid = kind == Some(exit.kind)
+            && (exit.kind == SumKind::Option
+                || self
+                    .table
+                    .unify(operand.generic_args(db)[0], ret.generic_args(db)[0])
+                    .is_ok());
+        if !valid {
+            self.env.reject_expr_for_lowering(exit.expr);
+            if !ret.has_invalid(db) {
+                self.push_diag(BodyDiag::TryReturnMismatch {
+                    primary: exit.expr.span(self.body()).into(),
+                    operand,
+                    ret,
+                });
+            }
+        }
+        Some(valid)
     }
 
     fn check_cast(
