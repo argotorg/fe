@@ -172,3 +172,24 @@ fn literal_err_runs_no_slide() {
     }
     assert!(ok.state() == 3010)
 }
+
+impl Cell {
+    fn infallible(mut self) -> Result<!, mut u256> {
+        yield Result::Ok(mut self.v)
+        self.log += 1
+    }
+
+    fn widened(mut self) -> Result<u256, mut u256> {
+        yield self.infallible()
+        self.log += 10
+    }
+}
+
+#[test]
+fn forwarding_an_infallible_grant_keeps_both_slides() {
+    var cell = Cell { v: 1, log: 0 }
+    if let Result::Ok(mut x) = cell.widened() {
+        x += 2
+    }
+    assert!(cell.state() == 3011)
+}

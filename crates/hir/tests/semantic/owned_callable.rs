@@ -51,6 +51,10 @@ fn check_report(source: &str, admission: Admission<'_>) -> Report {
     if !matches!(admission, Admission::Unchecked) {
         let blocked = fe_hir::analysis::semantic::collect_blocked_semantic_bodies(&db, top_mod);
         if let Admission::Blocked(name, site) = admission {
+            let mut sites = source.match_indices(site);
+            let (start, _) = sites.next().expect("fixture must contain the rejected node");
+            assert!(sites.next().is_none(), "ambiguous rejection site {site} in {source}");
+            let expected = start..start + site.len();
             let found = blocked.iter().any(|entry| {
                 let owner = entry.instance.key(&db).owner(&db);
                 let Some(body) = owner.body(&db) else {
@@ -78,7 +82,7 @@ fn check_report(source: &str, admission: Admission<'_>) -> Report {
                     };
                     span.is_some_and(|span| {
                         span.file == file
-                            && &source[std::ops::Range::<usize>::from(span.range)] == site
+                            && std::ops::Range::<usize>::from(span.range) == expected
                     })
                 })
             });
@@ -3079,5 +3083,135 @@ fn twice(_ xs: own [Item; 2]) -> u256 {
             report.contains("error[16-0002]") && !report.contains("error[16-0004]"),
             "{source}\n{report}"
         );
+    }
+}
+
+#[test]
+fn deferred_signature_rejects_a_selected_method_with_an_incompatible_result() {
+    let source = r#"
+struct W<T> { v: T }
+trait Read {
+    type Out
+    fn read(self) -> Self::Out
+}
+impl Read for W<u8> {
+    type Out = u8
+    fn read(self) -> u8 { self.v }
+}
+impl Read for W<u256> {
+    type Out = u256
+    fn read(self) -> u256 { self.v }
+}
+fn exercise() {
+    let x = 5
+    let bad: bool = W { v: x }.read()
+    let chosen: u8 = x
+}
+"#;
+    let report = check_admission(source, Some(("exercise", "W { v: x }.read()")));
+    assert_primary(&report, "8-0013", "let bad: bool = W { v: x }.read()", "W { v: x }.read()");
+    assert_eq!(report.text.matches("error[").count(), 1, "{report}");
+    let report = check_admission(&source.replace("bad: bool", "bad: u8"), None);
+    assert!(report.text.is_empty(), "{report}");
+}
+
+#[test]
+fn deferred_signature_checks_operand_effects_at_selection() {
+    for (params, call) in [
+        ("mut self", "unsafe { w_at(0, x) }.mark()"),
+        ("self, _ arg: mut SolArray<u256>", "W { v: x }.mark(unsafe { SolArray<u256>::at(0) })"),
+        ("self, _ (part, mut arg): (ref u256, mut SolArray<u256>)", "W { v: x }.mark((ref word, unsafe { SolArray<u256>::at(0) }))"),
+    ] {
+        for (result, bind, body) in [(" -> ref u256", "let r = ref ", "7"), ("", "", "")] {
+            let line = format!("{bind}{call}");
+            let source = format!(r#"
+use std::evm::{{RawStorage, SolArray, StorPtr}}
+struct W<T> {{ v: T }}
+trait Mark {{ fn mark({params}){result} }}
+impl Mark for W<u256> {{ fn mark({params}){result} {{ {body} }} }}
+impl Mark for W<u8> {{ fn mark({params}){result} {{ {body} }} }}
+#[raw_place]
+unsafe fn w_at<T>(_ slot: u256, _ x: T) -> mut? W<T> uses (storage: mut? RawStorage) {{
+    unsafe {{ mut? *(slot as StorPtr<W<T>>) }}
+}}
+fn exercise() uses (storage: mut RawStorage) {{
+    let x = 5
+    let g = || {{
+        let word: u256 = 1
+        {line}
+    }}
+    let y: u256 = x
+    g()
+}}
+"#);
+            let report = check_result(&source);
+            assert_primary(&report, "8-0151", &line, if params == "mut self" { "w_at(" } else { "SolArray" });
+            assert_eq!(report.text.matches("error[").count(), 1, "{source}\n{report}");
+            let early = source.replace("    }\n    let y: u256 = x", "        let y: u256 = x\n    }");
+            let report = check_admission(&early, None);
+            assert!(report.text.is_empty(), "{early}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn projected_failure_transfer_preserves_the_source_error() {
+    for exit in [
+        "yield self.checked(ok)\n        self.v += 1",
+        "return self.checked(ok)",
+        "self.checked(ok)",
+        "yield if ok { self.checked(ok) } else { Result::Ok(mut self.v) }",
+    ] {
+        for (from, to, accepts) in [("u256", "!", false), ("!", "u256", true), ("u256", "u256", true)] {
+            let error = if from == "!" { "" } else { "if !ok { return Result::Err(7) }" };
+            let source = format!(r#"
+struct Cell {{ v: u256 }}
+impl Cell {{
+    fn checked(mut self, _ ok: bool) -> Result<{from}, mut u256> {{
+        {error}
+        yield Result::Ok(mut self.v)
+    }}
+
+    fn forwarded(mut self, _ ok: bool) -> Result<{to}, mut u256> {{
+        {exit}
+    }}
+}}
+"#);
+            let call = "self.checked(ok)";
+            let report = check_admission(&source, (!accepts).then_some(("forwarded", call)));
+            if accepts {
+                assert!(report.text.is_empty(), "{source}\n{report}");
+            } else {
+                assert_primary(&report, "8-0099", exit.lines().next().unwrap(), call);
+                assert_eq!(report.text.matches("error[").count(), 1, "{source}\n{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_failure_transfer_preserves_enclosing_variants_and_product_parts() {
+    for (shape, value) in [
+        ("(u256, Result<E, mut u256>)", "(3, Result::Ok(mut self.v))"),
+        ("Option<Result<E, mut u256>>", "Option::Some(Result::Ok(mut self.v))"),
+        ("Result<u8, Result<E, mut u256>>", "Result::Ok(Result::Ok(mut self.v))"),
+    ] {
+        for (from, to, valid) in [("!", "u256", true), ("u256", "!", false), ("Option<u8>", "Option<!>", false)] {
+            let source = format!(r#"
+struct Cell {{ v: u256 }}
+impl Cell {{
+    fn checked(mut self) -> {} {{ {value} }}
+    fn forwarded(mut self) -> {} {{
+        self.checked()
+    }}
+}}
+"#, shape.replace("E", from), shape.replace("E", to));
+            let report = check_admission(&source, (!valid).then_some(("forwarded", "self.checked()")));
+            if valid {
+                assert!(report.text.is_empty(), "{source}\n{report}");
+            } else {
+                assert_primary(&report, "8-0099", "self.checked()", "self.checked()");
+            }
+        }
     }
 }

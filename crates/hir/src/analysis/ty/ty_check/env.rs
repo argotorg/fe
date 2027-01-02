@@ -227,10 +227,10 @@ pub(crate) struct TyCheckEnv<'db> {
     /// place base, or yielded. Any other use of `ref p`, `mut p` or a tuple or
     /// sum shape is a value use, which is an error.
     consumed_accesses: FxHashSet<ExprId>,
-    /// The places a pattern is matched against, which bind each component
-    /// where it lies.
     /// How typed operations use the place they take from a closure.
     place_uses: FxHashMap<ExprId, PlaceUse<'db>>,
+    /// The places a pattern is matched against, which bind each component
+    /// where it lies.
     matched_places: FxHashSet<ExprId>,
     /// The matched places whose patterns have no `ref` or `mut` binding.
     inspected_places: FxHashSet<ExprId>,
@@ -907,13 +907,6 @@ impl<'db> TyCheckEnv<'db> {
         if self.callables[expr].replace(callable).is_some() {
             panic!("callable is already registered for the given expr")
         }
-    }
-
-    pub(super) fn take_preview(&mut self, expr: ExprId) -> Callable<'db> {
-        debug_assert!(!self.semantic_expr_lowering.contains_key(&expr));
-        self.callables[expr]
-            .take()
-            .expect("a preview has a signature")
     }
 
     /// Calls the callee `expr` resolved to at `mode`.

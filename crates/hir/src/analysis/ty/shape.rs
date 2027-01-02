@@ -294,6 +294,27 @@ impl<'db> Shape<'db> {
         }
     }
 
+    /// Compares the error types carried alongside corresponding grants.
+    /// Callers have already checked the structure and access modes with
+    /// `grants`. An Option has no error value to forward.
+    pub(crate) fn failures_match(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        target: &Self,
+        accepts: &mut impl FnMut(TyId<'db>, TyId<'db>) -> bool,
+    ) -> bool {
+        match (self, target) {
+            (Self::Sum { ty: from, arg, payload: source, .. }, Self::Sum { ty: to, payload: target, .. }) => {
+                (*arg != SumKind::Result.payload_arg()
+                    || accepts(from.generic_args(db)[0], to.generic_args(db)[0]))
+                    && source.failures_match(db, target, accepts)
+            }
+            (Self::Tuple(source), Self::Tuple(target)) => source.iter().zip(target)
+                .all(|(from, to)| from.failures_match(db, to, accepts)),
+            _ => true,
+        }
+    }
+
     /// Whether `self` has `other`'s structure: an access where it has one,
     /// whatever the accesses' kinds.
     pub fn same_structure(&self, other: &Self) -> bool {

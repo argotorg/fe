@@ -17,7 +17,7 @@ use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
     BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
-    EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    DeferredResult, EffectArg, EffectArgTarget, PathUse, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
     ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
@@ -742,8 +742,7 @@ impl<'db> TyChecker<'db> {
                 self.env.expr_data(call),
                 Partial::Present(Expr::Call(..) | Expr::MethodCall(..))
             ) && let Some(CallableDef::Func(func)) = self
-                .env
-                .callable_expr(call)
+                .result_signature(call)
                 .map(|callable| callable.callable_def)
                 && !func.is_raw_place(self.db)
                 && let Some(callee) = func.name(self.db).to_opt()
@@ -810,7 +809,7 @@ impl<'db> TyChecker<'db> {
             return;
         };
         if matches!(expr_data, Expr::Call(..) | Expr::MethodCall(..))
-            && let Some(callable) = self.env.callable_expr(expr)
+            && let Some(callable) = self.result_signature(expr)
             && callable.callable_def().is_must_use(self.db)
         {
             self.push_diag(BodyDiag::UnusedMustUse {
@@ -1477,7 +1476,8 @@ impl<'db> TyChecker<'db> {
     /// An impossible failure transfers no payload. Otherwise the error is
     /// forwarded unchanged, so even nested types must agree after inference.
     /// Ordinary unification alone allows `!` on either side at any depth.
-    fn can_forward_error(&mut self, from: TyId<'db>, to: TyId<'db>) -> bool {
+    pub(super) fn can_forward_error(&mut self, from: TyId<'db>, to: TyId<'db>) -> bool {
+        let [from, to] = [from, to].map(|ty| self.normalize_ty(ty));
         if from.is_never(self.db) {
             return true;
         }
@@ -3180,9 +3180,7 @@ impl<'db> TyChecker<'db> {
         span: DynLazySpan<'db>,
         deferral: MethodDeferral,
     ) -> Option<ExprProp<'db>> {
-        let typed = if self.deferred_results.get(&expr)
-            == Some(&super::DeferredResult::AwaitingConfirmation)
-        {
+        let typed = if matches!(self.deferred_results.get(&expr), Some(DeferredResult::AwaitingConfirmation(_))) {
             self.env
                 .typed_expr(expr)
                 .expect("a projection awaiting confirmation is typed")
@@ -3252,24 +3250,10 @@ impl<'db> TyChecker<'db> {
                 self.equate_ty(typed.ty, *ret_ty, pending.span.clone());
             }
         }
-        self.deferred_results
-            .entry(expr)
-            .or_insert(super::DeferredResult::AwaitingSelection);
-        // Once the declaration is known, check the call here, where all
-        // consumers can use its grant. Keep the original lookup pending
-        // until it independently confirms the provider and its instance.
-        if let Some(&(method, owner)) = self.projection_methods.get(&expr)
-            && self.env.callable_expr(expr).is_none()
-            && let Some(parts) = super::pending_call_parts(self.db, self.body(), &self.env, expr)
-        {
-            self.check_pending_signature(
-                &pending,
-                method,
-                super::MethodSignature::Preview(owner),
-                receiver_ty,
-                typed.ty,
-                parts,
-            );
+        if !self.deferred_results.contains_key(&expr) {
+            let result = self.preview_projection(expr, receiver_ty, typed.ty)
+                .map_or(DeferredResult::AwaitingSelection, DeferredResult::AwaitingConfirmation);
+            self.deferred_results.insert(expr, result);
         }
         if !args.is_empty() {
             self.env.save_argument_scopes(&mut pending.site);
@@ -3287,6 +3271,20 @@ impl<'db> TyChecker<'db> {
             self.env.register_pending_method(pending);
         }
         self.env.typed_expr(expr)
+    }
+
+    /// Only the result may guide consumers. Checking even one argument here
+    /// could raise a producer's effect before the method has been selected.
+    fn preview_projection(&mut self, expr: ExprId, receiver: TyId<'db>, result: TyId<'db>) -> Option<Box<Callable<'db>>> {
+        let &(method, owner) = self.projection_methods.get(&expr)?;
+        let inst = self.trait_inst_for_receiver(owner, receiver);
+        let ty = self.instantiate_trait_method_to_term(method, receiver, inst);
+        let signature = Callable::new(self.db, ty, expr.span(self.body()).into(), Some(inst)).ok()?;
+        let ret = self.normalize_ty(signature.ret_ty(self.db));
+        self.table.unify(result, ret).ok()?;
+        let prop = self.call_result(&signature, ret);
+        self.retype_expr_or_pat(Typeable::Expr(expr, prop), result);
+        Some(Box::new(signature))
     }
 
     /// A callee's return type with the call's generic arguments filled in can
@@ -4291,7 +4289,7 @@ impl<'db> TyChecker<'db> {
                 self.ref_maybe_mut_callee(*tail)
             }
             Partial::Present(Expr::Call(..) | Expr::MethodCall(..)) => {
-                let callable = self.env.callable_expr(expr)?;
+                let callable = self.result_signature(expr)?;
                 match callable.callable_def() {
                     CallableDef::Func(func) if callable.mode() == Some(BorrowKind::Ref) => {
                         Some(func)
@@ -5320,9 +5318,6 @@ impl<'db> TyChecker<'db> {
             }
         };
 
-        if let Some(checked) = self.confirm_projection(expr, &callable) {
-            return checked;
-        }
         if !callable.unify_generic_args(self, expr, *generic_args, call_span.clone().generic_args())
         {
             return ExprProp::invalid(self.db);
@@ -5408,6 +5403,9 @@ impl<'db> TyChecker<'db> {
     /// is a place granted by the call's session; its shape says which parts
     /// are accesses.
     pub(super) fn finish_call(&mut self, expr: ExprId, callable: Callable<'db>) -> ExprProp<'db> {
+        let Ok(require_mut) = self.confirm_projection(expr, &callable) else {
+            return ExprProp::invalid(self.db);
+        };
         self.check_drop_call(expr, callable.callable_def());
         let ret_ty = callable.ret_ty(self.db);
         let ret_ty = self.normalize_ty(ret_ty);
@@ -5435,6 +5433,9 @@ impl<'db> TyChecker<'db> {
             }
         } else {
             self.env.register_semantic_call(expr, callable);
+            if require_mut && self.select_mut_call(expr, result.clone()) {
+                return self.env.typed_expr(expr).expect("the selected call has a result");
+            }
         }
         result
     }

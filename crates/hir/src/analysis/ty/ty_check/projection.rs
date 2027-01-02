@@ -5,7 +5,7 @@
 //! `if`, `match` and `with` yield through their tails. Each yield site's shape
 //! is recorded for lowering.
 use super::{
-    Callable, EffectArgTarget, ExprProp, SumShapeOp, TraitObligationOutcome, TyChecker,
+    Callable, DeferredResult, EffectArgTarget, ExprProp, SumShapeOp, TraitObligationOutcome, TyChecker,
     ValuePathRef,
     callable::place_borrow_suggestion,
     env::{TraitObligation, TraitObligationOrigin},
@@ -44,8 +44,7 @@ impl<'db> TyChecker<'db> {
         // A path that diverges yields nothing.
         let diverges = prop.ty.is_never(self.db)
             || self
-                .env
-                .callable_expr(expr)
+                .result_signature(expr)
                 .is_some_and(|callable| callable.ret_ty(self.db).is_never(self.db));
         let Partial::Present(data) = expr.data(self.db, self.body()) else {
             return;
@@ -93,7 +92,8 @@ impl<'db> TyChecker<'db> {
         }
         // A projection call or `ref p`/`mut p` grants its own accesses.
         if let Some(given) = &prop.shape {
-            if given.grants(self.db, shape) {
+            if given.grants(self.db, shape)
+                && given.failures_match(self.db, shape, &mut |from, to| self.can_forward_error(from, to)) {
                 self.consume_access(expr);
             } else {
                 self.invalid_yield(expr, shape);
@@ -165,6 +165,16 @@ impl<'db> TyChecker<'db> {
             return false;
         };
         if prop.is_mut {
+            return true;
+        }
+        // Remember the consumer's demand. Only the selected method can
+        // impose it on its receiver, arguments, bounds and effect providers.
+        if let Some(DeferredResult::AwaitingConfirmation(signature)) = self.deferred_results.get_mut(&expr)
+            && signature.mode() == Some(BorrowKind::Ref)
+        {
+            signature.set_mode(Some(BorrowKind::Mut));
+            let shape = signature.ret_shape(self.db);
+            self.set_mut_result(expr, prop, shape);
             return true;
         }
         if self
@@ -305,7 +315,7 @@ impl<'db> TyChecker<'db> {
     /// the use to report as it reports any immutable place; any other
     /// argument that cannot be `mut` is reported, and the call is still
     /// `mut`.
-    fn select_mut_call(&mut self, expr: ExprId, prop: ExprProp<'db>) -> bool {
+    pub(super) fn select_mut_call(&mut self, expr: ExprId, prop: ExprProp<'db>) -> bool {
         let mut callable = self
             .env
             .callable_expr(expr)
@@ -413,10 +423,13 @@ impl<'db> TyChecker<'db> {
                 self.env.register_trait_obligation(obligation);
             }
         }
-        let shape = callable
-            .ret_shape(self.db)
-            .map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
         self.env.set_call_mode(expr, Some(BorrowKind::Mut));
+        self.set_mut_result(expr, prop, callable.ret_shape(self.db));
+        true
+    }
+
+    fn set_mut_result(&mut self, expr: ExprId, prop: ExprProp<'db>, shape: Option<Shape<'db>>) {
+        let shape = shape.map(|shape| shape.map_tys(self.db, &mut |ty| self.normalize_ty(ty)));
         self.env.type_expr(
             expr,
             ExprProp {
@@ -425,7 +438,6 @@ impl<'db> TyChecker<'db> {
                 ..prop
             },
         );
-        true
     }
 
     /// Passes `arg`, which a `mut?` parameter takes, `mut`: it must be a `mut`

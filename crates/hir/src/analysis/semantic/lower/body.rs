@@ -1167,6 +1167,20 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         )
     }
 
+    fn branch_on_variant(&mut self, origin: SemOrigin<'db>, value: SValueId, variant: u16) -> (SBlockId, SBlockId) {
+        let cond = self.emit_expr_with_origin(
+            origin,
+            TyId::bool(self.db),
+            SExpr::IsEnumVariant {
+                value: SOperand::synthetic(value),
+                variant: VariantIndex(variant),
+            },
+        );
+        let (then_bb, else_bb) = (self.new_block(), self.new_block());
+        self.set_terminator(self.current, origin, STerminatorKind::Branch { cond, then_bb, else_bb });
+        (then_bb, else_bb)
+    }
+
     /// Tests the `Option` or `Result` `value`: on its empty variant, exits
     /// with that variant, carrying an `Err`'s error; on its payload variant,
     /// which it returns, continues.
@@ -1176,25 +1190,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             .expect("`?` and a sum shape's yield test an `Option` or a `Result`");
         let success = kind.payload_variant();
         let failure = 1 - success;
-        let is_success = self.emit_expr_with_origin(
-            origin,
-            TyId::bool(self.db),
-            SExpr::IsEnumVariant {
-                value: SOperand::synthetic(value),
-                variant: VariantIndex(success),
-            },
-        );
-        let success_bb = self.new_block();
-        let failure_bb = self.new_block();
-        self.set_terminator(
-            self.current,
-            origin,
-            STerminatorKind::Branch {
-                cond: SOperand::synthetic(is_success),
-                then_bb: success_bb,
-                else_bb: failure_bb,
-            },
-        );
+        let (success_bb, failure_bb) = self.branch_on_variant(origin, value, success);
 
         self.switch_to(failure_bb);
         // The failure path's temporaries exist only on it, which leaves
@@ -1244,14 +1240,85 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.slide = slide;
     }
 
+    /// An infallible projection can be forwarded into a fallible result.
+    /// Its carrier cannot be reinterpreted as the larger enum. Rebuild just
+    /// the enclosing products and sums, preserving their other variants.
+    fn forward_grant(
+        &mut self,
+        origin: SemOrigin<'db>,
+        value: SValueId,
+        from: &Shape<'db>,
+        to: &Shape<'db>,
+    ) -> SValueId {
+        let db = self.db;
+        if from.failures_match(db, to, &mut |a, b| a == b) {
+            return value;
+        }
+        let ty = to.carrier_ty(db);
+        match (from, to) {
+            (Shape::Tuple(source), Shape::Tuple(target)) => {
+                let fields = source.iter().zip(target).enumerate().map(|(idx, (part, required))| {
+                    let field = self.emit_expr_with_origin(origin, part.carrier_ty(db), SExpr::Field {
+                        base: SOperand::synthetic(value), field: FieldIndex(idx as u16),
+                    });
+                    SOperand::synthetic(self.forward_grant(origin, field, part, required))
+                }).collect();
+                self.emit_expr_with_origin(origin, ty, SExpr::AggregateMake { ty, fields })
+            }
+            (Shape::Sum { ty: sum, arg, variant, payload: source }, Shape::Sum { payload: target, .. }) => {
+                let (success, failure) = self.branch_on_variant(origin, value, *variant);
+                let join = self.new_block();
+                let result = self.alloc_temp(ty);
+                for (block, tag) in [(success, *variant), (failure, 1 - *variant)] {
+                    self.switch_to(block);
+                    self.push_drop_scope(false);
+                    let field = if tag == *variant {
+                        Some(source.carrier_ty(db))
+                    } else if *arg == SumKind::Result.payload_arg() {
+                        let error = sum.generic_args(db)[0];
+                        if normalize_ty(db, error, self.body.scope(), self.assumptions).is_never(db) {
+                            self.set_synthetic_terminator(block, STerminatorKind::Unreachable);
+                            self.take_drop_scope();
+                            continue;
+                        }
+                        Some(error)
+                    } else {
+                        None
+                    };
+                    let fields = field.map(|field_ty| {
+                        let field = self.emit_expr_with_origin(origin, field_ty, SExpr::ExtractEnumField {
+                            value: SOperand::synthetic(value), variant: VariantIndex(tag), field: FieldIndex(0),
+                        });
+                        SOperand::synthetic(if tag == *variant {
+                            self.forward_grant(origin, field, source, target)
+                        } else {
+                            field
+                        })
+                    }).into_iter().collect();
+                    let sum = self.emit_expr_with_origin(origin, ty, SExpr::EnumMake {
+                        enum_ty: ty, variant: VariantIndex(tag), fields,
+                    });
+                    self.assign_branch_result(result, SOperand::synthetic(sum));
+                    self.pop_drop_scope(None);
+                    self.set_synthetic_terminator(self.current, STerminatorKind::Goto(join));
+                }
+                self.switch_to(join);
+                self.hold_defined(result);
+                result
+            }
+            _ => unreachable!("only sums and products can change an error type"),
+        }
+    }
+
     /// Lowers a projection's yield site to the carrier of what it grants.
     /// Tuples and variant constructors yield through their (yield-site)
     /// elements; an access binding is re-yielded; a `ref` yield of any
     /// other place views it, and a value is held in a frame temporary that
     /// the yield grants.
     fn lower_yield_leaf(&mut self, expr: ExprId, shape: Shape<'db>) -> SValueId {
-        if self.typed_body.expr_prop(self.db, expr).shape.is_some() {
-            return self.lower_access(expr);
+        if let Some(source) = self.typed_body.expr_prop(self.db, expr).shape {
+            let value = self.lower_access(expr);
+            return self.forward_grant(SemOrigin::Expr(expr), value, &source, &shape);
         }
         if expr_never_returns(self.db, self.body, self.typed_body, self.assumptions, expr) {
             return self.lower_expr_inner(expr);
@@ -2407,25 +2474,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         else {
             unreachable!("`unwrap`'s receiver is a sum shape")
         };
-        let holds_payload = self.emit_expr_with_origin(
-            origin,
-            TyId::bool(self.db),
-            SExpr::IsEnumVariant {
-                value: SOperand::synthetic(value),
-                variant: VariantIndex(variant),
-            },
-        );
-        let payload_bb = self.new_block();
-        let empty_bb = self.new_block();
-        self.set_terminator(
-            self.current,
-            origin,
-            STerminatorKind::Branch {
-                cond: SOperand::synthetic(holds_payload),
-                then_bb: payload_bb,
-                else_bb: empty_bb,
-            },
-        );
+        let (payload_bb, empty_bb) = self.branch_on_variant(origin, value, variant);
 
         self.switch_to(empty_bb);
         self.push_drop_scope(false);

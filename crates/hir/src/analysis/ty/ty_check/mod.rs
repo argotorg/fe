@@ -2022,15 +2022,17 @@ struct PathFormedTypes<'db> {
 
 /// A call whose result consumers may need a projection grant. A declaration
 /// can supply a shape before it is confirmed, never a lowering plan or effects.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeferredResult {
+enum DeferredResult<'db> {
     AwaitingSelection,
-    AwaitingConfirmation,
+    /// Only the result shape and requested mode may be used before selection.
+    /// In particular this is never an entry in the body's checked callables.
+    AwaitingConfirmation(Box<Callable<'db>>),
 }
 
-enum MethodSignature<'db> {
-    Preview(Trait<'db>),
-    Selected(TraitInstId<'db>),
+enum MethodOutcome {
+    Registered,
+    PendingInput,
+    Rejected,
 }
 
 pub struct TyChecker<'db> {
@@ -2045,7 +2047,7 @@ pub struct TyChecker<'db> {
     /// Only a declaration can cross an elaboration boundary. Its arguments,
     /// receiver, modes and effects belong to this pass's inference table.
     projection_methods: FxHashMap<ExprId, (Func<'db>, Trait<'db>)>,
-    deferred_results: FxHashMap<ExprId, DeferredResult>,
+    deferred_results: FxHashMap<ExprId, DeferredResult<'db>>,
     /// The return shape of the projection being checked.
     projection_shape: Option<Shape<'db>>,
     /// Whether the body yields with `yield` statements. Every yield is then
@@ -2196,8 +2198,8 @@ impl<'db> TyChecker<'db> {
             // learns at least one new call site. Ordinary values never restart.
             let mut projections = std::mem::take(&mut self.projection_methods);
             let known = projections.len();
-            for (&expr, &state) in &self.deferred_results {
-                if state == DeferredResult::AwaitingSelection
+            for (&expr, state) in &self.deferred_results {
+                if matches!(state, DeferredResult::AwaitingSelection)
                     && let Some(callable) = self.env.callable_expr(expr)
                     && let CallableDef::Func(method) = callable.callable_def()
                     && let Some(inst) = callable.trait_inst()
@@ -2220,7 +2222,7 @@ impl<'db> TyChecker<'db> {
             self.projection_methods = projections;
         }
         for (expr, state) in std::mem::take(&mut self.deferred_results) {
-            if state != DeferredResult::AwaitingConfirmation {
+            if matches!(state, DeferredResult::AwaitingSelection) {
                 continue;
             }
             self.env.reject_expr_for_lowering(expr);
@@ -3698,31 +3700,24 @@ impl<'db> TyChecker<'db> {
                 span: pending.expr.span(self.body()).into(),
             });
         }
-        self.check_pending_signature(
-            pending,
-            candidate.method,
-            MethodSignature::Selected(inst),
-            recv_ty,
-            expr_ty,
-            parts,
-        );
+        match self.check_pending_signature(pending, candidate.method, inst, recv_ty, expr_ty, parts) {
+            MethodOutcome::Registered => {}
+            MethodOutcome::PendingInput => self.env.defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input),
+            MethodOutcome::Rejected => self.env.reject_expr_for_lowering(pending.expr),
+        }
     }
 
     fn check_pending_signature(
         &mut self,
         pending: &env::PendingMethod<'db>,
         method: Func<'db>,
-        signature: MethodSignature<'db>,
+        inst: TraitInstId<'db>,
         recv_ty: TyId<'db>,
         expr_ty: TyId<'db>,
         (receiver, generic_args, call_args): PendingCallParts<'db>,
-    ) {
+    ) -> MethodOutcome {
         let db = self.db;
         let body = self.env.body();
-        let inst = match signature {
-            MethodSignature::Preview(owner) => self.trait_inst_for_receiver(owner, recv_ty),
-            MethodSignature::Selected(inst) => inst,
-        };
         let func_ty = self.instantiate_trait_method_to_term(method, recv_ty, inst);
 
         let mut callable = match Callable::new(db, func_ty, receiver.span(body).into(), Some(inst))
@@ -3730,16 +3725,11 @@ impl<'db> TyChecker<'db> {
             Ok(callable) => callable,
             Err(diag) => {
                 self.push_diag(diag);
-                return;
+                return MethodOutcome::Rejected;
             }
         };
 
         let expr = pending.expr;
-        if matches!(signature, MethodSignature::Selected(_))
-            && self.confirm_projection(expr, &callable).is_some()
-        {
-            return;
-        }
         let span = pending.span.clone();
         let method_name = pending.method_name;
         let call_span = expr.span(body);
@@ -3760,7 +3750,7 @@ impl<'db> TyChecker<'db> {
                 generic_args,
                 call_span.clone().generic_args(),
             ) {
-                return;
+                return MethodOutcome::Rejected;
             }
             call_span.args()
         };
@@ -3778,11 +3768,7 @@ impl<'db> TyChecker<'db> {
 
         let ret_ty = self.normalize_ty(callable.ret_ty(db));
         match self.table.unify(expr_ty, ret_ty) {
-            Err(UnificationError::PendingDependency) => {
-                self.env
-                    .defer_for(crate::analysis::ty::trait_resolution::PendingReason::Input);
-                return;
-            }
+            Err(UnificationError::PendingDependency) => return MethodOutcome::PendingInput,
             Ok(()) => {}
             Err(UnificationError::TypeMismatch) => {
                 self.push_diag(BodyDiag::TypeMismatch {
@@ -3790,24 +3776,13 @@ impl<'db> TyChecker<'db> {
                     expected: expr_ty,
                     given: ret_ty,
                 });
-                return;
+                return MethodOutcome::Rejected;
             }
             Err(UnificationError::OccursCheckFailed) => {
                 let span = expr.span(body).into();
                 self.push_diag(BodyDiag::InfiniteOccurrence(span));
-                return;
+                return MethodOutcome::Rejected;
             }
-        }
-
-        if matches!(signature, MethodSignature::Preview(_)) {
-            // Consumers may request a stronger mode. Keep the provisional
-            // callable for that purpose without publishing a semantic call.
-            let result = self.call_result(&callable, ret_ty);
-            self.env.register_callable(expr, callable);
-            self.deferred_results
-                .insert(expr, DeferredResult::AwaitingConfirmation);
-            self.retype_expr_or_pat(Typeable::Expr(expr, result), expr_ty);
-            return;
         }
 
         self.check_callable_effects(expr, &mut callable);
@@ -3821,32 +3796,40 @@ impl<'db> TyChecker<'db> {
             let result = self.finish_call(expr, callable);
             self.retype_expr_or_pat(Typeable::Expr(expr, result), expr_ty);
         }
+        MethodOutcome::Registered
     }
 
-    /// Discharge the signature assumed by consumers against the method
-    /// selected by the ordinary visibility and applicability rules.
-    fn confirm_projection(
-        &mut self,
-        expr: ExprId,
-        selected: &Callable<'db>,
-    ) -> Option<ExprProp<'db>> {
-        if self.deferred_results.get(&expr) != Some(&DeferredResult::AwaitingConfirmation) {
-            return None;
+    /// A consumer can inspect the declaration before method selection. Only
+    /// confirmed calls enter the environment used by captures and lowering.
+    fn result_signature(&self, expr: ExprId) -> Option<&Callable<'db>> {
+        match self.deferred_results.get(&expr) {
+            Some(DeferredResult::AwaitingConfirmation(signature)) => Some(signature),
+            _ => self.env.callable_expr(expr),
         }
-        self.deferred_results.remove(&expr);
-        let mut checked = self.env.take_preview(expr);
-        if checked.callable_def() == selected.callable_def()
-            && let (Some(prior), Some(actual)) = (checked.trait_inst(), selected.trait_inst())
+    }
+
+    /// Check the declaration, instance and method arguments that result
+    /// consumers assumed. A request for mutable access belongs to the
+    /// selected call, under the same effect policy as its other operands.
+    fn confirm_projection(&mut self, expr: ExprId, selected: &Callable<'db>) -> Result<bool, ()> {
+        let Some(DeferredResult::AwaitingConfirmation(preview)) = self.deferred_results.get(&expr) else {
+            return Ok(false);
+        };
+        let snapshot = self.table.snapshot();
+        if preview.callable_def() == selected.callable_def()
+            && let (Some(prior), Some(actual)) = (preview.trait_inst(), selected.trait_inst())
             && self.table.unify(actual, prior).is_ok()
+            && self.table.unify(selected.ty(self.db), preview.ty(self.db)).is_ok()
         {
-            // Authorize the consumer's final mode only at the original
-            // selection site, under its lexical effect policy.
-            self.check_callable_effects(expr, &mut checked);
-            return Some(self.finish_call(expr, checked));
+            self.table.commit(snapshot);
+            let demand = preview.mode() == Some(BorrowKind::Mut);
+            self.deferred_results.remove(&expr);
+            return Ok(demand);
         }
+        self.table.rollback_to(snapshot);
         self.env.reject_expr_for_lowering(expr);
         self.push_diag(BodyDiag::TypeMustBeKnown(expr.span(self.body()).into()));
-        Some(ExprProp::invalid(self.db))
+        Err(())
     }
 
     /// Binds to `DynString` each open string literal that a pending trait

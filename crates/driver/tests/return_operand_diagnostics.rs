@@ -5,6 +5,7 @@ use hir::analysis::{
     semantic::{SemanticAccessAnalysisPass, collect_blocked_semantic_bodies},
     ty::ty_check::SmirLoweringIssue,
 };
+use hir::span::LazySpan;
 use url::Url;
 
 #[test]
@@ -67,11 +68,20 @@ fn convert(_ t: own {input}) -> {output} {{
             if input == output {
                 assert!(blocked.is_empty(), "{source}\n{blocked:?}");
             } else {
+                let start = source.find("return {").unwrap();
+                let expected = start..source.find(exit).unwrap() + exit.len();
                 assert!(
-                    blocked
-                        .iter()
-                        .flat_map(|body| body.causes.iter())
-                        .any(|cause| matches!(cause, SmirLoweringIssue::InvalidStmt(_))),
+                    blocked.iter().any(|entry| {
+                        let Some(body) = entry.instance.key(&db).owner(&db).body(&db) else {
+                            return false;
+                        };
+                        entry.causes.iter().any(|issue| {
+                            let SmirLoweringIssue::InvalidStmt(stmt) = *issue else { return false };
+                            stmt.span(body).resolve(&db).is_some_and(|span| {
+                                span.file == file && std::ops::Range::<usize>::from(span.range) == expected
+                            })
+                        })
+                    }),
                     "{source}\n{blocked:?}"
                 );
             }
