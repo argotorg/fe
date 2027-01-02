@@ -79,9 +79,17 @@ open until its arguments and effects are checked. A resumed check uses
 the original bindings, imports and effect providers. The enclosing closure
 supplies its own return type. Loop targets are lexical, so an argument
 that contains a loop's only `break` still determines whether that loop
-can finish. Access and binding checks run once the entire body has been
-checked, including arguments that introduce new bindings or consume an
-access when a method is selected.
+can finish. A `?` can expose its success value while the enclosing result
+is still unknown. Its failure must fit that result once inferred.
+
+A projected result grants access to a place. When lookup first identifies
+a projection after its consumers were checked, the checker repeats the
+body with that declaration available at the call. Each pass learns at
+least one new projection. Only declaration identities cross passes. The
+checker instantiates each signature afresh and requires ordinary lookup
+to confirm the same method and trait instance. This lets a binding write
+through a mutable result even when its receiver was inferred. Whole-body
+access and binding checks follow completion of the deferred arguments.
 
 Ordinary overload resolution can outlive a finished closure. It can wait
 for a callee's effect row, but it can only reuse the caller's existing

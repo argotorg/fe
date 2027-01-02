@@ -400,6 +400,37 @@ fn delayed_arguments_exit_the_lexical_closure_and_loop() {
     assert(delayed_control::exercise(false) == 2)
 }
 
+mod delayed_projection {
+    use core::abi::DynString
+    use core::functional::FnOnce
+
+    trait Inspect {
+        fn call(self, _ n: mut u256) -> mut u256
+    }
+
+    impl<T> Inspect for T {
+        fn call(self, _ n: mut u256) -> mut u256 { n }
+    }
+
+    pub fn exercise() -> u256 {
+        let text = "hi"
+        let read = || text
+        var input: u256 = 7
+        {
+            let value = mut read.call(mut input)
+            value += 3
+        }
+        let result: DynString = read.call_once()
+        assert(result.span().len() == 2)
+        input
+    }
+}
+
+#[test]
+fn delayed_projection_writes_to_the_original_place() {
+    assert(delayed_projection::exercise() == 10)
+}
+
 mod delayed_overload {
     use core::functional::FnOnce
 

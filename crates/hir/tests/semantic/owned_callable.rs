@@ -2341,6 +2341,119 @@ fn deferred_validation_reports_misplaced_initializer_markers() {
     }
 }
 
+fn check_result_projection(
+    method: &str,
+    annotation: &str,
+    nested: bool,
+    output: &str,
+    result: &str,
+    binding: &str,
+) -> Report {
+    let receiver = if method == "call" { "self" } else { "mut self" };
+    let body = format!(
+        r#"
+    let text{annotation} = "hi"
+    var read = || text
+    var input: u256 = 7
+    {binding}
+    (total, read.call_once())
+"#
+    );
+    let body = if nested {
+        format!(
+            r#"
+    let outer = || -> (u256, DynString) {{
+        {body}
+    }}
+    outer()
+"#
+        )
+    } else {
+        body
+    };
+    check_result(&format!(
+        r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+trait Inspect {{
+    fn {method}({receiver}, _ n: mut u256) -> {output}
+}}
+
+impl<T> Inspect for T {{
+    fn {method}({receiver}, _ n: mut u256) -> {output} {{ {result} }}
+}}
+
+fn exercise() -> (u256, DynString) {{
+    {body}
+}}
+"#
+    ))
+}
+
+#[test]
+fn result_projection_preserves_mixed_tuple_accesses() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            for nested in [false, true] {
+                let call = format!("read.{method}(mut input)");
+                for binding in [
+                    format!("let (a, ref b) = {call}\n    let total = a + b"),
+                    format!("let total = match {call} {{\n        (a, ref b) => a + b\n    }}"),
+                ] {
+                    let report = check_result_projection(
+                        method,
+                        annotation,
+                        nested,
+                        "(u256, ref u256)",
+                        "(n, ref n)",
+                        &binding,
+                    );
+                    assert!(
+                        report.text.is_empty(),
+                        "{method} {annotation:?} nested={nested}\n{binding}\n{report}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn result_projection_requires_an_explicit_mutable_binding() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            for nested in [false, true] {
+                let line = format!("let value = read.{method}(mut input)");
+                let report = check_result_projection(
+                    method,
+                    annotation,
+                    nested,
+                    "mut u256",
+                    "n",
+                    &format!("{line}\n    value += 1\n    let total = value"),
+                );
+                assert_primary(&report, "8-0129", &line, "value");
+
+                let report = check_result_projection(
+                    method,
+                    annotation,
+                    nested,
+                    "mut u256",
+                    "n",
+                    &format!(
+                        "let value = mut read.{method}(mut input)\n    value += 1\n    let total = value"
+                    ),
+                );
+                assert!(
+                    report.text.is_empty(),
+                    "{method} {annotation:?} nested={nested}\n{report}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn exit_contract_inferred_closure_results_carry_try_failures() {
     for (input_ty, result_ty, constructor, mismatched) in [
@@ -2524,6 +2637,39 @@ fn exercise(_ cell: mut Cell) -> (u256, DynString) {{
                     valid,
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn result_projection_can_compete_with_an_owned_result_of_the_same_arity() {
+    for method in ["call", "call_mut"] {
+        for annotation in [": DynString", ""] {
+            let source = format!(
+                r#"
+use core::abi::DynString
+use core::functional::FnOnce
+
+mod helpers {{
+    pub trait Inspect {{
+        fn {method}(self, _ n: u256) -> (u256, ref u256)
+    }}
+
+    impl<T> Inspect for T {{
+        fn {method}(self, _ n: u256) -> (u256, ref u256) {{ (n, ref n) }}
+    }}
+}}
+
+fn exercise(_ input: u256) -> (u256, DynString) {{
+    let text{annotation} = "hi"
+    var read = |x: u256| text
+    let (a, ref b) = read.{method}(input)
+    (a + b, read.call_once(input))
+}}
+"#
+            );
+            let report = check_source(&source);
+            assert!(report.is_empty(), "{source}\n{report}");
         }
     }
 }

@@ -3147,7 +3147,13 @@ impl<'db> TyChecker<'db> {
         span: DynLazySpan<'db>,
         deferral: MethodDeferral,
     ) -> Option<ExprProp<'db>> {
-        let typed = ExprProp::new(self.fresh_ty(), true);
+        let typed = if self.unconfirmed_projections.contains(&expr) {
+            self.env
+                .typed_expr(expr)
+                .expect("a projection awaiting confirmation is typed")
+        } else {
+            ExprProp::new(self.fresh_ty(), true)
+        };
         self.env.type_expr(expr, typed.clone());
         if let Some(literal) = self.open_literal_sort(receiver_ty) {
             let literal = self.string_literal_span(literal.var);
@@ -3189,7 +3195,7 @@ impl<'db> TyChecker<'db> {
                 && let [candidate] = viable[..]
             {
                 self.resolve_pending_method(&pending, candidate, recv_ty, typed.ty, parts);
-                return Some(typed);
+                return self.env.typed_expr(expr);
             }
             if deferral == MethodDeferral::Literal && !undecided && viable.is_empty() {
                 return None;
@@ -3211,6 +3217,20 @@ impl<'db> TyChecker<'db> {
                 self.equate_ty(typed.ty, *ret_ty, pending.span.clone());
             }
         }
+        self.deferred_results.push(expr);
+        // Once the declaration is known, check the call here, where all
+        // consumers can use its grant. Keep the original lookup pending
+        // until it independently confirms the provider and its instance.
+        if let Some(&(method, owner)) = self.projection_methods.get(&expr)
+            && self.env.callable_expr(expr).is_none()
+            && let Some(parts) = super::pending_call_parts(self.db, self.body(), &self.env, expr)
+        {
+            let inst = self.trait_inst_for_receiver(owner, receiver_ty);
+            self.check_pending_signature(&pending, method, inst, receiver_ty, typed.ty, parts);
+            if self.env.callable_expr(expr).is_some() {
+                self.unconfirmed_projections.insert(expr);
+            }
+        }
         if !args.is_empty() {
             self.env.save_argument_scopes(&mut pending.site);
         }
@@ -3226,7 +3246,7 @@ impl<'db> TyChecker<'db> {
             }
             self.env.register_pending_method(pending);
         }
-        Some(typed)
+        self.env.typed_expr(expr)
     }
 
     /// A callee's return type with the call's generic arguments filled in can
@@ -5260,6 +5280,9 @@ impl<'db> TyChecker<'db> {
             }
         };
 
+        if let Some(checked) = self.confirm_projection(expr, &callable) {
+            return checked;
+        }
         if !callable.unify_generic_args(self, expr, *generic_args, call_span.clone().generic_args())
         {
             return ExprProp::invalid(self.db);
@@ -5344,7 +5367,7 @@ impl<'db> TyChecker<'db> {
     /// Registers a checked call and types its result. A projection's result
     /// is a place granted by the call's session; its shape says which parts
     /// are accesses.
-    fn finish_call(&mut self, expr: ExprId, callable: Callable<'db>) -> ExprProp<'db> {
+    pub(super) fn finish_call(&mut self, expr: ExprId, callable: Callable<'db>) -> ExprProp<'db> {
         self.check_drop_call(expr, callable.callable_def());
         let ret_ty = callable.ret_ty(self.db);
         let ret_ty = self.normalize_ty(ret_ty);
