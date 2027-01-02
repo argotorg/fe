@@ -11144,3 +11144,443 @@ static_assert(host() == 42)
         "next-line `with (...) {{ ... }}` after function-local mod expr should succeed:\n{formatted}"
     );
 }
+
+#[test]
+fn open_non_nominal_trait_goals_resolve_during_module_generation() {
+    // min5: unsuffixed integer literal unified by annotated closure during mod expr evaluation.
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ n: A, _ f: F) -> A uses F::E {
+    f(n)
+}
+fn check() -> Code<Item> {
+    let visit = |n: usize| n
+    let _ = apply(7, visit)
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // min6: explicit cast control.
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ n: A, _ f: F) -> A uses F::E {
+    f(n)
+}
+fn check() -> Code<Item> {
+    let visit = |n: usize| n
+    let _ = apply(7 as usize, visit)
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // min7: without generated module request.
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ n: A, _ f: F) -> A uses F::E {
+    f(n)
+}
+fn check() -> Code<Item> {
+    let visit = |n: usize| n
+    let _ = apply(7, visit)
+    empty<Item>()
+}
+"#,
+        None,
+    );
+
+    // min3: fold with Reflect and unsuffixed integer literals.
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+use core::reflect::{Reflect, type_eq}
+fn fold<A: Copy, F: Fn(A, Type) -> A>(_ subject: Type, _ n: A, _ f: F) -> A uses (Reflect, F::E) {
+    f(n, subject)
+}
+pub mod left { pub struct Read {} }
+pub mod right { pub struct Read {} }
+type Ordered = (right::Read, left::Read)
+type Single = (left::Read,)
+type Empty = ()
+
+fn check() -> Code<Item> uses (Reflect) {
+    let visit = |n: usize, t: Type| {
+        if type_eq(t, left::Read) { n * 10 + 1 } else { n * 10 + 2 }
+    }
+    let _ = fold(Empty, 7, visit)
+    let _ = fold(Single, 0, visit)
+    let _ = fold(Ordered, 0, visit)
+    empty<Item>()
+}
+
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // Closure + general var (Option::None unified by |o: Option<bool>| o).
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ x: A, _ f: F) -> A uses F::E {
+    f(x)
+}
+fn check() -> Code<Item> {
+    let visit = |o: Option<bool>| o
+    let _ = apply(Option::None, visit)
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // Local function item + unsuffixed integer literal (integral var cannot match a generated nominal).
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ x: A, _ f: F) -> A uses F::E {
+    f(x)
+}
+fn id_usize(_ n: usize) -> usize {
+    n
+}
+fn check() -> Code<Item> {
+    let _ = apply(7, id_usize)
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // Local trait + unsuffixed integer literal.
+    check_reflection_request(
+        r#"
+use core::meta::{Code, Item, empty}
+pub trait Handler<T> {
+    fn handle(self, _ x: T) -> T
+}
+pub struct MyHandler {}
+impl Handler<usize> for MyHandler {
+    fn handle(self, _ x: usize) -> usize {
+        x
+    }
+}
+fn apply_handler<T, H: Handler<T>>(_ x: T, _ h: H) -> T {
+    h.handle(x)
+}
+fn check() -> Code<Item> {
+    let _ = apply_handler(7, MyHandler {})
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+
+    // Unconstrained id(7) with A: Copy reports 8-0031 (type annotation needed), not 19-0000.
+    let mut db = DriverDataBase::default();
+    let unconstrained_src = r#"
+use core::meta::{Code, Item, empty}
+fn id<A: Copy>(_ x: A) -> A {
+    x
+}
+fn check() -> Code<Item> {
+    let _ = id(7)
+    empty<Item>()
+}
+pub mod witness = check()
+"#;
+    let url = Url::parse("file:///unconstrained_int_copy.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(unconstrained_src.to_string()));
+    let gen_diags = file_gen_diags(&db, file);
+    let hir_diags = db.run_on_top_mod(db.top_mod(file)).finalize(&db);
+    let gen_fmt = db.format_complete_diagnostics(&gen_diags);
+    let hir_fmt = db.format_complete_diagnostics(&hir_diags);
+    assert!(
+        gen_diags
+            .iter()
+            .all(|d| d.error_code.to_string() != "19-0000")
+            && hir_diags
+                .iter()
+                .all(|d| d.error_code.to_string() != "19-0000"),
+        "expected no 19-0000 for unconstrained id(7), got gen:\n{gen_fmt}\nhir:\n{hir_fmt}"
+    );
+    assert!(
+        hir_diags
+            .iter()
+            .any(|d| d.error_code.to_string() == "8-0031"),
+        "expected 8-0031 for unconstrained id(7), got gen:\n{gen_fmt}\nhir:\n{hir_fmt}"
+    );
+
+    // Closure returning an unsuffixed integer literal through an associated type projection
+    // (T: Pick<F::Out> where F is || 7) still resolves cleanly.
+    check_reflection_request(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+pub struct Target {}
+pub trait Pick<U> {
+    fn tag() -> bool
+}
+impl Pick<usize> for Target {
+    fn tag() -> bool {
+        true
+    }
+}
+fn pick_out<T, F: Fn() -> _>(_ target: T, _ f: F) -> bool
+    where T: Pick<F::Out>
+{
+    <T as Pick<F::Out>>::tag()
+}
+fn check() -> Code<Item> {
+    core::assert(pick_out(Target {}, || 7))
+    empty<Item>()
+}
+pub mod witness = check()
+"#,
+        None,
+    );
+}
+
+#[test]
+fn pending_generated_modules_still_block_potentially_matching_open_goals() {
+    // 1. Local trait + general var (Option::None).
+    assert_generation_waits(
+        r#"
+use core::meta::{Code, Item, empty}
+pub struct Target {}
+pub trait Codec<T> {
+    fn tag(self, _ x: T) -> usize
+}
+impl Codec<Option<bool>> for Target {
+    fn tag(self, _ x: Option<bool>) -> usize { 1 }
+}
+fn call<T, C: Codec<T>>(_ c: C, _ x: T) -> usize { c.tag(x) }
+fn check() -> Code<Item> {
+    let _ = call(Target {}, Option::None)
+    empty<Item>()
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 2. External trait (core::functional::Fn) + local struct Self + general var (Option::None).
+    assert_generation_waits(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+pub struct LocalFn {}
+fn call<A, F: Fn(A) -> A>(_ f: F, _ x: A) -> A uses F::E { f(x) }
+fn check() -> Code<Item> {
+    let _ = call(LocalFn {}, Option::None)
+    empty<Item>()
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 3. Local trait + unsuffixed integer literal + competing authored impl generated::Alias<u16>.
+    assert_generation_waits(generated_source(
+        "let _ = apply_handler(7, MyHandler {})",
+        r#"
+pub trait Handler<T> {
+    fn handle(self, _ x: T) -> T
+}
+pub struct MyHandler {}
+impl Handler<usize> for MyHandler {
+    fn handle(self, _ x: usize) -> usize { x }
+}
+impl generated::Alias<u16> for MyHandler {
+    fn handle(self, _ x: u16) -> u16 { x }
+}
+fn apply_handler<T, H: Handler<T>>(_ x: T, _ h: H) -> T { h.handle(x) }
+"#,
+        "pub use ingot::Handler as Alias",
+    ));
+
+    // 4. Nested subgoal: Option::None passed to need_copy<T: Copy> (?T0: Copy must wait).
+    assert_generation_waits(
+        r#"
+use core::meta::{Code, Item, empty}
+fn need_copy<T: Copy>(_ x: T) {}
+fn check() -> Code<Item> {
+    need_copy(Option::None)
+    empty<Item>()
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 5. Local function item recovered via compile-time type expression can receive a generated
+    //    external-trait impl, so open general args must remain pending.
+    assert_generation_waits(
+        r#"
+use core::ops::Eq
+use core::meta::{Code, Item}
+pub fn f() {}
+fn ty_of<T>(_ x: T) -> Type { T }
+pub type F = ty_of(f)
+impl Eq<Option<bool>> for F { fn eq(self, _ other: Option<bool>) -> bool { true } }
+fn pick<T, C: Eq<T>>(_ c: C, _ x: T) -> bool { c.eq(x) }
+fn check() -> Code<Item> {
+    core::assert(pick(f, Option::None))
+    quote { pub struct Fresh {}
+        impl core::ops::Eq<Option<Fresh>> for ingot::F {
+            fn eq(self, _ other: Option<Fresh>) -> bool { false }
+        } }
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 6. Local function item + Option::None under Fn also waits while generated modules are pending.
+    assert_generation_waits(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ x: A, _ f: F) -> A uses F::E {
+    f(x)
+}
+fn id_opt(_ o: Option<bool>) -> Option<bool> {
+    o
+}
+fn check() -> Code<Item> {
+    let _ = apply(Option::None, id_opt)
+    empty<Item>()
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 7. Generic local function item passed as a callable whose type parameter is an open general var.
+    assert_generation_waits(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item, empty}
+fn apply<A: Copy, F: Fn(A) -> A>(_ x: A, _ f: F) -> A uses F::E {
+    f(x)
+}
+fn my_id<T: Copy>(_ x: T) -> T {
+    x
+}
+fn check() -> Code<Item> {
+    let _ = apply(7 as usize, my_id)
+    empty<Item>()
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 8. Hidden general variable inside a closure's return type referenced through an impl
+    //    subgoal projection (T: Pick<F::Out> where F is || Option::None) must stay pending.
+    assert_generation_waits(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item}
+pub struct Target {}
+pub trait Pick<U> {
+    fn tag() -> bool
+}
+impl Pick<Option<bool>> for Target {
+    fn tag() -> bool {
+        true
+    }
+}
+pub trait Gate<T> {
+    fn run() -> bool
+}
+impl<T, F: Fn() -> _> Gate<F> for T
+    where T: Pick<F::Out>
+{
+    fn run() -> bool {
+        <T as Pick<F::Out>>::tag()
+    }
+}
+fn invoke<T, G: Gate<T>>(_ t: T, _ g: G) -> bool {
+    <G as Gate<T>>::run()
+}
+fn check() -> Code<Item> {
+    core::assert(invoke(|| Option::None, Target {}))
+    quote {
+        pub struct Fresh {}
+        impl ingot::Pick<Option<Fresh>> for ingot::Target {
+            fn tag() -> bool {
+                false
+            }
+        }
+    }
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+
+    // 9. Hidden general variable captured by a closure and returned through an impl subgoal
+    //    projection (let x = Option::None; invoke(|| x, Target {})) must stay pending.
+    assert_generation_waits(
+        r#"
+use core::functional::Fn
+use core::meta::{Code, Item}
+pub struct Target {}
+pub trait Pick<U> {
+    fn tag() -> bool
+}
+impl Pick<Option<bool>> for Target {
+    fn tag() -> bool {
+        true
+    }
+}
+pub trait Gate<T> {
+    fn run() -> bool
+}
+impl<T, F: Fn() -> _> Gate<F> for T
+    where T: Pick<F::Out>
+{
+    fn run() -> bool {
+        <T as Pick<F::Out>>::tag()
+    }
+}
+fn invoke<T, G: Gate<T>>(_ t: T, _ g: G) -> bool {
+    <G as Gate<T>>::run()
+}
+fn check() -> Code<Item> {
+    let x = Option::None
+    core::assert(invoke(|| x, Target {}))
+    quote {
+        pub struct Fresh {}
+        impl ingot::Pick<Option<Fresh>> for ingot::Target {
+            fn tag() -> bool {
+                false
+            }
+        }
+    }
+}
+pub mod witness = check()
+"#
+        .to_string(),
+    );
+}

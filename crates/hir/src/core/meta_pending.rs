@@ -7,7 +7,11 @@ use crate::{
             NameResolutionError, PropagationResult, QueryDirective, glob_resolutions,
             is_scope_visible_from, is_use_visible, resolve_imports_raw, resolve_query, walk_open,
         },
-        ty::ty_def::{TyBase, TyData, TyId},
+        ty::{
+            const_ty::{ConstTyData, ConstTyId},
+            ty_def::{TyBase, TyData, TyId, TyVar, TyVarSort},
+            visitor::{TyVisitor, walk_const_ty, walk_ty},
+        },
     },
     hir_def::{IdentId, ItemKind, Mod, Partial, Use, UsePathSegment, scope_graph::ScopeId},
 };
@@ -858,6 +862,94 @@ pub(crate) fn owns_trait_goal<'db>(
             .args(db)
             .iter()
             .any(|&arg| ty_has_rigid_owned_decl(db, arg, owner))
+}
+
+/// Returns `true` if a generated module in `origin` can satisfy
+/// `ImplTrait::trait_impl_admissibility` for an `impl` matching `goal`.
+pub(crate) fn ingot_may_implement_trait_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: common::ingot::Ingot<'db>,
+    goal: crate::analysis::ty::trait_def::TraitInstId<'db>,
+) -> bool {
+    if goal.def(db).ingot(db) == origin {
+        return true;
+    }
+    let (head, _) = goal.self_ty(db).decompose_ty_app(db);
+    match head.data(db) {
+        TyData::TyBase(_) | TyData::ConstTy(_) => {
+            head.ingot_view(db).map(|view| view.ingot(db)) == Some(origin)
+        }
+        TyData::TyVar(var) => matches!(var.sort, TyVarSort::General | TyVarSort::Diverging),
+        TyData::TyParam(_)
+        | TyData::AssocTy(_)
+        | TyData::QualifiedTy(_)
+        | TyData::TypeEval(_)
+        | TyData::Never
+        | TyData::Invalid(_) => true,
+        TyData::TyApp(..) => unreachable!("decompose_ty_app strips TyApp"),
+    }
+}
+
+/// Returns `true` if `ty` contains an open inference position that can unify
+/// with a rigid occurrence of a nominal declaration owned by a pending module
+/// (mirroring `ty_has_rigid_owned_decl`). Reuses `TyVisitor` / `walk_ty` so
+/// nested closure components (`parent_args`, `captures`, `params`, `ret_ty`,
+/// `effects`), applications, projections, and const types are all inspected.
+/// Restricted literal variables (`Integral`, `String`, `StringLen`) and
+/// non-`Type` const variables can only bind to primitive/string/const values,
+/// never to a nominal declaration emitted by a pending module.
+pub(crate) fn ty_may_unify_with_generated_decl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    if !ty.has_var(db) {
+        return false;
+    }
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: FxHashSet<TyId<'db>>,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found || !ty.has_var(self.db) || !self.seen.insert(ty) {
+                return;
+            }
+            if matches!(ty.data(self.db), TyData::TypeEval(_)) {
+                self.found = true;
+                return;
+            }
+            walk_ty(self, ty);
+        }
+        fn visit_var(&mut self, var: &TyVar<'db>) {
+            if matches!(var.sort, TyVarSort::General | TyVarSort::Diverging) {
+                self.found = true;
+            }
+        }
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if self.found {
+                return;
+            }
+            if let ConstTyData::TyVar(_, val_ty) = const_ty.data(self.db) {
+                self.visit_ty(*val_ty);
+                if val_ty.is_type_val(self.db).is_some() {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_const_ty(self, const_ty);
+        }
+    }
+    let mut finder = Finder {
+        db,
+        seen: FxHashSet::default(),
+        found: false,
+    };
+    finder.visit_ty(ty);
+    finder.found
 }
 
 /// Validates SPEC §4.4 implementation locality for all `impl` and `impl Trait`
